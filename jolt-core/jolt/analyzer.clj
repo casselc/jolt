@@ -723,15 +723,13 @@
     (if (< (count items) 3)
       ;; (def name) with no init (declare): intern + reserve the cell so a forward
       ;; reference resolves; the back end keys on :no-init.
-      (let [nm (form-sym-name name-sym)
-            cur (compile-ns ctx)
-            declared-meta (or (form-sym-meta name-sym) {})]
-        (aspect-contracts/reject-declared-entry! declared-meta)
+      (let [nm (form-sym-name name-sym) cur (compile-ns ctx)]
+        (aspect-contracts/reject-declared-entry! (form-sym-meta name-sym))
         (host-intern! ctx cur nm)
         ;; keep the reader meta: (def ^:dynamic *x*) must be bindable before
         ;; its root is set (the backend emits set-var-meta! beside declare-var!).
         {:op :def :ns cur :name nm :no-init true
-         :meta declared-meta})
+         :meta (or (form-sym-meta name-sym) {})})
       ;; (def name docstring value): docstring is form 2, value form 3 — matching
       ;; the interpreter, else the docstring is taken as the value.
       (let [nm (form-sym-name name-sym)
@@ -751,13 +749,10 @@
                         (let [c (resolve-class-hint tag-name)]
                           (if c (assoc base0 :tag c) base0))
                         base0)
-            runtime-meta (aspect-contracts/runtime-meta base-meta)
-            node-meta (if has-doc (assoc runtime-meta :doc (nth items 2)) runtime-meta)]
+            node-meta (aspect-contracts/runtime-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta))]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
         (let [init (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag))
-              ;; :aspect-entry: the def's namespaced aspect metadata, which the
-              ;; aspect pass consumes and runtime var meta omits
               node (aspect-contracts/attach-entry (def-node cur nm init node-meta) init base-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))

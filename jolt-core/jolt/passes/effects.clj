@@ -9,8 +9,7 @@
   Summaries are recomputed at :plain, :woven, and :optimized checkpoints.  The
   authoritative state lives on the compilation unit, not on IR nodes: inlining
   and scalar replacement are allowed to replace nodes wholesale."
-  (:require [clojure.java.io :as io]
-            [jolt.aspect-contracts :as aspect-contracts]
+  (:require [jolt.aspect-contracts :as aspect-contracts]
             [jolt.canonical-edn :as canonical]
             [jolt.ir :refer [reduce-ir-children closed-world-opt-out?]]))
 
@@ -795,7 +794,7 @@
 (defn publish-build-report!
   "Atomically publish prepared effect evidence after the output artifact exists."
   [path report]
-  (when-let [parent (.getParentFile (io/file path))]
+  (when-let [parent (.getParentFile (java.io.File. path))]
     (.mkdirs parent))
   ;; Jolt's spit owns sibling-temp creation, flush, and atomic replacement.
   (spit path (str (canonical/canonical-str report) "\n"))
