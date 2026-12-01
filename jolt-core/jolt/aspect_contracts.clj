@@ -33,11 +33,13 @@
         (cond-> {:id id :role role}
           (some? arity) (assoc :arity arity))))))
 
-(defn reject-declared-entry!
-  "A (def name) with no init cannot carry aspect entry metadata."
-  [declared-meta]
-  (when (entry-from-meta declared-meta)
-    (reject "jolt aspect entry metadata requires an initialized function definition")))
+(defn declared-meta
+  "M, the metadata of a (def name) with no init, which cannot carry aspect
+  entry metadata."
+  [m]
+  (when (entry-from-meta m)
+    (reject "jolt aspect entry metadata requires an initialized function definition"))
+  m)
 
 (defn runtime-meta
   "A def's metadata without the compiler-only aspect entry keys."
@@ -45,10 +47,10 @@
   (apply dissoc m entry-meta-keys))
 
 (defn attach-entry
-  "NODE, the :def analyzed from BASE-META and INIT, with its :aspect-entry."
-  [node init base-meta]
+  "NODE, the :def analyzed from BASE-META, with its :aspect-entry."
+  [node base-meta]
   (if-let [entry (entry-from-meta base-meta)]
-    (do (when (not= :fn (:op init))
+    (do (when (not= :fn (get-in node [:init :op]))
           (reject "jolt aspect entry metadata requires a function definition"))
         (assoc node :aspect-entry entry))
     node))

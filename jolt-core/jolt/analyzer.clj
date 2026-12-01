@@ -724,12 +724,11 @@
       ;; (def name) with no init (declare): intern + reserve the cell so a forward
       ;; reference resolves; the back end keys on :no-init.
       (let [nm (form-sym-name name-sym) cur (compile-ns ctx)]
-        (aspect-contracts/reject-declared-entry! (form-sym-meta name-sym))
         (host-intern! ctx cur nm)
         ;; keep the reader meta: (def ^:dynamic *x*) must be bindable before
         ;; its root is set (the backend emits set-var-meta! beside declare-var!).
         {:op :def :ns cur :name nm :no-init true
-         :meta (or (form-sym-meta name-sym) {})})
+         :meta (aspect-contracts/declared-meta (or (form-sym-meta name-sym) {}))})
       ;; (def name docstring value): docstring is form 2, value form 3 — matching
       ;; the interpreter, else the docstring is taken as the value.
       (let [nm (form-sym-name name-sym)
@@ -752,8 +751,7 @@
             node-meta (aspect-contracts/runtime-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta))]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [init (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag))
-              node (aspect-contracts/attach-entry (def-node cur nm init node-meta) init base-meta)
+        (let [node (aspect-contracts/attach-entry (def-node cur nm (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag)) node-meta) base-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 
@@ -1666,8 +1664,7 @@
           (and (form-sym? head) (not shadowed)
                (not (contains? handled sf-name)) (form-macro? ctx head))
             (analyze-macro-call ctx head form env)
-          (aspect-contracts/marker-form? head)
-            (aspect-contracts/analyze-marker #(analyze ctx % env) items)
+          (aspect-contracts/marker-form? head) (aspect-contracts/analyze-marker #(analyze ctx % env) items)
           (ffi-form-name head)
             (analyze-ffi-form ctx (ffi-form-name head) items (child-env ctx form env nil))
           (native-form? head)
