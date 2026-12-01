@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`SocketChannel` and `ServerSocketChannel` implement the standard socket
+  option API.** `setOption`, `getOption` and `supportedOptions` now cover the
+  TCP/IP options already available through `Socket` and `ServerSocket`,
+  including `TCP_NODELAY`. Options set before connect or bind follow the
+  channel when it selects an address family, and Unix-domain channels expose
+  only the smaller option set their sockets support.
+
 - **The `Character`, boxed-number and `Float` statics that were still
   missing.** Each was "No matching field or method":
   - `Character`: `codePointBefore`, `codePointCount` and `offsetByCodePoints`;

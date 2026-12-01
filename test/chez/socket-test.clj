@@ -1759,6 +1759,111 @@
                        (catch java.nio.channels.ClosedChannelException _ :closed))
                   :closed)))
     (finally (.close server))))
+
+;; NetworkChannel socket options: set before bind/connect, replayed when a
+;; wildcard channel chooses its real address family, and read from the kernel.
+(let [server (java.nio.channels.ServerSocketChannel/open)
+      rcv java.net.StandardSocketOptions/SO_RCVBUF
+      reuse java.net.StandardSocketOptions/SO_REUSEADDR
+      nodelay java.net.StandardSocketOptions/TCP_NODELAY
+      invalid-message (fn [f]
+                        (try (f) :no-error
+                             (catch IllegalArgumentException e (.getMessage e))))]
+  (try
+    (check-eq "ServerSocketChannel.setOption answers the channel"
+              (identical? server (.setOption server reuse false)) true)
+    (.setOption server rcv 4096)
+    (check-eq "ServerSocketChannel lists its standard options"
+              (every? (set (map str (.supportedOptions server)))
+                      ["SO_RCVBUF" "SO_REUSEADDR"])
+              true)
+    (check-eq "ServerSocketChannel has no TCP_NODELAY"
+              (try (.getOption server nodelay) :read
+                   (catch UnsupportedOperationException _ :unsupported))
+              :unsupported)
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (check-eq "a ServerSocketChannel option survives bind"
+              [(.getOption server reuse) (pos? (.getOption server rcv))]
+              [false true])
+    (let [accepted (future (.accept server))
+          c (java.nio.channels.SocketChannel/open)]
+      (try
+        (check-eq "SocketChannel.setOption answers the channel"
+                  (identical? c (.setOption c nodelay true)) true)
+        (.setOption c java.net.StandardSocketOptions/SO_KEEPALIVE true)
+        (.setOption c java.net.StandardSocketOptions/SO_SNDBUF 4096)
+        (check-eq "SocketChannel lists its standard options"
+                  (every? (set (map str (.supportedOptions c)))
+                          ["IP_TOS" "SO_KEEPALIVE" "SO_LINGER" "SO_RCVBUF"
+                           "SO_REUSEADDR" "SO_SNDBUF" "TCP_NODELAY"])
+                  true)
+        (.connect c (.getLocalAddress server))
+        (let [peer @accepted]
+          (try
+            (check-eq "SocketChannel options survive connect"
+                      [(.getOption c nodelay)
+                       (.getOption c java.net.StandardSocketOptions/SO_KEEPALIVE)
+                       (pos? (.getOption c java.net.StandardSocketOptions/SO_SNDBUF))]
+                      [true true true])
+            (check-eq "TCP_NODELAY remains per channel"
+                      [(.getOption c nodelay) (.getOption peer nodelay)]
+                      [true false])
+            (finally (.close peer))))
+        (check-eq "SocketChannel refuses a negative receive buffer"
+                  (invalid-message #(.setOption c rcv -1))
+                  "Invalid send/receive buffer size")
+        (check-eq "SocketChannel refuses a wrong option value type"
+                  (invalid-message #(.setOption c reuse "x")) "Invalid value 'x'")
+        (check-eq "SocketChannel refuses a null option"
+                  (try (.getOption c nil) :read (catch NullPointerException _ :npe))
+                  :npe)
+        (finally (.close c)))
+      (check-eq "getOption on a closed SocketChannel"
+                (try (.getOption c nodelay) :read
+                     (catch java.nio.channels.ClosedChannelException _ :closed))
+                :closed)
+      (check-eq "unsupported precedes closed for SocketChannel options"
+                (try (.getOption c java.net.StandardSocketOptions/SO_BROADCAST) :read
+                     (catch UnsupportedOperationException _ :unsupported))
+                :unsupported))
+    (finally (.close server))))
+
+(when v6-loopback?
+  ;; SocketChannel/open() starts with an IPv4 descriptor and replaces it when
+  ;; connect selects IPv6. Options belong to the channel, not that first fd.
+  (let [listener (java.net.ServerSocket. 0 50 (java.net.InetAddress/getByName "::1"))
+        c        (java.nio.channels.SocketChannel/open)]
+    (try
+      (.setOption c java.net.StandardSocketOptions/TCP_NODELAY true)
+      (.setOption c java.net.StandardSocketOptions/SO_KEEPALIVE true)
+      (.connect c (.getLocalSocketAddress listener))
+      (let [peer (.accept listener)]
+        (try
+          (check-eq "SocketChannel options survive an IPv4-to-IPv6 fd swap"
+                    [(.getOption c java.net.StandardSocketOptions/TCP_NODELAY)
+                     (.getOption c java.net.StandardSocketOptions/SO_KEEPALIVE)]
+                    [true true])
+          (finally (.close peer))))
+      (finally (.close c) (.close listener)))))
+
+;; Unix-domain channels expose only the options their socket family accepts.
+(let [c (java.nio.channels.SocketChannel/open java.net.StandardProtocolFamily/UNIX)
+      s (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)]
+  (try
+    (check-eq "a Unix SocketChannel's standard options"
+              (set (map str (.supportedOptions c)))
+              #{"SO_RCVBUF" "SO_SNDBUF" "SO_LINGER"})
+    (check-eq "a Unix ServerSocketChannel's standard options"
+              (set (map str (.supportedOptions s))) #{"SO_RCVBUF"})
+    (check-eq "a Unix SocketChannel rejects TCP_NODELAY"
+              (try (.setOption c java.net.StandardSocketOptions/TCP_NODELAY true) :set
+                   (catch UnsupportedOperationException _ :unsupported))
+              :unsupported)
+    (.setOption c java.net.StandardSocketOptions/SO_RCVBUF 4096)
+    (check-eq "a Unix SocketChannel sets a supported option"
+              (pos? (.getOption c java.net.StandardSocketOptions/SO_RCVBUF)) true)
+    (finally (.close c) (.close s))))
+
 (check-eq "channels are blocking only"
           (let [c (java.nio.channels.SocketChannel/open)]
             (try [(.isBlocking c) (try (.configureBlocking c false) :ok
