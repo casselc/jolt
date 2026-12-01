@@ -997,6 +997,72 @@
     ((arr off n f)
      (ffi-with-byte-array-pointer-range arr off n f))))
 
+;; One deliberately narrow socket primitive for the common HTTP response
+;; shape: two heap byte-array ranges in one Linux sendmsg attempt.  The generic
+;; jolt.socket path can describe any number of buffers through jolt.ffi
+;; layouts, but allocating and populating those foreign objects dominates a
+;; two-slice write.  Here the 2 x iovec + msghdr descriptor is a small managed
+;; bytevector, pinned alongside the two payload arrays for exactly the syscall.
+;; No managed pointer survives the call and the caller still releases this
+;; scope before an EAGAIN readiness wait.
+;;
+;; This is intentionally a host primitive rather than a public jolt.ffi API.
+;; Its offsets are the Linux 64-bit ABI shared by Jolt's x86_64 and aarch64
+;; builds.  Other platforms and word sizes leave the portable gather path in
+;; charge.
+(define ffi-sendmsg2-c
+  (and (eq? (sa-os-family) 'linux)
+       (= 8 (sa-foreign-sizeof 'void*))
+       (jolt-foreign-proc-safe "sendmsg" '(int void* int) 'ssize_t)))
+
+(define (ffi-sendmsg2-nonblocking fd arr0 off0 len0 arr1 off1 len1 flags)
+  (unless ffi-sendmsg2-c
+    (throw-jvm 'UnsupportedOperationException
+               "fixed-two sendmsg is available only on 64-bit Linux"))
+  (let ((off0 (ffi-byte-index off0)) (len0 (ffi-byte-index len0))
+        (off1 (ffi-byte-index off1)) (len1 (ffi-byte-index len1)))
+    ;; Validate every argument before pinning anything or moving any caller
+    ;; cursor.  ffi-check-byte-range also supplies the public byte-array error.
+    (ffi-check-byte-range "sendmsg2-nonblocking" arr0 off0 len0)
+    (ffi-check-byte-range "sendmsg2-nonblocking" arr1 off1 len1)
+    (let ((bv0 (jolt-array-vec arr0))
+          (bv1 (jolt-array-vec arr1))
+          ;; Linux64: iovec[2] = 32 bytes, msghdr = 56 bytes.
+          (descriptor (make-bytevector 88 0))
+          (retired? #f))
+      ;; The same backing array may occupy both slots. Chez lock counts make
+      ;; that safe, provided unlock mirrors lock exactly.
+      (sa-lock-object bv0)
+      (sa-lock-object bv1)
+      (sa-lock-object descriptor)
+      (dynamic-wind
+        (lambda ()
+          (when retired?
+            (error 'jolt.ffi
+                   "fixed-two sendmsg continuation cannot be re-entered")))
+        (lambda ()
+          (let* ((p0 (+ (object->reference-address bv0) off0))
+                 (p1 (+ (object->reference-address bv1) off1))
+                 (pdesc (object->reference-address descriptor)))
+            ;; struct iovec { void *iov_base; size_t iov_len; } [2]
+            (bytevector-u64-native-set! descriptor 0 p0)
+            (bytevector-u64-native-set! descriptor 8 len0)
+            (bytevector-u64-native-set! descriptor 16 p1)
+            (bytevector-u64-native-set! descriptor 24 len1)
+            ;; struct msghdr at +32. Zero-filled name/control/flags remain 0.
+            (bytevector-u64-native-set! descriptor 48 pdesc) ; msg_iov
+            (bytevector-u64-native-set! descriptor 56 2)     ; msg_iovlen
+            (let-values (((r err)
+                          (io-call+errno
+                           (ffi-sendmsg2-c (jnum->exact fd) (+ pdesc 32)
+                                           (jnum->exact flags)))))
+              (jolt-vector r err))))
+        (lambda ()
+          (set! retired? #t)
+          (sa-unlock-object descriptor)
+          (sa-unlock-object bv1)
+          (sa-unlock-object bv0))))))
+
 (define (ffi-read-into! ptr arr off n)
   (let* ((n (ffi-byte-index n)) (off (ffi-byte-index off)) (p (jnum->exact ptr)))
     (ffi-check-byte-range "read-into!" arr off n)
@@ -1019,6 +1085,7 @@
 (def-var! "jolt.ffi" "read-into!" ffi-read-into!)
 (def-var! "jolt.ffi" "write-array" ffi-write-array)
 (def-var! "jolt.ffi" "with-byte-array-pointer" ffi-with-byte-array-pointer)
+(def-var! "jolt.ffi" "__sendmsg2-nonblocking" ffi-sendmsg2-nonblocking)
 ;; …and under the reserved names, for the same reason as __read/__write below:
 ;; stdlib/jolt/ffi.clj defines read-array, write-array, read-into! and
 ;; with-byte-array-pointer over these to add typed forms or public metadata, so

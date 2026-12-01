@@ -312,6 +312,16 @@
   "Whether c-sendmsg-nonblocking is available with the Linux msghdr ABI."
   (= os :linux))
 
+(def fixed-two-sendmsg-supported?
+  "Whether the host has the low-overhead two-heap-range sendmsg primitive."
+  (and (= os :linux) (= 8 (ffi/sizeof :pointer))))
+
+(defn c-sendmsg2-nonblocking
+  "One nonblocking sendmsg attempt over exactly two managed byte-array ranges.
+  The host pins both ranges only for the syscall and answers [result errno]."
+  [fd arr0 off0 len0 arr1 off1 len1 flags]
+  (jolt.ffi/__sendmsg2-nonblocking fd arr0 off0 len0 arr1 off1 len1 flags))
+
 ;; -- errors ---------------------------------------------------------------------
 
 (defn eagain?

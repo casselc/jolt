@@ -1939,10 +1939,11 @@
               b (java.nio.ByteBuffer/wrap (byte-array 40000))
               buffers (into-array java.nio.ByteBuffer [a b])
               first-n (.write c buffers)]
-          (check-eq "the bounded gather fallback makes partial progress"
-                    first-n 65536)
-          (check-eq "partial gather progress is distributed in order"
-                    [(.position a) (.position b)] [40000 25536])
+          (check-eq "a large gathering write reports a valid prefix"
+                    (<= 1 first-n 80000) true)
+          (check-eq "gather progress is distributed in order"
+                    [(.position a) (.position b)]
+                    [(min 40000 first-n) (max 0 (- first-n 40000))])
           (loop [n first-n]
             (if (= n 80000)
               (check-eq "repeated gathers finish the remaining suffix" n 80000)
@@ -1951,6 +1952,35 @@
                     (deref drained 5000 :hung) 80000))
         (finally (.close c) @reader)))
     (finally (.close server))))
+
+;; A native two-slice write beyond 64 KiB is still ONE gathering write, not a
+;; write-fully loop. With a deliberately small send buffer and a peer that does
+;; not drain, sendmsg reports a kernel-short prefix and only that prefix moves.
+(when socket-native/fixed-two-sendmsg-supported?
+  (let [server (java.nio.channels.ServerSocketChannel/open)]
+    (try
+      (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+      (let [accepted (future (.accept server))
+            c (java.nio.channels.SocketChannel/open (.getLocalAddress server))
+            peer @accepted
+            cap 1048576
+            a (java.nio.ByteBuffer/wrap (byte-array cap))
+            b (java.nio.ByteBuffer/wrap (byte-array cap))
+            buffers (into-array java.nio.ByteBuffer [a b])]
+        (try
+          (check-eq "the test constrains the native send buffer"
+                    (first (socket-native/set-int-option!
+                            (jolt.host/ref-get c :fd)
+                            socket-native/sol-socket socket-native/so-sndbuf 16384))
+                    0)
+          (let [n (.write c buffers)]
+            (check-eq "an uncapped fixed-two write may report a kernel-short prefix"
+                      (and (pos? n) (< n (* 2 cap))) true)
+            (check-eq "a kernel-short fixed-two write advances exact cursors"
+                      [(.position a) (.position b)]
+                      [(min cap n) (max 0 (- n cap))]))
+          (finally (.close c) (.close peer))))
+      (finally (.close server)))))
 
 (let [server (java.nio.channels.ServerSocketChannel/open)]
   (try

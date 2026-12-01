@@ -1830,6 +1830,11 @@
   ;; for tiny messages on Jolt. Native gather starts where avoiding the payload
   ;; copy and zero-fill is material; the benchmark covers both sides.
   (* 64 1024))
+(def ^:private fixed-two-gather-min-bytes
+  ;; The host primitive avoids the generic path's foreign descriptor
+  ;; allocations and nested callback chain. Keep a small floor until the
+  ;; benchmark establishes where two sends stop beating one sendmsg.
+  (* 16 1024))
 
 ;; Linux x86_64/aarch64: struct iovec {void *base; size_t len}; struct msghdr
 ;; uses socklen_t for namelen, size_t for iovlen/controllen, and int for flags.
@@ -1920,6 +1925,27 @@
                                  (+ (long (.arrayOffset bb)) (long (.position bb)))
                                  take]))))))))
 
+(defn- fixed-two-heap-segments
+  "The complete two-nonempty-buffer heap shape, without the portable 64 KiB
+  prefix bound, or nil. Each ByteBuffer has an int-sized remaining range, so
+  two ranges cannot overflow Linux64 ssize_t. The kernel may still accept a
+  shorter prefix; gather-advance! remains the cursor authority."
+  [srcs offset length]
+  (loop [i offset left length result [] total 0]
+    (if (zero? left)
+      (when (= 2 (count result)) {:segments result :bytes total})
+      (let [bb (aget srcs i)
+            n (long (.remaining bb))]
+        (cond
+          (zero? n) (recur (inc i) (dec left) result total)
+          (or (= 2 (count result)) (not (.hasArray bb))) nil
+          :else (recur (inc i) (dec left)
+                       (conj result [(.array bb)
+                                     (+ (long (.arrayOffset bb))
+                                        (long (.position bb)))
+                                     n])
+                       (+ total n)))))))
+
 (defn- with-gather-loans
   "Pin every segment simultaneously, write its current address to iov, then
   run f. All pins have unwound when this function answers or throws."
@@ -1943,6 +1969,14 @@
    segments iov 0
    #(native/c-sendmsg-nonblocking fd message native/msg-nosignal)))
 
+(defn- fixed-two-gather-attempt
+  "One Linux sendmsg attempt for the hot two-slice response shape."
+  [fd segments]
+  (let [[arr0 off0 len0] (nth segments 0)
+        [arr1 off1 len1] (nth segments 1)]
+    (native/c-sendmsg2-nonblocking fd arr0 off0 len0 arr1 off1 len1
+                                   native/msg-nosignal)))
+
 (defn- gather-advance!
   "Distribute one syscall's byte count over the selected buffers in order."
   [srcs offset length n]
@@ -1961,11 +1995,25 @@
     (if (zero? n)
       0
       (let [fd (jolt.host/ref-get ch :fd)
+            fixed-prefix (when native/fixed-two-sendmsg-supported?
+                           (fixed-two-heap-segments srcs offset length))
+            fixed-segments (:segments fixed-prefix)
             native-prefix (when (and native/sendmsg-gather-supported?
                                      (>= n native-gather-min-bytes))
                             (gather-heap-segments srcs offset length n))
             segments (:segments native-prefix)]
-        (if (seq segments)
+        (cond
+          (and (seq fixed-segments)
+               (>= (:bytes fixed-prefix) fixed-two-gather-min-bytes))
+          (let [sent (channel-io ch
+                       (io-call ch #(fixed-two-gather-attempt fd fixed-segments)
+                                fd :write))]
+            (when-not (pos? sent)
+              (throw (java.net.SocketException. "Broken pipe")))
+            (gather-advance! srcs offset length sent)
+            sent)
+
+          (and (seq segments) (>= n native-gather-min-bytes))
           (let [iov (ffi/alloc (* (count segments) iovec-size))
                 message (ffi/alloc msghdr-layout)]
             (try
@@ -1985,6 +2033,7 @@
                 (gather-advance! srcs offset length sent)
                 sent)
               (finally (ffi/free message) (ffi/free iov))))
+          :else
           (let [arr (byte-array n)
                 buf (ffi/alloc n)]
             (try

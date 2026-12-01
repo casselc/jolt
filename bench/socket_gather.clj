@@ -6,8 +6,13 @@
   compared without scraping prose.
 
     target/release/jolt -Sdeps '{:paths [\"bench\"]}' \\
-      -m socket-gather [rounds] [target-MiB-per-sample] [max-iterations]"
-  (:require [jolt.profile :as prof])
+      -m socket-gather [rounds] [target-MiB-per-sample] [max-iterations]
+         [body-sizes-csv] [body-segment-counts-csv]
+
+  The optional CSV arguments select a focused matrix, for example
+  `7 4 30000 16384,32768,65536 1` for the two-wire-segment HTTP shape."
+  (:require [clojure.string :as str]
+            [jolt.profile :as prof])
   (:import (java.net InetSocketAddress)
            (java.nio ByteBuffer)
            (java.nio.channels ServerSocketChannel SocketChannel)
@@ -145,6 +150,11 @@
   (let [bytes-per-response (alength (payload body-bytes))]
     (max 16 (min max-iterations (quot target-bytes bytes-per-response)))))
 
+(defn- csv-longs [text defaults]
+  (if text
+    (mapv #(Long/parseLong %) (str/split text #","))
+    defaults))
+
 (defn- sample-record [round case-index order mode iterations body-bytes
                       body-segments measurement]
   (let [real-ns (* 1000000.0 (:real-ms measurement))
@@ -200,10 +210,12 @@
         :scalar-median-process-allocated-bytes (median scalar-allocs)
         :gather-median-process-allocated-bytes (median gather-allocs))))))
 
-(defn -main [& [rounds target-mib max-iterations]]
+(defn -main [& [rounds target-mib max-iterations sizes segment-counts]]
   (let [rounds (Long/parseLong (or rounds "7"))
         target-mib (Long/parseLong (or target-mib "4"))
         max-iterations (Long/parseLong (or max-iterations "30000"))
+        body-sizes (csv-longs sizes body-sizes)
+        body-segment-counts (csv-longs segment-counts body-segment-counts)
         target-bytes (* target-mib 1024 1024)
         cases (vec (for [body-bytes body-sizes body-segments body-segment-counts]
                      [body-bytes body-segments]))
