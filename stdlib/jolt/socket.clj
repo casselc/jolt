@@ -568,6 +568,13 @@
 ;; final: a Socket trades it when it connects to the other family, and a
 ;; ServerSocket's listener is a fresh one made at bind. What is read back is the
 ;; kernel's answer, so an accepted socket reports what it inherited.
+(defn- ensure-option-owner-open! [self]
+  (if (contains? #{:socket-channel :server-socket-channel}
+                 (jolt.host/ref-get self :jolt/type))
+    (when (jolt.host/ref-get self :closed?)
+      (throw (java.nio.channels.ClosedChannelException.)))
+    (ensure-socket-open! self)))
+
 (defn- int-option [family k]
   (case k
     :keep-alive    [native/sol-socket native/so-keepalive]
@@ -607,7 +614,7 @@
     (write-option! fd family k v)))
 
 (defn- set-option! [self k v]
-  (ensure-socket-open! self)
+  (ensure-option-owner-open! self)
   (with-op self
     (let [[r e] (write-option! (jolt.host/ref-get self :fd) (jolt.host/ref-get self :family) k v)]
       (when (neg? r) (throw (socket-failure e)))
@@ -616,7 +623,7 @@
   nil)
 
 (defn- get-option [self k]
-  (ensure-socket-open! self)
+  (ensure-option-owner-open! self)
   (with-op self
     (let [fd (jolt.host/ref-get self :fd)
           v  (if (= k :linger)
@@ -632,12 +639,12 @@
 ;; ServerSocket's has no listener to ask until it is bound, and Windows never
 ;; sets the option at all.
 (defn- server-reuse-address? [self]
-  (ensure-socket-open! self)
+  (ensure-option-owner-open! self)
   (let [o (jolt.host/ref-get self :options)]
     (if (contains? o :reuse-address) (:reuse-address o) native/listener-reuses?)))
 
 (defn- socket-reuse-address? [self]
-  (ensure-socket-open! self)
+  (ensure-option-owner-open! self)
   (if native/listener-reuses?
     (get-flag self :reuse-address)
     (boolean (:reuse-address (jolt.host/ref-get self :options)))))
@@ -657,20 +664,23 @@
     (jolt.host/ref-put! :kinds kinds)))
 
 (def ^:private standard-socket-options
-  (let [both #{:socket :server-socket} sock #{:socket}
-        reuse-port (if native/so-reuseport both #{})]
+  (let [both #{:socket :server-socket}
+        inet-channel #{:socket-channel}
+        all-clients #{:socket :socket-channel}
+        all-owners #{:socket :server-socket :socket-channel :server-socket-channel}
+        reuse-port (if native/so-reuseport all-owners #{})]
     {"IP_MULTICAST_IF"   (socket-option "IP_MULTICAST_IF" java.net.NetworkInterface nil #{})
      "IP_MULTICAST_LOOP" (socket-option "IP_MULTICAST_LOOP" Boolean nil #{})
      "IP_MULTICAST_TTL"  (socket-option "IP_MULTICAST_TTL" Integer nil #{})
      "SO_BROADCAST"      (socket-option "SO_BROADCAST" Boolean nil #{})
-     "IP_TOS"            (socket-option "IP_TOS" Integer :tos both)
-     "SO_KEEPALIVE"      (socket-option "SO_KEEPALIVE" Boolean :keep-alive sock)
-     "SO_LINGER"         (socket-option "SO_LINGER" Integer :linger sock)
-     "SO_RCVBUF"         (socket-option "SO_RCVBUF" Integer :rcvbuf both)
-     "SO_REUSEADDR"      (socket-option "SO_REUSEADDR" Boolean :reuse-address both)
+     "IP_TOS"            (socket-option "IP_TOS" Integer :tos (into both inet-channel))
+     "SO_KEEPALIVE"      (socket-option "SO_KEEPALIVE" Boolean :keep-alive all-clients)
+     "SO_LINGER"         (socket-option "SO_LINGER" Integer :linger all-clients)
+     "SO_RCVBUF"         (socket-option "SO_RCVBUF" Integer :rcvbuf all-owners)
+     "SO_REUSEADDR"      (socket-option "SO_REUSEADDR" Boolean :reuse-address all-owners)
      "SO_REUSEPORT"      (socket-option "SO_REUSEPORT" Boolean :reuse-port reuse-port)
-     "SO_SNDBUF"         (socket-option "SO_SNDBUF" Integer :sndbuf sock)
-     "TCP_NODELAY"       (socket-option "TCP_NODELAY" Boolean :no-delay sock)}))
+     "SO_SNDBUF"         (socket-option "SO_SNDBUF" Integer :sndbuf all-clients)
+     "TCP_NODELAY"       (socket-option "TCP_NODELAY" Boolean :no-delay all-clients)}))
 
 (def ^:private socket-option-methods
   {"name"     (fn [self] (jolt.host/ref-get self :name))
@@ -700,7 +710,8 @@
 
 (defn- option-value [self k]
   (cond
-    (= k :reuse-address) (if (= :server-socket (jolt.host/ref-get self :jolt/type))
+    (= k :reuse-address) (if (contains? #{:server-socket :server-socket-channel}
+                                         (jolt.host/ref-get self :jolt/type))
                            (server-reuse-address? self)
                            (socket-reuse-address? self))
     (contains? #{:keep-alive :no-delay :reuse-port} k) (get-flag self k)
@@ -1692,7 +1703,8 @@
     (jolt.host/ref-put! :family family)
     (jolt.host/ref-put! :any-family? any-family?)
     (jolt.host/ref-put! :closed? false)
-    (jolt.host/ref-put! :connected? false)))
+    (jolt.host/ref-put! :connected? false)
+    (jolt.host/ref-put! :options {})))
 
 ;; An unconnected channel opened without a family trades its fd for one of the
 ;; address's family, as ensure-family! does for a Socket.
@@ -1706,6 +1718,7 @@
       (throw (java.nio.channels.UnsupportedAddressTypeException.))
       :else
       (let [nfd (new-fd! family)
+            _ (replay-options! ch nfd family)
             old (locking ch
                   (when-not (jolt.host/ref-get ch :closed?)
                     (let [o (jolt.host/ref-get ch :fd)]
@@ -2077,6 +2090,45 @@
             "non-blocking mode: jolt's socket channels are blocking only (there is no Selector)")))
   ch)
 
+;; NetworkChannel's option surface is family-sensitive. Linux exposes only
+;; buffer sizes and linger on a Unix-domain SocketChannel, and only receive
+;; buffer size on its listener; TCP/IP options there would fail in the kernel
+;; even though the same concrete channel class also serves INET sockets.
+(def ^:private unix-channel-options
+  {:socket-channel #{:rcvbuf :sndbuf :linger}
+   :server-socket-channel #{:rcvbuf}})
+
+(defn- channel-option-supported? [ch o]
+  (let [kind (jolt.host/ref-get ch :jolt/type)
+        key  (jolt.host/ref-get o :key)]
+    (and key
+         (contains? (jolt.host/ref-get o :kinds) kind)
+         (or (not= native/af-unix (jolt.host/ref-get ch :family))
+             (contains? (unix-channel-options kind) key)))))
+
+;; NetworkChannel follows the same null/unsupported/closed ordering as Socket:
+;; first identify the option, then verify that this channel family supports it,
+;; and only then inspect the channel's state.
+(defn- supported-channel-option-key [ch o]
+  (when (nil? o) (throw (NullPointerException.)))
+  (when-not (channel-option-supported? ch o)
+    (throw (UnsupportedOperationException. (str "'" o "' not supported"))))
+  (ensure-channel-open! ch)
+  (jolt.host/ref-get o :key))
+
+(defn- channel-get-option [ch o]
+  (option-value ch (supported-channel-option-key ch o)))
+
+(defn- channel-set-option! [ch o v]
+  (let [k (supported-channel-option-key ch o)]
+    (check-option-value! o k v)
+    (set-option! ch k (if (= k :linger) (if (neg? v) -1 (min v 65535)) v))
+    ch))
+
+(defn- channel-supported-options [ch]
+  (into #{} (filter #(channel-option-supported? ch %))
+        (vals standard-socket-options)))
+
 (defn- addr-text [a] (when a (str (if (unix-address? a) (unix-path a) a))))
 
 (defn- socket-channel->str [ch]
@@ -2096,6 +2148,9 @@
    "isOpen"         (fn [ch] (not (jolt.host/ref-get ch :closed?)))
    "isBlocking"     (fn [_] true)
    "configureBlocking" configure-blocking
+   "getOption"      channel-get-option
+   "setOption"      channel-set-option!
+   "supportedOptions" channel-supported-options
    "close"          (fn [ch] (close-owner! ch))
    "read"           channel-read!
    "write"          channel-write!
@@ -2126,7 +2181,8 @@
     (jolt.host/ref-put! :family family)
     (jolt.host/ref-put! :any-family? any-family?)
     (jolt.host/ref-put! :closed? false)
-    (jolt.host/ref-put! :bound? false)))
+    (jolt.host/ref-put! :bound? false)
+    (jolt.host/ref-put! :options {})))
 
 (defn- open-server-channel
   ([] (new-server-channel native/af-inet (new-fd! native/af-inet) true))
@@ -2158,7 +2214,7 @@
         have (jolt.host/ref-get ch :family)]
     (when (and (inet6? inet) (= have native/af-inet) (not (jolt.host/ref-get ch :any-family?)))
       (throw (java.nio.channels.UnsupportedAddressTypeException.)))
-    (let [[fd fam] (bind-listen! inet port backlog nil)
+    (let [[fd fam] (bind-listen! inet port backlog (jolt.host/ref-get ch :options))
           old (locking ch
                 (when-not (jolt.host/ref-get ch :closed?)
                   (let [o (jolt.host/ref-get ch :fd)]
@@ -2221,6 +2277,9 @@
    "isOpen"         (fn [ch] (not (jolt.host/ref-get ch :closed?)))
    "isBlocking"     (fn [_] true)
    "configureBlocking" configure-blocking
+   "getOption"      channel-get-option
+   "setOption"      channel-set-option!
+   "supportedOptions" channel-supported-options
    "getLocalAddress" (fn [ch] (ensure-channel-open! ch) (jolt.host/ref-get ch :local-addr))
    "toString"       server-channel->str})
 
