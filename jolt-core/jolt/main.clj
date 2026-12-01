@@ -6,7 +6,6 @@
   (:require [jolt.deps :as deps]
             [jolt.aspects :as aspects]
             [clojure.edn :as edn]
-            [clojure.java.io :as io]
             [jolt.deps.path :as dpath]
             [jolt.main.natives :as natives]
             [clojure.string :as str]))
@@ -1131,85 +1130,87 @@
 
 (defn- project-path [path]
   (when path
-    (let [file (io/file path)]
-      (str (if (.isAbsolute file) file (io/file (project-dir) path))))))
+    (let [file (java.io.File. path)]
+      (str (if (.isAbsolute file) file (java.io.File. (project-dir) path))))))
+
+(def ^:private aspects-usage
+  (str "usage: jolt aspects plan | jolt aspects explain [REPORT] | "
+       "jolt aspects manifest [--check]"))
+
+(defn- aspects-manifest-path [aspect-authoring]
+  (let [configured (:manifest aspect-authoring)]
+    (when-not (string? configured)
+      (throw (ex-info "jolt aspects manifest needs :jolt/aspects :manifest path"
+                      {:jolt/aspects aspect-authoring})))
+    configured))
+
+(defn- render-aspects-manifest [aspect-authoring]
+  (let [temp-dir (java.nio.file.Files/createTempDirectory
+                  "jolt-aspects-"
+                  (into-array java.nio.file.attribute.FileAttribute []))]
+    (try
+      (binding [*compile-path* (str temp-dir)]
+        (aspects/render-manifest
+         (aspects/collect-manifest aspect-authoring compile)))
+      (finally
+        (jolt.host/delete-tree! (str temp-dir))))))
+
+(defn- cmd-aspects-manifest [check-arg extra]
+  (when (or (seq extra) (and check-arg (not= "--check" check-arg)))
+    (throw (ex-info "usage: jolt aspects manifest [--check]"
+                    {:args (vec (cons check-arg extra))})))
+  (let [{:keys [aspect-authoring] :as resolved} (resolve-current)
+        _ (apply-project-roots! resolved)
+        configured-path (aspects-manifest-path aspect-authoring)
+        file (java.io.File. (project-path configured-path))
+        rendered (render-aspects-manifest aspect-authoring)]
+    (if check-arg
+      (if (and (.isFile file) (= rendered (slurp file)))
+        (println (str "aspect manifest is current: " configured-path))
+        (throw (ex-info (str "generated aspect manifest is stale: " configured-path)
+                        {:manifest configured-path})))
+      (do
+        (when-some [parent (.getParentFile file)]
+          (.mkdirs parent))
+        (spit file rendered)
+        (println (str "wrote aspect manifest: " configured-path))))))
+
+(defn- aspects-plan [build]
+  (aspects/plan-data
+   (aspects/resolve-build-config
+    (:aspects build) (project-path (:aspect-report build))
+    (:allow-control-aspects build))))
+
+(defn- cmd-aspects-explain [build plan report-arg]
+  (let [explicit? (some? report-arg)
+        report-path (or (project-path report-arg) (project-path (:aspect-report build)))
+        report-file (when report-path (java.io.File. report-path))
+        _ (when (and explicit? (not (.isFile report-file)))
+            (throw (ex-info (str "aspect report not found: " report-arg)
+                            {:report report-arg})))
+        report (when (and report-file (.isFile report-file))
+                 (edn/read-string (slurp report-file)))
+        label (when report
+                (if explicit? report-arg
+                    (or (:aspect-report build) "configured build report")))]
+    (run! println (aspects/explain-lines plan report label))))
 
 (defn- cmd-aspects [more]
-  (let [[subcommand report-arg & extra] more]
-    (when (nil? subcommand)
-      (throw (ex-info
-              (str "usage: jolt aspects plan | jolt aspects explain [REPORT] | "
-                   "jolt aspects manifest [--check]")
-              {:args (vec more)})))
-    (if (= "manifest" subcommand)
+  (let [[subcommand report-arg & extra] more
+        usage! #(throw (ex-info aspects-usage {:args (vec more)}))]
+    (case subcommand
+      "manifest" (cmd-aspects-manifest report-arg extra)
+      ("plan" "explain")
       (do
-        (when (or (seq extra)
-                  (and report-arg (not= "--check" report-arg)))
-          (throw (ex-info "usage: jolt aspects manifest [--check]"
-                          {:args (vec more)})))
-        (let [{:keys [aspect-authoring] :as resolved}
-              (resolve-current)
-              _ (apply-project-roots! resolved)
-              configured-path (:manifest aspect-authoring)
-              _ (when-not (string? configured-path)
-                  (throw (ex-info
-                          "jolt aspects manifest needs :jolt/aspects :manifest path"
-                          {:jolt/aspects aspect-authoring})))
-              path (project-path configured-path)
-              file (io/file path)
-              temp-dir (java.nio.file.Files/createTempDirectory
-                        "jolt-aspects-"
-                        (into-array java.nio.file.attribute.FileAttribute []))]
-          (try
-            (let [rendered
-                  (binding [*compile-path* (str temp-dir)]
-                    (aspects/render-manifest
-                     (aspects/collect-manifest aspect-authoring compile)))]
-              (if (= "--check" report-arg)
-                (if (and (.isFile file) (= rendered (slurp file)))
-                  (println (str "aspect manifest is current: " configured-path))
-                  (throw (ex-info (str "generated aspect manifest is stale: "
-                                       configured-path)
-                                  {:manifest configured-path})))
-                (do
-                  (when-some [parent (.getParentFile file)]
-                    (.mkdirs parent))
-                  (spit file rendered)
-                  (println (str "wrote aspect manifest: " configured-path)))))
-            (finally
-              (jolt.host/delete-tree! (str temp-dir))))))
-      (do
-        (when (or (seq extra)
-                  (and (= "plan" subcommand) report-arg)
-                  (not (contains? #{"plan" "explain"} subcommand)))
-          (throw (ex-info
-                  (str "usage: jolt aspects plan | jolt aspects explain [REPORT] | "
-                       "jolt aspects manifest [--check]")
-                  {:args (vec more)})))
+        (when (or (seq extra) (and (= "plan" subcommand) report-arg))
+          (usage!))
         (let [{:keys [build] :as resolved} (resolve-current)
               _ (apply-project-roots! resolved)
-              configured-report (project-path (:aspect-report build))
-              config (aspects/resolve-build-config
-                      (:aspects build) configured-report
-                      (:allow-control-aspects build))
-              plan (aspects/plan-data config)]
-          (case subcommand
-            "plan" (prn plan)
-            "explain"
-            (let [explicit? (some? report-arg)
-                  report-path (or (project-path report-arg) configured-report)
-                  report-file (some-> report-path io/file)
-                  _ (when (and explicit? (not (.isFile report-file)))
-                      (throw (ex-info (str "aspect report not found: " report-arg)
-                                      {:report report-arg})))
-                  report (when (and report-file (.isFile report-file))
-                           (edn/read-string (slurp report-file)))
-                  label (when report
-                          (if explicit? report-arg
-                              (or (:aspect-report build)
-                                  "configured build report")))]
-              (run! println
-                    (aspects/explain-lines plan report label)))))))))
+              plan (aspects-plan build)]
+          (if (= "plan" subcommand)
+            (prn plan)
+            (cmd-aspects-explain build plan report-arg))))
+      (usage!))))
 
 (defn- cmd-build [more]
   (let [{:keys [project-paths embed-dirs] :as resolved} (resolve-current)]
@@ -1456,6 +1457,9 @@
     "-Sforce"   (apply -main more)
     "-Sthreads" (apply -main (rest more))))
 
+;; `build` and the aspect compiler's introspection command beside it.
+(def ^:private build-commands {"build" cmd-build "aspects" cmd-aspects})
+
 (defn- run-command
   "Runs CMD: a built-in command, a main option, a file, or else a task."
   [cmd more]
@@ -1466,8 +1470,7 @@
     "path"         (cmd-path)
     "tasks"        (cmd-tasks)
     "completions"  (cmd-completions more)
-    "build"        (cmd-build more)
-    "aspects"      (cmd-aspects more)
+    ("build" "aspects") ((build-commands cmd) more)
     ;; -Sdeps '<edn>' — an extra deps.edn map merged last into the chain,
     ;; bound around the re-dispatch of the remaining argv.
     "-Sdeps"

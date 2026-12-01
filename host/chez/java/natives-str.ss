@@ -1063,9 +1063,7 @@
       (jolt-with-mutex jolt-str-intern-mu
         (or (hashtable-ref jolt-str-intern-pool s #f)
             (begin (hashtable-set! jolt-str-intern-pool s s) s)))))
-(define (jolt-str-get-bytes s cs)
-  ;; All charset branches produce fresh storage, relinquished by this call.
-  (na-owned-bv->bytearray (charset-encode-bv s cs)))
+(define (jolt-str-get-bytes s cs) (na-byte-array (charset-encode-bv s cs)))
 
 ;; Private compiler primitive for the Durable V1 one-field WAL record.  Its
 ;; output is exactly {"sql":<JSON string>} followed by LF.  Keep this narrow:
@@ -1111,7 +1109,7 @@
           ((fx= i n)
            (put-bytevector port buffer 0 at)
            (put-bytevector port durable-wal-suffix)
-           (na-owned-bv->bytearray (extract)))
+           (na-bv->bytearray (extract)))
           ((fx> at limit)
            (put-bytevector port buffer 0 at)
            (loop i 0))

@@ -329,6 +329,9 @@
 (def-var! "jolt.host" "array-value?" (lambda (x) jolt-nil))
 ;; concurrency.ss is not in this boot, so there are no agent threads to mark
 (def-var! "jolt.host" "agent-threads-daemon!" (lambda () jolt-nil))
+;; The fiber running this code, or nil. clojure.core's control-advice runtime
+;; (the aspect compiler line) records it as a proceed's owner.
+(def-var! "jolt.host" "current-fiber" (lambda () (or (jolt-current-fiber) jolt-nil)))
 (def-var! "jolt.host" "callable-host?"
   (lambda (x) (if (jolt-multifn? x) #t jolt-nil)))
 ;; jolt.profile's host surface. Chez defines it in source-registry.ss, which

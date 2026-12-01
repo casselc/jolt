@@ -351,7 +351,6 @@ selfhost:
 # Value-model and builder/writer materialization unit tests on Chez.
 values:
 	@$(CHEZ) --script test/chez/values-test.ss
-	@$(CHEZ) --script test/chez/string-builder-materialize.ss
 
 # Explicit representation domains keep legacy callbacks unrestricted.
 .PHONY: callbackdomains
@@ -1122,7 +1121,6 @@ loadercache: testbin
 # words rather than leave to Chez's expander.
 ffi:
 	@$(CHEZ) --script test/chez/ffi-binding-test.ss
-	@$(CHEZ) --script test/chez/ffi-zero-block-test.ss
 	@$(CHEZ) --script test/chez/ffi-write-array-direct-test.ss
 	@sh test/chez/ffi-widths-test.sh "$(CHEZ)"
 	@sh test/chez/ffi-layout-test.sh "$(CHEZ)"
@@ -1516,7 +1514,6 @@ recfold:
 # widening, and that a boxed array of a typed kind still behaves.
 arraybacking:
 	@$(CHEZ) --script test/chez/array-backing-test.ss
-	@$(CHEZ) --script test/chez/owned-byte-results-test.ss
 
 # A large byte array (64KB up) is one the collector marks in place, never copies:
 # Chez pins a huge allocation only when it takes fresh segments, and an unpinned

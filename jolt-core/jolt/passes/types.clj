@@ -135,28 +135,20 @@
    ;; one counter for globally fresh inline binders and aspect-weaving locals.
    :dirty (atom false)
    :fresh-counter (atom 0)
-   ;; Build-selected instrumentation is compilation-unit state too. Keeping the
-   ;; selected descriptors and match evidence here prevents an in-process build
-   ;; from leaking aspects into a later plain build.
-   :aspects (atom [])
-   :aspect-build-identity (atom "plain")
-   :aspect-matches (atom {})
-   ;; Compiler effect evidence is phase-scoped and compilation-unit local.  IR
-   ;; annotations are not authoritative because optimizer rewrites may replace
-   ;; nodes; jolt.passes.effects recomputes these registries at each checkpoint.
+   ;; Fork-only (aspect compiler line). Build-selected instrumentation and its
+   ;; match evidence are unit state, so an in-process build cannot leak aspects
+   ;; into a later plain one. Effect evidence is phase-scoped and recomputed at
+   ;; each checkpoint by jolt.passes.effects, since optimizer rewrites replace
+   ;; nodes. :effect-strict? is set by jolt.aspects/configure-unit! for a `jolt
+   ;; build` unit, where a subject summarized two ways in one phase is a
+   ;; failure (a session unit recompiles source and replaces). :effect-form-piece
+   ;; is the index of the compiled root within a reader form the driver split
+   ;; into several roots (the ns form), else nil.
+   :aspects (atom []) :aspect-build-identity (atom "plain") :aspect-matches (atom {})
    :effect-phase-roots (atom {:plain {} :woven {} :optimized {}})
-   :effect-analysis-context (atom nil)
-   :effect-source-ids (atom {})
-   :effect-declarations (atom {})
-   :effect-reports (atom {})
-   :effect-findings (atom [])
-   ;; Set by jolt.aspects/configure-unit! for a `jolt build` unit: there a
-   ;; subject summarized two different ways in one phase is a compiler
-   ;; consistency failure. A session unit recompiles source and replaces.
-   :effect-strict? (atom false)
-   ;; The index of the compiled root within one reader form, while the driver
-   ;; compiles a form it split into several roots (the ns form); nil otherwise.
-   :effect-form-piece (atom nil)
+   :effect-analysis-context (atom nil) :effect-source-ids (atom {})
+   :effect-declarations (atom {}) :effect-reports (atom {}) :effect-findings (atom [])
+   :effect-strict? (atom false) :effect-form-piece (atom nil)
    ;; jolt.passes.facts keeps only the most recently requested body revision.
    :body-facts (atom nil)})
 

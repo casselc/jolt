@@ -17,7 +17,8 @@
   Definitions are ordered so only `analyze` (mutually recursive) is forward
   declared — the bootstrap compiles forward refs through var cells, but keeping
   them to one keeps the compiled namespace simple."
-  (:require [jolt.ir :refer [const local var-ref the-var host-ref if-node do-node invoke
+  (:require [jolt.aspect-contracts :as aspect-contracts]
+            [jolt.ir :refer [const local var-ref the-var host-ref if-node do-node invoke
                              coerce-node
                              def-node let-node fn-node vector-node map-node set-node
                              quote-node throw-node host-static host-new]]
@@ -699,25 +700,6 @@
         node))
     (if pos (assoc node :pos pos) node)))
 
-(def ^:private aspect-entry-meta-keys
-  #{:jolt.aspects/id :jolt.aspects/role :jolt.aspects/arity})
-
-(defn- aspect-entry-from-meta [m]
-  (let [present (select-keys m aspect-entry-meta-keys)]
-    (when (seq present)
-      (let [id (:jolt.aspects/id present)
-            role (:jolt.aspects/role present)
-            arity (:jolt.aspects/arity present)]
-        (when-not (keyword? id)
-          (throw ":jolt.aspects/id metadata must be a keyword"))
-        (when-not (keyword? role)
-          (throw ":jolt.aspects/role metadata must be a keyword"))
-        (when (and (some? arity)
-                   (not (and (int? arity) (not (neg? arity)))))
-          (throw ":jolt.aspects/arity metadata must be a non-negative integer"))
-        (cond-> {:id id :role role}
-          (some? arity) (assoc :arity arity))))))
-
 (defn- analyze-def [ctx items env]
   ;; The reference's arity rule: a docstring may sit between name and value, so
   ;; four elements are allowed only when the third is a string.
@@ -744,8 +726,7 @@
       (let [nm (form-sym-name name-sym)
             cur (compile-ns ctx)
             declared-meta (or (form-sym-meta name-sym) {})]
-        (when (aspect-entry-from-meta declared-meta)
-          (throw "jolt aspect entry metadata requires an initialized function definition"))
+        (aspect-contracts/reject-declared-entry! declared-meta)
         (host-intern! ctx cur nm)
         ;; keep the reader meta: (def ^:dynamic *x*) must be bindable before
         ;; its root is set (the backend emits set-var-meta! beside declare-var!).
@@ -770,16 +751,14 @@
                         (let [c (resolve-class-hint tag-name)]
                           (if c (assoc base0 :tag c) base0))
                         base0)
-            aspect-entry (aspect-entry-from-meta base-meta)
-            runtime-meta (apply dissoc base-meta aspect-entry-meta-keys)
+            runtime-meta (aspect-contracts/runtime-meta base-meta)
             node-meta (if has-doc (assoc runtime-meta :doc (nth items 2)) runtime-meta)]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
         (let [init (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag))
-              _ (when (and aspect-entry (not= :fn (:op init)))
-                  (throw "jolt aspect entry metadata requires a function definition"))
-              node (cond-> (def-node cur nm init node-meta)
-                     aspect-entry (assoc :aspect-entry aspect-entry))
+              ;; :aspect-entry: the def's namespaced aspect metadata, which the
+              ;; aspect pass consumes and runtime var meta omits
+              node (aspect-contracts/attach-entry (def-node cur nm init node-meta) init base-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 
@@ -1522,43 +1501,6 @@
          _ (when ebox (reset! ebox prev))]
     (stamp-def ctx env form node)))
 
-(defn- aspect-marker-declaration [form]
-  (when-not (form-map? form)
-    (throw "jolt.aspects/at declaration must be a literal map"))
-  (let [declaration
-        (reduce
-         (fn [result pair]
-           (let [k (first pair) v (second pair)]
-             (when-not (and (form-keyword? k)
-                            (contains? #{:id :role} k))
-               (throw (str "jolt.aspects/at unsupported declaration key: " k)))
-             (when-not (form-keyword? v)
-               (throw (str "jolt.aspects/at " k " must be a literal keyword")))
-             (assoc result k v)))
-         {}
-         (form-map-pairs form))]
-    (when-not (= #{:id :role} (set (keys declaration)))
-      (throw "jolt.aspects/at declaration needs exactly :id and :role"))
-    declaration))
-
-;; Cooperative expression marker. `jolt.aspects/at` macroexpands to the
-;; qualified jolt.aspects/__at form; the annotation is compiler-only and back
-;; ends never emit the fallback wrapper in an ordinary unwoven build.
-(defn- aspect-marker-form? [head]
-  (and (form-sym? head) (= "jolt.aspects" (form-sym-ns head))
-       (= "__at" (form-sym-name head))))
-
-(defn- analyze-aspect-marker [ctx items env]
-  (when-not (= 3 (count items))
-    (throw "jolt.aspects/at expects a declaration and one call expression"))
-  (let [declaration (aspect-marker-declaration (nth items 1))
-        node (analyze ctx (nth items 2) env)]
-    (when-not (= :invoke (:op node))
-      (throw "jolt.aspects/at expression must analyze to a function call"))
-    (when (:aspect-marker node)
-      (throw "jolt.aspects/at cannot mark the same call more than once"))
-    (assoc node :aspect-marker declaration)))
-
 ;; The jolt.ffi special form a head names: always emitted fully-qualified by
 ;; the jolt.ffi macros, so aliases resolve.
 (defn- ffi-form-name [head]
@@ -1729,8 +1671,8 @@
           (and (form-sym? head) (not shadowed)
                (not (contains? handled sf-name)) (form-macro? ctx head))
             (analyze-macro-call ctx head form env)
-          (aspect-marker-form? head)
-            (analyze-aspect-marker ctx items env)
+          (aspect-contracts/marker-form? head)
+            (aspect-contracts/analyze-marker #(analyze ctx % env) items)
           (ffi-form-name head)
             (analyze-ffi-form ctx (ffi-form-name head) items (child-env ctx form env nil))
           (native-form? head)

@@ -694,6 +694,20 @@
     (swap! (:effect-findings unit) into findings)
     findings))
 
+;; What the optimizer ADDS is reported, not refused. The 0.8.32 passes rewrite
+;; a call into a guarded specialization that names runtime helpers and core
+;; fns the source never called (jolt.passes.loop-maps, the fused transducers,
+;; guarded inlining), each beside the original call as its fallback, so a
+;; subject's optimized closure legitimately grows. What stays a hard failure is
+;; everything about what the source and the weave promised: a plain effect,
+;; witness or unresolved call that goes missing, a changed aspect-site set, and
+;; a subject or phase that disappears. The build report counts these per rule.
+(def ^:private advisory-rules
+  #{:jolt.rule/optimization-adds-no-effect
+    :jolt.rule/optimization-adds-no-unknown
+    :jolt.rule/optimization-adds-no-unknown-witness
+    :jolt.rule/optimization-adds-no-unresolved-call})
+
 (defn verify-phases!
   "Finalize and verify every currently recorded compiler phase."
   [unit]
@@ -703,16 +717,20 @@
                 (when (empty? (get (phase-report unit phase) :summaries))
                   {:rule :jolt.rule/phase-has-subjects :phase phase}))
               [:plain :woven :optimized])
-        findings (into (vec empty-phases)
-                       (into (verify-transition! unit :plain :woven)
-                             (verify-transition! unit :woven :optimized)))]
+        all (into (vec empty-phases)
+                  (into (verify-transition! unit :plain :woven)
+                        (verify-transition! unit :woven :optimized)))
+        findings (vec (remove #(contains? advisory-rules (get % :rule)) all))
+        advisories (filter #(contains? advisory-rules (get % :rule)) all)]
     (when (seq findings)
       (throw (ex-info "Jolt effect-analysis phase invariant failed"
                       {:findings findings})))
-    {:schema 1
-     :analysis "jolt.effects/verification-v1"
-     :phases [:plain :woven :optimized]
-     :findings []}))
+    (cond-> {:schema 1
+             :analysis "jolt.effects/verification-v1"
+             :phases [:plain :woven :optimized]
+             :findings []}
+      (seq advisories)
+      (assoc :advisories (into (sorted-map) (frequencies (map :rule advisories)))))))
 
 (defn- ordered-set [xs]
   (vec (sort-by pr-str xs)))

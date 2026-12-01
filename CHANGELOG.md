@@ -31,7 +31,9 @@ upstream 0.8.32. Everything below this section is upstream's changelog.
   `alt-claim-pair!`), atomic publication of runtime FASL cache entries (upstream's
   `bld-cache-put!`), multi-line dependency-fetch classification in the deps
   smoke, registration-time callback arity specialization (upstream's
-  `seam-invoke`), and the fiber park-handoff layer with its
+  `seam-invoke`), adopted byte results for `String.getBytes` and the WAL
+  encoder (a byte array's storage must be upstream's non-moving copy), and
+  the fiber park-handoff layer with its
   `JOLT_FIBER_TRACE_LIMIT` ring and Quint model (upstream rewrote parking
   around the carrier mutex and interrupts). The fork's regression cases for
   close ownership and pair claims are kept and pass against upstream's runtime.
@@ -42,6 +44,11 @@ upstream 0.8.32. Everything below this section is upstream's changelog.
   summarized two ways in one phase fails only a `jolt build` (a session
   recompiles source and replaces the earlier observation); and the optimizer's
   record-hint guard `jolt.host/rec-type?` is a declared pure intrinsic.
+- **Evidence the optimizer adds is an advisory, not a build failure.** The
+  0.8.32 passes specialize a call behind a guard and name helpers the source
+  never called, so the `optimization-adds-*` rules now only count into the
+  effect report's `:advisories`. Lost source behavior, a changed aspect-site
+  set and a missing subject or phase still fail the build.
 - core.async: a transducer that returns `reduced` still completes the puts
   pending behind it without stepping them (`ac-abort!`), reapplied on
   upstream's channel code, which otherwise steps them through the finished
@@ -150,11 +157,6 @@ upstream 0.8.32. Everything below this section is upstream's changelog.
   complete bytevector-backed byte array to foreign memory. The destination
   still receives an independent synchronous copy; slices, range checks and
   legacy array backings keep their existing behavior.
-
-- Avoid a redundant byte-buffer copy for Chez String.getBytes and private WAL
-  output by transferring exclusively owned fresh storage. ByteArrayOutputStream
-  snapshots retain one isolation copy instead of two; public array constructors
-  and borrowed buffers keep their copying behavior.
 
 - Truthfully hinted `(aget ^shorts a i)` now uses the existing direct array-read
   helper, avoiding generic collection dispatch while retaining the ordinary

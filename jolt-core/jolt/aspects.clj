@@ -10,11 +10,16 @@
   and fixed-arity qualified function entries. Selectors are deterministic and
   strict, and none depends on source positions."
   (:require [clojure.edn :as edn]
-            [clojure.java.io :as io]
             [clojure.string :as str]
             [jolt.aspect-contracts :as contracts]
             [jolt.canonical-edn :as canonical]
             [jolt.ir :as ir]))
+
+;; clojure.java.io/resource, resolved when called: jolt.aspects is in the seed,
+;; and a static reference would leave an unbound var cell on a host that never
+;; loads clojure.java.io (jolt.main resolves it the same way).
+(defn- resource-url [path]
+  ((requiring-resolve 'clojure.java.io/resource) path))
 
 (def ^:private schema-version 1)
 (def ^:private weaver-version "jolt.aspect-ir/v1")
@@ -98,7 +103,7 @@
 (defn- resource-text [resource]
   (when-not (string? resource)
     (fail "selection :resource must be a string" {:resource resource}))
-  (if-let [url (io/resource resource)]
+  (if-let [url (resource-url resource)]
     (slurp url)
     (fail (str "manifest resource not found: " resource) {:resource resource})))
 
@@ -230,8 +235,8 @@
 
 (defn- provider-source [provider-ns]
   (let [base (str/replace provider-ns "." "/")]
-    (or (when-let [u (io/resource (str base ".clj"))] (slurp u))
-        (when-let [u (io/resource (str base ".cljc"))] (slurp u))
+    (or (when-let [u (resource-url (str base ".clj"))] (slurp u))
+        (when-let [u (resource-url (str base ".cljc"))] (slurp u))
         ;; Resolution below is authoritative. Keep a stable sentinel for a
         ;; provider supplied by a preloaded/host namespace without source.
         "::source-unavailable::")))
@@ -1104,7 +1109,7 @@
   "Atomically publish a previously validated report after artifact success."
   [config report]
   (when (and config report)
-    (when-let [parent (.getParentFile (io/file (:report config)))]
+    (when-let [parent (.getParentFile (java.io.File. (:report config)))]
       (.mkdirs parent))
     ;; Jolt's spit writes through a sibling temporary and renames on success.
     (spit (:report config) (str (canonical/canonical-str report) "\n"))
