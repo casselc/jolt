@@ -31,7 +31,8 @@
 ;; --- (2) a namespace whose load THROWS is not left marked loaded ----------
 (spit (str root "/b.clj") "(ns b) (throw (ex-info \"B-BOOM\" {}))")
 (let [e (try (require 'b) (catch :default e (in-ns 'loader-test) e))]
-  (chk "rollback: first load surfaces B-BOOM" (= (ex-message e) "B-BOOM")))
+  ;; as RT.load does: a CompilerException naming b.clj, the throw its cause
+  (chk "rollback: first load surfaces B-BOOM" (= (ex-message (ex-cause e)) "B-BOOM")))
 (chk "rollback: b/v undefined while b throws" (nil? (vof 'b 'v)))
 (spit (str root "/b.clj") "(ns b) (def v :fixed)")
 (require 'b)                                   ; plain require, no :reload
@@ -45,6 +46,27 @@
 (spit (str root "/d.clj") "(ns d) (def v 2)")
 (require 'c :reload-all)
 (chk ":reload-all: dep d reloaded transitively" (= (vof 'd 'v) 2))
+
+;; --- (3b) :reload-all reloads each lib ONCE, however many libs require it ---
+;; clojure.core binds a fresh *loaded-libs* for the extent, so a shared dependency
+;; reloads once and is then loaded again. jolt turned the dedup off for the whole
+;; extent instead, so every require site reloaded it again — a diamond doubled the
+;; work per level, and a real dependency graph ran for tens of minutes.
+(def reloads (atom 0))
+(.mkdirs (java.io.File. (str root "/dmd")))
+(spit (str root "/dmd/base.clj") "(ns dmd.base) (swap! loader-test/reloads inc)")
+(doseq [x ["l" "r"]]
+  (spit (str root "/dmd/" x "1.clj") (str "(ns dmd." x "1 (:require dmd.base))"))
+  (spit (str root "/dmd/" x "2.clj") (str "(ns dmd." x "2 (:require dmd.l1 dmd.r1))")))
+(spit (str root "/dmd/top.clj") "(ns dmd.top (:require dmd.l2 dmd.r2))")
+(require 'dmd.top)
+(chk ":reload-all once: initial load runs base once" (= @reloads 1))
+(reset! reloads 0)
+(require 'dmd.top :reload-all)
+(chk (str ":reload-all once: base reloaded exactly once (was " @reloads ")") (= @reloads 1))
+(reset! reloads 0)
+(require 'dmd.top :reload-all)
+(chk ":reload-all once: a second :reload-all reloads base again" (= @reloads 1))
 
 ;; --- (4) a data-reader fn that resolves but throws surfaces ---------------
 ;; useboom's #boom sits inside an uncalled fn body, so a silent fallback to a
@@ -112,6 +134,118 @@
 (chk "ns-binding: requiring ns's def interns in its own ns" (some? (ns-resolve 'nfy 'nfy-fn)))
 (chk "ns-binding: cross-ns call works"
      (= :ok (when-let [v (ns-resolve 'nfy 'nfy-fn)] ((deref v)))))
+
+;; --- (9) load-file and load put *ns* back after the file's ns form ---------
+;; Compiler.load binds *ns* for the duration, so a loaded file's `ns` form never
+;; leaks into the caller. jolt left *ns* on the loaded file's namespace, and the
+;; caller's next form resolved its aliases in the wrong place. Probed against
+;; JVM Clojure 1.12: both stay in the caller's namespace.
+(spit (str root "/lfa.clj") "(ns lfa) (def v :file)")
+(load-file (str root "/lfa.clj"))
+(chk "load-file: *ns* is the caller's afterwards" (= "loader-test" (str *ns*)))
+(chk "load-file: the file's def landed in its ns" (= :file (vof 'lfa 'v)))
+(spit (str root "/lfb.clj") "(ns lfb) (def v :load)")
+(load "/lfb")
+(chk "load: *ns* is the caller's afterwards" (= "loader-test" (str *ns*)))
+(chk "load: the file's def landed in its ns" (= :load (vof 'lfb 'v)))
+(spit (str root "/lfc.clj") "(ns lfc) (throw (ex-info \"LFC\" {}))")
+(try (load-file (str root "/lfc.clj")) (catch :default _ nil))
+(chk "load-file: *ns* is restored when the file throws" (= "loader-test" (str *ns*)))
+;; and it answers the value of the file's last form, as Compiler.load does
+;; (jolt answered nil); an empty file answers nil
+(spit (str root "/lfd.clj") "(def lfd-x 1)\n(+ lfd-x 2)\n(* 3 4)")
+(spit (str root "/lfe.clj") "")
+(chk "load-file: answers the last form's value" (= 12 (load-file (str root "/lfd.clj"))))
+(chk "load-file: an empty file answers nil" (nil? (load-file (str root "/lfe.clj"))))
+
+;; --- (10) :reload-all reloads the image's stdlib into ITS OWN namespaces ----
+;; clojure.string, clojure.walk and clojure.set are baked into the seed and had
+;; no ns form, so a :reload-all that reached them evaluated their source in the
+;; REQUIRING namespace: their defns landed there, and a macro it shadows (a `let`
+;; that does not expand in tail position) broke clojure.string's trim-newline
+;; with "Can only recur from tail position".
+(spit (str root "/shadowlet.clj")
+      (str "(ns shadowlet (:refer-clojure :exclude [let])"
+           " (:require [clojure.string :as s] [clojure.walk :as w] [clojure.set :as st]))"
+           " (defmacro let [bs & body] `(do (clojure.core/let ~bs ~@body) nil))"
+           " (defn f [] (s/upper-case \"x\"))"))
+(require 'shadowlet)
+(let [e (try (require 'shadowlet :reload-all) nil
+             (catch :default e (in-ns 'loader-test) e))]
+  (chk (str "reload-all-stdlib: reload succeeds (" (when e (ex-message e)) ")") (nil? e)))
+(chk "reload-all-stdlib: *ns* is the caller's afterwards" (= "loader-test" (str *ns*)))
+(chk "reload-all-stdlib: clojure.string defs did not land in the requirer"
+     (nil? (ns-resolve 'shadowlet 'trim-newline)))
+(chk "reload-all-stdlib: clojure.walk defs did not land in the requirer"
+     (nil? (ns-resolve 'shadowlet 'postwalk)))
+(chk "reload-all-stdlib: clojure.set defs did not land in the requirer"
+     (nil? (ns-resolve 'shadowlet 'difference)))
+(chk "reload-all-stdlib: clojure.string still works"
+     (= "ab" (clojure.string/trim-newline "ab\r\n")))
+(chk "reload-all-stdlib: the requirer still works"
+     (= "X" (when-let [v (ns-resolve 'shadowlet 'f)] ((deref v)))))
+
+;; --- (11) an unqualified `ns` / `in-ns` always means clojure.core's ---------
+;; A file's ns form is read in the REQUIRER's namespace. sci.core excludes `ns`
+;; and defines its own, so when :reload-all re-ran its ns form and that loaded
+;; clojure.tools.reader.reader-types, the dependency's `(ns ...)` resolved to
+;; sci.core/ns and failed "Unable to resolve symbol". The JVM's Compiler.lookupVar
+;; and resolve special-case both names to clojure.core, whatever the ns maps.
+(spit (str root "/ownnsdep.clj") "(ns ownnsdep) (def v :dep)")
+(spit (str root "/ownns.clj")
+      (str "(ns ownns (:refer-clojure :exclude [ns in-ns]) (:require ownnsdep))"
+           " (defn ns [] :own) (defn in-ns [] :own) (def v :ownns)"))
+(require 'ownns)
+(let [e (try (require 'ownns :reload-all) nil
+             (catch :default e (in-ns 'loader-test) e))]
+  (chk (str "own-ns: a ns that shadows `ns` reloads its deps (" (when e (ex-message e)) ")")
+       (nil? e)))
+(chk "own-ns: *ns* is the caller's afterwards" (= "loader-test" (str *ns*)))
+(chk "own-ns: its defs are intact" (= :ownns (vof 'ownns 'v)))
+(chk "own-ns: the dep reloaded into its own ns" (= :dep (vof 'ownnsdep 'v)))
+(chk "own-ns: ns-resolve of ns is clojure.core's" (= #'clojure.core/ns (ns-resolve 'ownns 'ns)))
+(chk "own-ns: ns-resolve of in-ns is clojure.core's"
+     (= #'clojure.core/in-ns (ns-resolve 'ownns 'in-ns)))
+
+;; --- (12) :reload of a namespace loaded from a file off the roots throws -----
+;; RT.load throws FileNotFoundException when a :reload finds no source on the
+;; classpath. A namespace load-file'd from outside every source root used to
+;; take the in-memory branch for AOT'd namespaces and reload as a silent no-op,
+;; so the caller kept running the old definitions.
+(def offroot (str (fs/create-temp-dir {:prefix "loader-offroot-"})))
+(spit (str offroot "/offroot.clj") "(ns offroot) (def v 1)")
+(load-file (str offroot "/offroot.clj"))
+(in-ns 'loader-test)
+(spit (str offroot "/offroot.clj") "(ns offroot) (def v 2)")
+(let [e (try (require 'offroot :reload) nil
+             (catch :default e (in-ns 'loader-test) e))]
+  (chk (str "off-root: :reload throws FileNotFoundException (got " (some-> e ex-message) ")")
+       (and e (re-find #"Could not locate offroot" (ex-message e))))
+  (chk "off-root: the message names the file it was loaded from"
+       (and e (clojure.string/includes? (ex-message e) "offroot.clj"))))
+(chk "off-root: the old definition is untouched" (= 1 (vof 'offroot 'v)))
+(chk "off-root: a plain require stays a no-op" (nil? (require 'offroot)))
+(chk "off-root: a built-in namespace still reloads quietly"
+     (nil? (require 'clojure.string :reload)))
+;; :reload-all forces every lib in its extent the same way: RT.load throws.
+(let [e (try (require 'offroot :reload-all) nil
+             (catch :default e (in-ns 'loader-test) e))]
+  (chk (str "off-root: :reload-all throws FileNotFoundException (got " (some-> e ex-message) ")")
+       (and (instance? java.io.FileNotFoundException e)
+            (re-find #"Could not locate offroot__init.class, offroot.clj or offroot.cljc on classpath"
+                     (ex-message e)))))
+(chk "off-root: :reload-all leaves the old definition" (= 1 (vof 'offroot 'v)))
+;; a script that did (in-ns 'scriptns) is not scriptns's source: RT.load's own
+;; message, without naming the script as if it were the namespace's file
+(spit (str offroot "/p6.clj") "(in-ns 'scriptns) (clojure.core/refer-clojure) (def v 1)")
+(load-file (str offroot "/p6.clj"))
+(in-ns 'loader-test)
+(let [e (try (require 'scriptns :reload) nil
+             (catch :default e (in-ns 'loader-test) e))]
+  (chk (str "in-ns script: :reload throws RT.load's message (got " (some-> e ex-message) ")")
+       (and (instance? java.io.FileNotFoundException e)
+            (= "Could not locate scriptns__init.class, scriptns.clj or scriptns.cljc on classpath."
+               (ex-message e)))))
 
 (if (empty? @failures)
   (println "LOADER OK")

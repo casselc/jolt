@@ -1,9 +1,12 @@
+;;   Portions of this file are adapted from jasentaa (https://github.com/rm-hull/jasentaa),
+;;   Copyright (c) 2016 Richard Hull. MIT License (licenses/MIT-jasentaa.txt).
+
 ;; Parser combinators, adapted from rm-hull/jasentaa (MIT).
 
 (ns jolt.parser.combinators
   (:require
    [jolt.parser.basic :refer [match from-re]]
-   [jolt.parser.monad :as m :refer [>>=]]
+   [jolt.parser.monad :as m]
    [jolt.parser.collections :refer [join]]))
 
 (defn and-then
@@ -65,10 +68,11 @@
   ([p] (or-else p (m/return nil)))
   ([p default] (or-else p (m/return default))))
 
-(defn any-of [& ps]
+(defn any-of
   "(a|b|c|...)
 
   Parse application any of the given parsers."
+  [& ps]
   (reduce or-else ps))
 
 (def space

@@ -8,25 +8,25 @@
                           (RFC 0006) + the inter-procedural driver API.
 
   run-passes (below) is the single entry the back end applies to every analyzed
-  form. The driver/checker fns the back end looks up by name (check-form,
-  infer-body, reinfer-def, set-rtenv!, take-diags!, …) are re-exported here via
-  :refer, so jolt.passes stays the only namespace the back end imports.
+  form. The host reaches the driver/checker fns (check-form, wp-infer!,
+  take-diags!, …) in jolt.passes.types directly, by var name.
 
   Portable Clojure: kernel-tier fns + seed primitives only."
-  (:require [jolt.host :refer [inline-enabled? inference-enabled? record-shapes protocol-methods stash-inline! var-redefined?]]
+  (:require [jolt.host :refer [inline-enabled? guarded-inline? inference-enabled? record-shapes protocol-methods
+                               stash-inline! var-redefined? site-const-salt form-char? form-literal?]]
             [jolt.aspects :as aspects]
             [jolt.passes.effects :as effects]
             [jolt.passes.fold :refer [const-fold]]
             [jolt.passes.numeric :as numeric]
-            [jolt.passes.inline :refer [inline-node flatten-lets scalar-replace direct-call-edges]]
-             [jolt.passes.types :refer [run-inference
-                                         check-form infer-body reinfer-def
-                                         set-rtenv! set-vtypes!
-                                        set-record-shapes! set-protocol-methods!
-                                        reset-escapes! collected-escapes
-                                        wp-infer! param-seeds-for param-num-seeds-for
-                                        set-check-mode! take-diags!
-                                        reinfer-inline-method-bodies]]))
+            [jolt.passes.inline :refer [inline-node flatten-lets scalar-replace direct-call-edges
+                                        begin-growth-budget! end-growth-budget! guarded-candidate?
+                                        number-psites]]
+            [jolt.passes.loop-maps :refer [lower-fixed-map-loops]]
+            [jolt.passes.types :refer [run-inference reinfer-def
+                                       set-record-shapes! set-protocol-methods!
+                                       param-seeds-for param-num-seeds-for
+                                       reinfer-inline-method-bodies]]
+            [jolt.passes.types.narrow :refer [guard-declared-records]]))
 
 ;; Cap on inline -> flatten -> scalar-replace -> const-fold iterations. Each pass
 ;; sets `dirty` when it rewrote something; the loop stops at a clean pass or here.
@@ -45,28 +45,6 @@
 (defn- inline-eligible? [ctx node]
   (and (jolt.ir/single-fixed-arity-fn-def? node)
        (not (jolt.ir/closed-world-opt-out? (:meta node)))
-       ;; ...and not array-hinted. A ^doubles/^longs/^ints param types its local
-       ;; through the ARITY (numeric/arity-env reads :ahints off it), and a spliced
-       ;; body has no arity -- the stash carries :nhints, which survive as a
-       ;; coerce-node on the wrapping let, but there is no coercion that says "this
-       ;; local is a flvector", so the copy falls off the unboxed path. bench/arrays
-       ;; went 229.7 -> 1272.6ms the moment :loop became spliceable and dot's
-       ;; (aget a i) started emitting jolt-nth instead of flvector-ref.
-       ;;
-       ;; Refused at the stash, so it is not a missed optimization discovered late:
-       ;; an array-hinted fn simply is not an inline candidate until the splicer can
-       ;; carry a param's array type, which needs the numeric pass to take a
-       ;; declared kind on a let-bound local. Costs nothing against the state before
-       ;; :loop landed -- these fns are nearly all loops, so none of them were
-       ;; spliceable then either.
-       ;;
-       ;; This covers EVERY array kind, not just :doubles. The boxed kinds have no
-       ;; unboxed path to fall off, but they do have jolt-vaget, and a spliced copy
-       ;; loses that too: measured, an (aget ^objects a i) in a spliceable fn emitted
-       ;; jolt-vaget in the standalone definition and jolt-nth in all three spliced
-       ;; copies -- which is every call on the hot path. Narrowing this to :doubles
-       ;; cost the entire boxed-array win and bought nothing.
-       (not (seq (:ahints (first (:arities (:init node))))))
        ;; ...and not a var this program defines more than once. A stash is a
        ;; promise that the body a call site copies is the body that var will
        ;; have, and a second def breaks it for every caller compiled before it:
@@ -90,6 +68,27 @@
        ;; ahead of its real defn is not a redefinition and stays spliceable.
        (not (var-redefined? ctx (:ns node) (:name node)))))
 
+;; Literals whose value has identity: one object per source site on the JVM, so
+;; every copy of a stashed body must hand back the same one (rt.ss
+;; jolt-site-const). A constant collection literal is one construction --
+;; its elements are part of it, not sites of their own.
+(defn- site-const? [n]
+  (let [op (:op n)]
+    (cond (= op :quote) (let [f (:form n)] (not (or (form-char? f) (form-literal? f))))
+          (= op :regex) true
+          (or (= op :vector) (= op :set) (= op :map)) (jolt.ir/const-coll-node? n)
+          :else false)))
+(defn- stamp-site-consts* [n prefix counter]
+  (cond (not (map? n)) n
+        (site-const? n) (assoc n :site-id (str prefix (let [k @counter] (swap! counter inc) k)))
+        :else (jolt.ir/map-ir-children (fn [c] (stamp-site-consts* c prefix counter)) n)))
+;; Stamp each identity-carrying literal in a def that is about to be stashed for
+;; splicing. The def's own emission takes the stamped node too, so a call that
+;; runs the fn and one that runs a spliced copy see the same object.
+(defn- stamp-site-consts [ctx node]
+  (stamp-site-consts* node (str (:ns node) "/" (:name node) "#" (site-const-salt ctx) ":")
+                      (atom 0)))
+
 (defn- stash-of [node]
   (let [a (first (:arities (:init node)))]
     ;; :phints are the declared ^Record param hints. They are a user DECLARATION,
@@ -97,8 +96,15 @@
     ;; no caller type could be inferred — so a splice has to carry them for the
     ;; same reason it carries :nhints. The splicer puts them on the substituted
     ;; locals (try-inline rec-hint), since the copy has no arity to hang them on.
+    ;; :ahints (^longs/^doubles/... params) are spliced like :nhints: each binds
+    ;; once under a :coerce of its kind, which is how the numeric pass types an
+    ;; array local whether it came from a let or a param.
     {:params (:params a) :body (:body a) :nhints (:nhints a) :phints (:phints a)
+     :ahints (:ahints a) :wp-seeded (:wp-seeded a)
      :ret (:ret-nhint a)
+     ;; a guarded splice's token: the one the def stamps its var with (nil
+     ;; under direct-link, whose splices are unguarded)
+     :token (:inline-token node)
      ;; the stash-graph edges splice-cycle-member? (inline.clj) walks to refuse
      ;; inlining a recursive cluster; computed once here, on the analyzed body.
      :calls (direct-call-edges (:body a))}))
@@ -108,7 +114,8 @@
   synthetic ^double hints, so the numeric pass unboxes a hintless fn whose callers
   all pass flonums (the entry coercion jolt->fl is a no-op on a proven
   flonum). Only un-hinted params are added — an explicit hint wins. A no-op unless
-  the closed-world fixpoint typed a param :double (param-num-seeds-for)."
+  the closed-world fixpoint typed a param :double (param-num-seeds-for). :wp-seeded
+  names them, since a cast on one answers as the JVM's boxed cast does (numeric)."
   [unit node]
   (let [seeds (when (= :def (:op node)) (param-num-seeds-for unit (str (:ns node) "/" (:name node))))
         f (:init node)]
@@ -116,7 +123,8 @@
       (let [a (first (:arities f))
             have (into #{} (map first (:nhints a)))
             add (for [[p k] seeds :when (not (have p))] [p k])]
-        (assoc node :init (assoc f :arities [(assoc a :nhints (vec (concat (:nhints a) add)))])))
+        (assoc node :init (assoc f :arities [(assoc a :nhints (vec (concat (:nhints a) add))
+                                                   :wp-seeded (set (map first add)))])))
       node)))
 
 (defn record-effect-phase!
@@ -160,9 +168,127 @@
 ;; JOLT_WP_TRACE=1 also reports each def whose inline fixpoint ran more than one
 ;; round (see jolt.passes.types wp-trace?).
 (def ^:private wp-trace? (jolt.host/getenv "JOLT_WP_TRACE"))
+;; JOLT_PASS_TRACE=1 accumulates each run-passes phase's wall time and prints a
+;; window sum every 500 timed phases, so where a build's per-form cost sits can
+;; be read without a profiler (the phase names are the units below: :inline is
+;; the fixpoint, :infer reinfer-def/run-inference, :pm-bodies the inline-method
+;; body re-infers, :numeric numeric/annotate).
+(def ^:private pass-trace? (jolt.host/getenv "JOLT_PASS_TRACE"))
+(def ^:private pass-trace (atom {:n 0 :sums {}}))
+(defn- pt [phase f]
+  (if pass-trace?
+    (let [t0 (System/nanoTime)
+          v (f)
+          dt (- (System/nanoTime) t0)
+          st (swap! pass-trace (fn [st]
+                                 (-> st (update :n inc)
+                                     (update-in [:sums phase] (fnil + 0) dt))))]
+      (when (zero? (mod (:n st) 500))
+        (println (str "[passes] " (:n st) " phases "
+                      (into (sorted-map) (map (fn [[k v]] [k (quot v 1000000)])) (:sums st))))
+        (reset! pass-trace {:n 0 :sums {}}))
+      v)
+    (f)))
 (defn- report-ir! [phase node]
   (run! (fn [p] (println (str "IR-VALIDATE [" phase "] " p)))
         (jolt.ir/tree-problems node)))
+
+;; A ^Record hint the program wrote becomes a type test around the hinted
+;; body (types/narrow.clj guard-declared-records): the inference that follows trusts
+;; only what the test proves. Before the stash, so a spliced copy carries the
+;; test with it. The dev path never types a hint, so it keeps the plain body.
+(defn- prepare-node [node ctx]
+  (let [node (if (or (inline-enabled? ctx) (inference-enabled? ctx))
+               (guard-declared-records node (record-shapes ctx))
+               node)]
+    (cond
+      (not (= :def (:op node))) node
+      (and (inline-enabled? ctx) (inline-eligible? ctx node)) (stamp-site-consts ctx node)
+      ;; Guarded (open-world) splicing stashes only a body small enough to
+      ;; splice, so the spine keeps no IR it will never copy, and gives the def
+      ;; the token its var is stamped with as it runs (rt.ss jolt-inline-mark!):
+      ;; the guard of every copy compares against that stamp.
+      (and (guarded-inline? ctx) (inline-eligible? ctx node) (guarded-candidate? node))
+      (assoc (stamp-site-consts ctx node)
+             :inline-token (str (:ns node) "/" (:name node) (site-const-salt ctx)))
+      :else node)))
+
+;; stash an inline-eligible defn so later call sites can splice it (closed-world
+;; optimization only). Done before optimizing, from the analyzed node.
+;;
+;; A def that is NOT eligible clears the entry rather than leaving it alone. The
+;; stash table is process-global and shared across compilations on purpose (that
+;; is what makes cross-namespace splicing work), so "no stash written" is not the
+;; same as "no stash": a previous compilation in this process — the pass gates
+;; compile many small programs in one — can have left one under the same fqn, and
+;; a refusal that only declines to overwrite would splice it. Storing nil is the
+;; removal: inline-ir hands it back as nil and try-inline treats that as no stash.
+(defn- stash-def! [ctx node]
+  (when (= :def (:op node))
+    (cond
+      (inline-enabled? ctx)
+      (pt :stash (fn [] (stash-inline! ctx (:ns node) (:name node)
+                                       (when (inline-eligible? ctx node) (stash-of node)))))
+      ;; prepare-node gave a guarded candidate its token; any other def of the
+      ;; name clears what an earlier def of it stashed
+      (guarded-inline? ctx)
+      (stash-inline! ctx (:ns node) (:name node)
+                     (when (:inline-token node) (stash-of node))))))
+
+;; The inference tail both optimizing modes share, over the already-optimized node.
+(defn- infer-optimized [unit opt]
+  ;; a top-level def whose params the whole-program fixpoint typed gets
+  ;; reinferred with those seeds (record types flow in from its callers);
+  ;; everything else takes the ordinary per-form inference.
+  (let [seeds (when (= :def (:op opt)) (param-seeds-for unit (str (:ns opt) "/" (:name opt))))
+        ir1 (pt :pm-bodies (fn [] (reinfer-inline-method-bodies unit opt)))
+        ir2 (pt :infer (fn [] (if seeds (reinfer-def unit ir1 seeds) (run-inference unit ir1))))]
+    ;; a final const-fold after inference propagates any predicate folded to a
+    ;; constant, collapsing the `if` it gates to the taken branch; then inject
+    ;; any whole-program :double param hints for the numeric pass.
+    (pt :nhints (fn [] (inject-wp-nhints unit (const-fold ir2))))))
+
+;; Full inline + inference (optimize + direct-link).
+(defn- optimize-inline [node ctx unit]
+  ;; install the record-ctor shapes ONCE on the unit — the inline record fold and
+  ;; the back end's direct-ctor emit read it from there (jolt.op-registry holds the
+  ;; unit pointer), no separate registries. Protocol methods for devirtualization.
+  (let [_ (pt :setup (fn [] (set-record-shapes! unit (record-shapes ctx))
+                             (set-protocol-methods! unit (protocol-methods ctx))
+                             (begin-growth-budget! node)))
+        opt (pt :inline (fn [] (loop [i 0 n (const-fold node)]
+                                (reset! (:dirty unit) false)
+                                (let [n2 (const-fold (scalar-replace (flatten-lets (inline-node n ctx))))]
+                                  (if (and @(:dirty unit) (< i inline-fixpoint-cap))
+                                    (recur (inc i) n2)
+                                    (do (when (and wp-trace? (pos? i))
+                                          (println (str "[inline] " (:ns node) "/" (:name node) " rounds " (inc i))))
+                                        n2))))))
+        _ (pt :growth (fn [] (end-growth-budget!)))]
+    (infer-optimized unit (pt :loop-fields (fn [] (lower-fixed-map-loops opt))))))
+
+;; Guarded inlining (the open-world spine, jolt.host/guarded-inline?): the same
+;; inline fixpoint, each splice behind a test that the callee's var still holds
+;; the fn its stash was taken from (jolt.passes.inline guarded-splice). No
+;; inference: the spine never ran it, and nothing here is closed-world.
+(defn- optimize-guarded [node ctx unit]
+  (let [_ (begin-growth-budget! node)
+        opt (loop [i 0 n (const-fold node)]
+              (reset! (:dirty unit) false)
+              (let [n2 (const-fold (scalar-replace (flatten-lets (inline-node n ctx))))]
+                (if (and @(:dirty unit) (< i inline-fixpoint-cap))
+                  (recur (inc i) n2)
+                  n2)))]
+    (end-growth-budget!)
+    opt))
+
+;; Inference mode (release/optimize without direct-link): inference without
+;; the inline fixpoint. Record shape + protocol caches are redefinition-safe.
+(defn- optimize-inference [node ctx unit]
+  (let [_ (pt :setup (fn [] (set-record-shapes! unit (record-shapes ctx))
+                             (set-protocol-methods! unit (protocol-methods ctx))))
+        opt (pt :fold (fn [] (const-fold node)))]
+    (infer-optimized unit opt)))
 
 (defn run-passes
   "All passes, in order. The back end applies this to every analyzed form.
@@ -216,66 +342,24 @@
   ;; A build configures its compilation unit before forms reach this pipeline.
   ;; Weave resolved calls before inference, inlining, direct linking, and tree
   ;; shaking. Plain builds and runtime compilation have no selected aspects.
-  (let [node (aspects/weave unit node)
-        _ (record-effect-phase! unit :woven node ctx)]
-  ;; stash an inline-eligible defn so later call sites can splice it (closed-world
-  ;; optimization only). Done before optimizing, from the analyzed node.
-  ;;
-  ;; A def that is NOT eligible clears the entry rather than leaving it alone. The
-  ;; stash table is process-global and shared across compilations on purpose (that
-  ;; is what makes cross-namespace splicing work), so "no stash written" is not the
-  ;; same as "no stash": a previous compilation in this process — the pass gates
-  ;; compile many small programs in one — can have left one under the same fqn, and
-  ;; a refusal that only declines to overwrite would splice it. Storing nil is the
-  ;; removal: inline-ir hands it back as nil and try-inline treats that as no stash.
-  (when (and (inline-enabled? ctx) (= :def (:op node)))
-    (stash-inline! ctx (:ns node) (:name node)
-                   (when (inline-eligible? ctx node) (stash-of node))))
-  (let [result
-        (numeric/annotate
-          (cond
-      ;; Full inline + inference (optimize + direct-link)
-      (inline-enabled? ctx)
-      ;; install the record-ctor shapes ONCE on the unit — the inline record fold and
-      ;; the back end's direct-ctor emit read it from there (jolt.op-registry holds the
-      ;; unit pointer), no separate registries. Protocol methods for devirtualization.
-      (let [_ (set-record-shapes! unit (record-shapes ctx))
-            _ (set-protocol-methods! unit (protocol-methods ctx))
-            opt (loop [i 0 n (const-fold node)]
-                  (reset! (:dirty unit) false)
-                  (let [n2 (const-fold (scalar-replace (flatten-lets (inline-node n ctx))))]
-                    (if (and @(:dirty unit) (< i inline-fixpoint-cap))
-                      (recur (inc i) n2)
-                      (do (when (and wp-trace? (pos? i))
-                            (println (str "[inline] " (:ns node) "/" (:name node) " rounds " (inc i))))
-                          n2))))
-            ;; a top-level def whose params the whole-program fixpoint typed gets
-            ;; reinferred with those seeds (record types flow in from its callers);
-            ;; everything else takes the ordinary per-form inference.
-            seeds (when (= :def (:op opt)) (param-seeds-for unit (str (:ns opt) "/" (:name opt))))]
-        ;; a final const-fold after inference propagates any predicate folded to a
-        ;; constant, collapsing the `if` it gates to the taken branch; re-infer
-        ;; inline method bodies with the receiver seeded (field reads → jrec-field-at);
-        ;; then inject any whole-program :double param hints for the numeric pass.
-        (inject-wp-nhints unit (const-fold (reinfer-inline-method-bodies unit
-                                        (if seeds (reinfer-def unit opt seeds) (run-inference unit opt))))))
-
-      ;; Inference mode (release/optimize without direct-link): inference without
-      ;; the inline fixpoint. Record shape + protocol caches are redefinition-safe.
-      (inference-enabled? ctx)
-      (let [_ (set-record-shapes! unit (record-shapes ctx))
-            _ (set-protocol-methods! unit (protocol-methods ctx))
-            opt (const-fold node)
-            seeds (when (= :def (:op opt)) (param-seeds-for unit (str (:ns opt) "/" (:name opt))))]
-        (inject-wp-nhints unit (const-fold (reinfer-inline-method-bodies unit
-                                        (if seeds (reinfer-def unit opt seeds) (run-inference unit opt))))))
-
-      ;; Dev/normal: const-fold + numeric only
-      :else
-      (const-fold node)))]
-    (when ir-validate? (report-ir! "passes" result))
-    ;; Optimizers may replace a bare top-level root with one of its children.
-    ;; Analyze the final tree's behavior under the woven root's stable source
-    ;; identity instead of requiring arbitrary root annotations to survive.
-    (record-effect-phase! unit :optimized result ctx node)
-    result))))
+  (let [woven (aspects/weave unit node)
+        _ (record-effect-phase! unit :woven woven ctx)
+        node (prepare-node woven ctx)]
+    (stash-def! ctx node)
+    (let [ir (cond
+               (inline-enabled? ctx) (optimize-inline node ctx unit)
+               (inference-enabled? ctx) (optimize-inference node ctx unit)
+               (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
+               ;; Dev/normal: const-fold + numeric only
+               :else (pt :fold (fn [] (const-fold node))))
+          result (pt :numeric (fn [] (numeric/annotate ir)))
+          ;; the open-world spine numbers protocol sites for the runtime
+          ;; specializer (#1861, jolt.passes.inline number-psites); last, so
+          ;; a site a splice copied in is numbered where it landed
+          result (if (guarded-inline? ctx) (number-psites result ctx) result)]
+      (when ir-validate? (report-ir! "passes" result))
+      ;; Optimizers may replace a bare top-level root with one of its children.
+      ;; Analyze the final tree's behavior under the woven root's stable source
+      ;; identity instead of requiring arbitrary root annotations to survive.
+      (record-effect-phase! unit :optimized result ctx woven)
+      result))))

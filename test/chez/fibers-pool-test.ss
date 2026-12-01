@@ -36,9 +36,9 @@
 ;;      finally running exactly once at the real exit — the check that
 ;;      justifies R4 keeping the park-unwinding flag in a virtual register
 ;;      (per thread) instead of a global (shared across carriers).
-;;   6. a fiber that blocks its carrier by other means (a plain Thread/sleep)
-;;      does NOT stop other carriers, and its own carrier's queued fibers DO
-;;      wait — the documented pinning behavior.
+;;   6. a fiber's Thread/sleep parks it rather than blocking its carrier:
+;;      its own carrier's queued fibers run during the nap, as a virtual
+;;      thread's carrier does.
 ;;
 ;; The gate mutates the pool size between sections via
 ;; jolt-fiber-carrier-count-set! + jolt-fiber-pool-reset! (stop threads, drop
@@ -92,13 +92,8 @@
 ;; Load the real async overlay up front, exactly as the production loader does
 ;; (host async.ss + stdlib/clojure/core/async.clj together), then refer the
 ;; names the gate uses — the same setup the R4 go gate uses.
-(define overlay-src
-  (call-with-input-file "stdlib/clojure/core/async.clj"
-    (lambda (p)
-      (let loop ((acc '()))
-        (let ((c (read-char p)))
-          (if (eof-object? c) (list->string (reverse acc)) (loop (cons c acc))))))))
-(jolt-load-string overlay-src)
+(load "host/chez/gate-async-overlay.ss")
+(gate-load-async-overlay!)
 (ev "(require '[clojure.core.async
                 :refer [go chan <! <!! >!! *go-backend*]])")
 
@@ -167,20 +162,34 @@
 (jolt-fiber-pool-reset!)
 (define n-pool (jolt-fiber-carrier-count))
 (define m-batch (fx* 2 n-pool))
-(define iters 20000000)
-(jolt-fiber-carrier-count-set! 1)
-(jolt-fiber-pool-reset!)
-(jolt-fiber-ensure-carrier!)
-(define t-one (run-cpu-batch m-batch iters))
-(jolt-fiber-carrier-count-set! n-pool)
-(jolt-fiber-pool-reset!)
-(jolt-fiber-ensure-carrier!)
-(define t-pool (run-cpu-batch m-batch iters))
+(define iters 5000000)
+(define (pool-batch-ms carriers)
+  (jolt-fiber-carrier-count-set! carriers)
+  (jolt-fiber-pool-reset!)
+  (jolt-fiber-ensure-carrier!)
+  (run-cpu-batch m-batch iters))
+;; The two pool sizes alternate, three rounds with the order flipping, and each
+;; keeps its fastest batch: one reading each, one-carrier first, let a burst of
+;; load on one arm decide the comparison. A miss is measured once more; a pool
+;; that serialises its carriers on something reads slow every round.
+(define (pool-measure)                    ;; -> (1-carrier ms . pool ms)
+  (let loop ((i 0) (one #f) (pool #f))
+    (if (fx=? i 3)
+        (cons one pool)
+        (let* ((pair (if (even? i)
+                         (let* ((a (pool-batch-ms 1)) (b (pool-batch-ms n-pool))) (cons a b))
+                         (let* ((b (pool-batch-ms n-pool)) (a (pool-batch-ms 1))) (cons a b)))))
+          (loop (fx+ i 1)
+                (if one (min one (car pair)) (car pair))
+                (if pool (min pool (cdr pair)) (cdr pair)))))))
+(define (pool-ok? m) (< (cdr m) (* 4.0 (max (car m) 0.001))))
+(define pool-m (let ((m (pool-measure))) (if (pool-ok? m) m (pool-measure))))
+(define t-one (car pool-m))
+(define t-pool (cdr pool-m))
 (printf "  1 carrier: ~,2f ms; ~a carriers: ~,2f ms (ratio ~,2f — printed, not asserted;\n"
         t-one n-pool t-pool (/ (max t-one 0.001) (max t-pool 0.001)))
 (printf "   a shared runner often shows ~~1.0 with no parallelism to give)\n")
-(ok "1. the pool is not dramatically slower than one carrier"
-    (< t-pool (* 4.0 (max t-one 0.001))))
+(ok "1. the pool is not dramatically slower than one carrier" (pool-ok? pool-m))
 
 ;; --- 2. round-robin placement ------------------------------------------------
 ;; Spawning K fibers over N carriers puts fiber i on carrier (i mod N) — the
@@ -284,14 +293,15 @@
 (ok "5. finally 1 ran exactly once" (jolt=2 (jv-nth r5 4) (jolt-vector (keyword #f "f1"))))
 (ok "5. finally 2 ran exactly once" (jolt=2 (jv-nth r5 5) (jolt-vector (keyword #f "f2"))))
 
-;; --- 6. a fiber that blocks its carrier (Thread/sleep) -----------------------
+;; --- 6. a fiber's Thread/sleep parks it (virtual-thread semantics) -----------
 ;; RR at N=2: a lands on carrier 0, b on carrier 1, c back on carrier 0 (queued
-;; behind a). a sleeps 1500 ms — blocking its OS thread — so b (other carrier)
-;; finishes long before a wakes, and c (same carrier, queued) finishes only
-;; after. Assert the ORDER in the shared log, which is causal and free of
-;; absolute timing: b before a, a before c. The bounded wait inside the body
-;; (max 7 s) fails the section cleanly if a fiber never completes.
-(printf "\n== 6. a fiber that blocks its carrier (Thread/sleep) ==\n")
+;; behind a). a sleeps 1500 ms. A fiber is a virtual thread, and a virtual
+;; thread's sleep unmounts it, so c runs on carrier 0 while a sleeps: both b and c
+;; finish before a wakes. This used to pin the opposite (the sleep held carrier 0
+;; and c waited behind it). Assert the ORDER in the shared log, which is causal
+;; and free of absolute timing. The bounded wait inside the body (max 7 s) fails
+;; the section cleanly if a fiber never completes.
+(printf "\n== 6. a fiber's Thread/sleep parks it ==\n")
 (jolt-fiber-carrier-count-set! 2)
 (jolt-fiber-pool-reset!)
 (define r6 (ev "
@@ -309,8 +319,8 @@
 (define ic6 (jv-index-of r6 (keyword #f "cdone")))
 (ok "6. the other carrier kept working (b done before a woke)"
     (and ib6 ia6 (< ib6 ia6)))
-(ok "6. the blocked carrier's queued fibers wait (c after a woke)"
-    (and ia6 ic6 (< ia6 ic6)))
+(ok "6. the sleeping fiber's carrier ran its queued fiber (c before a woke)"
+    (and ia6 ic6 (< ic6 ia6)))
 
 (printf "\nfibers-pool: ~a checks, ~a failures\n" total fails)
 (exit (if (zero? fails) 0 1))

@@ -118,12 +118,13 @@ while `rest` realizes only the head (`lazy / realization order & count`,
 behavior; two classes diverge by representation, never by value, and are
 allowlisted in `known-divergences.edn`:
 
-- **`:seq-type-model`** (`seq-type-model / …` suite, jolt-aei7) — jolt reifies
-  every seq as `PersistentList` (eager) or `LazySeq` (deferred). JVM has a
-  specialized class per producer (`Cons`, `Iterate`, `LongRange`, `Repeat`,
-  `Cycle`, `PersistentVector$ChunkedSeq`, `StringSeq`, `KeySeq`/`ValSeq`, `RSeq`,
-  `ArraySeq`, `SubVector`), so `(class …)` differs. `instance?
-  clojure.lang.ISeq/Sequential` and all values/laziness are correct.
+- **`:seq-type-model`** (`seq-type-model / …` suite, jolt-aei7) — jolt reports
+  the JVM's specialized class for nearly every producer (`Cons`, `Iterate`,
+  `LongRange`, `Range`, `Repeat`, `PersistentVector$ChunkedSeq`, `StringSeq`,
+  `KeySeq`/`ValSeq`, `RSeq`, `ArraySeq`, `SubVector`), and `drop` over an
+  `IDrop` coll answers that coll's own seq. `cycle` still collapses to
+  `LazySeq` where the JVM has `Cycle`. `instance? clojure.lang.ISeq/Sequential`
+  and all values/laziness are correct.
 - **`:chunking-model`** (`chunking-model / …` suite, jolt-mm6v) — jolt chunks
   range/vector seqs through `map`/`filter` like the JVM (forcing one element
   realizes the whole ~32-element chunk). What remains finer-grained:
@@ -152,10 +153,11 @@ throws), NaN casts to 0, ratios and bigdecs truncate, a non-number is
 ClassCastException. `float` range-checks against Float/MAX_VALUE. The
 `unchecked-*` casts wrap and sign-fold like the JVM primitive conversions
 (`(unchecked-byte 200)` is `-56`; a double saturates instead of wrapping).
-What jolt does NOT model is a distinct single-float type: `(float x)` keeps
-the double VALUE, so a double below Float/MIN_VALUE stays nonzero and float
-rounding does not occur (the accepted no-single-float residue, baselined with
-`:integer-box-model`'s class residue).
+A float is a java.lang.Float of its own: `(float x)` holds the nearest
+single-precision value (`(double (float 0.3))` is 0.30000001192092896,
+`(float Double/MIN_VALUE)` is 0.0), prints Float.toString's digits
+(`(pr-str (float 0.1))` is "0.1"), classes as Float, hashes as Float.hashCode,
+and widens to a double in arithmetic, as on the JVM.
 
 ## Strings are codepoint-indexed
 
@@ -261,9 +263,6 @@ documented model divergence — nothing in the baseline is an unexplained bug:
   rows (`(identical? (Boolean. "true") true)`, `(= x x)` on a boxed NaN — jolt
   numbers are immediates, there is no box to distinguish), and `num`'s
   primitive-overload reflection rows.
-- **no single float** (Narrow integer types, above): `(float Double/MIN_VALUE)`
-  keeps the double value instead of rounding to 0.0f; `(double? (float x))`
-  is true.
 - **RFC 0003 transients**: `(transient sorted/list/lazy-seq)` succeeds through
   the copy-on-write fallback (a deliberate superset; non-collections now throw
   like the JVM), and double-transient is idempotent rather than throwing.

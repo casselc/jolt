@@ -57,16 +57,16 @@ if ! diff -u "$tmp/gate" "$tmp/manifest-prefix" > "$tmp/gdiff"; then
 fi
 
 # The remaining prologue sites. cli.ss / gate-boot.ss / bootstrap.ss are pinned
-# above; make-gateboot.ss, make-devboot.ss, and build-jolt.ss (its own loads AND
-# the prologue string block it emits into generated boot files) hand-mirror the
+# above; make-gateboot.ss, make-devboot.ss, and build-boot.ss (build-jolt's
+# preamble, for its own process and the stdlib compile it spawns) hand-mirror the
 # same skeleton. The drg-2767 failure mode: a new post-prelude-*.ss added to the
 # manifest and to the pinned sites but forgotten in one of these — silent,
 # perf-only (the shim never loads). So: every site must load exactly the
-# manifest's post-prelude set (own forms and emitted strings together), and the
-# two sites that mirror cli's skeleton (make-devboot, build-jolt own) must match
-# the manifest prefix through compile-eval.ss exactly, like gate-boot.ss.
+# manifest's post-prelude set, and the two sites that mirror cli's skeleton
+# (make-devboot, build-boot) must match the manifest prefix through
+# compile-eval.ss exactly, like gate-boot.ss.
 manifest_pp="$(grep -oE 'post-prelude[a-z-]*\.ss' "$tmp/manifest" | LC_ALL=C sort -u)"
-for site in host/chez/make-gateboot.ss host/chez/make-devboot.ss host/chez/build-jolt.ss; do
+for site in host/chez/make-gateboot.ss host/chez/make-devboot.ss host/chez/build-boot.ss; do
   site_pp="$(grep -oE 'post-prelude[a-z-]*\.ss' "$site" | LC_ALL=C sort -u)"
   if [ "$site_pp" != "$manifest_pp" ]; then
     echo "  FAIL: $site post-prelude loads != bld-runtime-manifest post-prelude set"
@@ -75,18 +75,14 @@ for site in host/chez/make-gateboot.ss host/chez/make-devboot.ss host/chez/build
     fail=1
   fi
 done
-# build-jolt additionally EMITS a prologue string block into generated boot
-# files; its own (load ...) forms can mask a miss there, so pin the emitted
-# block's post-prelude set too (emitted paths carry the escaped \" prefix;
-# normalized to basenames like the sets above).
-bj_emitted_pp="$(grep -oE '\\"host/chez/post-prelude[a-z-]*\.ss' host/chez/build-jolt.ss | sed -e 's|.*/||' | LC_ALL=C sort -u)"
-if [ "$bj_emitted_pp" != "$manifest_pp" ]; then
-  echo "  FAIL: build-jolt.ss emitted prologue post-prelude set != manifest"
-  echo "    manifest: $(echo $manifest_pp)"
-  echo "    emitted:  $(echo $bj_emitted_pp)"
+# build-jolt boots through build-boot.ss, in its own process and in the stdlib
+# compile script it writes; a literal runtime load creeping back into it would be
+# a fourth, unpinned mirror.
+if grep -qE 'host/chez/(scheme-adapter-runtime|rt|compile-eval|seed/prelude|seed/image|post-prelude[a-z-]*)\.ss' host/chez/build-jolt.ss; then
+  echo "  FAIL: build-jolt.ss loads the runtime itself; it boots through build-boot.ss"
   fail=1
 fi
-for site in host/chez/make-devboot.ss host/chez/build-jolt.ss; do
+for site in host/chez/make-devboot.ss host/chez/build-boot.ss; do
   sed -n '/(load "host\/chez\/scheme-adapter-runtime.ss")/,/(load "host\/chez\/compile-eval.ss")/p' "$site" \
     | grep -oE 'host/chez/[a-zA-Z0-9_/.-]+\.ss' > "$tmp/siteprefix"
   if ! diff -u "$tmp/manifest-prefix" "$tmp/siteprefix" > "$tmp/sdiff" 2>&1; then
@@ -129,16 +125,21 @@ if ! diff -u "$tmp/hostman" "$tmp/hostdef" > "$tmp/hd"; then
   sed 's/^/    /' "$tmp/hd"
   fail=1
 fi
+# The :refer half below reads multi-line vectors with perl; without it that half
+# would come back empty and the check would pass over every referred name.
+command -v perl >/dev/null 2>&1 || { echo "  FAIL: manifest check needs perl to read [jolt.host :refer [...]] vectors"; exit 1; }
 # references from jolt-core: qualified jolt.host/NAME plus names pulled in via
-# [jolt.host :refer [...]]. Strip Clojure line comments first so a `; jolt.host/x`
-# mention (e.g. a prose reference to the class-* seams) isn't counted.
+# [jolt.host :refer [...]], less jolt.host/load-time-value (a special form the
+# analyzer dispatches on that spelling, not a var). Strip Clojure line comments
+# first so a `; jolt.host/x` mention (e.g. a prose reference to the class-*
+# seams) isn't counted.
 {
   find jolt-core -name '*.clj' -exec sed 's/;.*//' {} + \
     | grep -oE 'jolt\.host/[a-zA-Z][a-zA-Z0-9!?*<>=+.-]*' | sed 's|jolt\.host/||'
   reffiles=$(grep -rl '\[jolt.host :refer' jolt-core 2>/dev/null)
   [ -n "$reffiles" ] && perl -0777 -ne 'while (/\[jolt\.host\s+:refer\s+\[(.*?)\]/gs){ print "$1\n" }' $reffiles \
     | tr -s ' \t\n' '\n' | grep -E '^[a-zA-Z]'
-} | LC_ALL=C sort -u > "$tmp/hostref"
+} | grep -vxF load-time-value | LC_ALL=C sort -u > "$tmp/hostref"
 missing=$(LC_ALL=C comm -23 "$tmp/hostref" "$tmp/hostman")
 if [ -n "$missing" ]; then
   echo "  FAIL: jolt-core references jolt.host names absent from the manifest:"

@@ -1,5 +1,5 @@
 ;; clojure.core — collection tier, part 3 (canonical Clojure ports: find,
-;; merge-with, memoize, get-in/assoc-in/update-in, comp, transduce/into/eduction,
+;; merge-with, memoize, get-in/assoc-in/update-in, comp, transduce/into,
 ;; and the JVM-shape stubs). Continues 21-coll.clj; same constraints.
 ;; (key/val/group-by/frequencies live in 20-coll.clj.)
 
@@ -33,7 +33,7 @@
       (when (contains? m k) (jolt.host/map-entry k (get m k))))
     ;; a java.util.Map has no Clojure key object to preserve, and neither does a
     ;; transient (the JVM's TransientHashMap.entryAt mints from the probe key too)
-    (or (instance? java.util.Map m) (jolt.host/transient-associative? m))
+    (or (instance-check java.util.Map m) (jolt.host/transient-associative? m))
     (when (contains? m k) (jolt.host/map-entry k (get m k)))
     :else (throw (jolt.host/throwable
                   "java.lang.IllegalArgumentException"
@@ -87,10 +87,17 @@
 
 ;; conj semantics per entry arg (a map merges, a [k v] pair adds); nil args are
 ;; no-ops; all-nil (or no args) is nil.
-(defn merge [& maps]
-  (when (some identity maps)
-    (reduce (fn [acc m] (if (nil? m) acc (conj (or acc {}) m)))
-            maps)))
+(defn merge
+  ;; the fixed arities answer what the variadic one does without its rest list,
+  ;; some and reduce: (merge m nil) is m, (merge nil m) is (conj {} m), and any
+  ;; falsey argument counts as absent the way (some identity maps) and (or acc {})
+  ;; read it
+  ([] nil)
+  ([m] (when m m))
+  ([m1 m2] (when (or m1 m2) (conj (or m1 {}) m2)))
+  ([m1 m2 & maps]
+   (when (or m1 m2 (some identity maps))
+     (reduce (fn [acc m] (conj (or acc {}) m)) (conj (or m1 {}) m2) maps))))
 
 (defn merge-with [f & maps]
   (when (some identity maps)
@@ -104,12 +111,16 @@
                    (reduce merge-entry (or m1 {}) (seq m2)))]
       (reduce merge2 maps))))
 
+;; The not-found value get-in and req! pass to get: an object no collection
+;; holds, so a present-but-nil (or present-but-empty) value is told from a
+;; missing key. An empty map will not do — {} is one shared value, so a key
+;; mapped to an empty map read as missing.
+(def ^:private absent-sentinel (atom nil))
+
 (defn get-in
   ([m ks] (reduce get m ks))
   ([m ks not-found]
-   ;; a fresh table is its own identity — a present-but-nil step is
-   ;; distinguished from a missing one
-   (let [sentinel (hash-map)]
+   (let [sentinel absent-sentinel]
      (loop [m m ks (seq ks)]
        (if ks
          (let [nxt (get m (first ks) sentinel)]
@@ -125,9 +136,7 @@
   behind checked-keys destructuring (:keys! / :syms! / :strs!)."
   {:added "1.13"}
   [m k]
-  ;; a fresh map is its own identity, so a present-but-nil value is distinguished
-  ;; from an absent key (same trick as get-in's sentinel).
-  (let [sentinel (hash-map)
+  (let [sentinel absent-sentinel
         v (get m k sentinel)]
     (if (identical? sentinel v)
       (throw (new IllegalArgumentException (str "Expected key: " k)))
@@ -166,8 +175,8 @@
 
 ;; An empty coll of the same category, carrying the receiver's metadata (Clojure's
 ;; .empty() does EMPTY.withMeta(meta())). Sorted colls keep their comparator (the
-;; value's own :empty op). Strings and scalars are nil, as in Clojure; a lazy
-;; seq empties to ().
+;; value's own :empty op). Strings, scalars and map entries are nil, as in
+;; Clojure; a lazy seq empties to ().
 (defn empty [coll]
   (cond
     (nil? coll) nil
@@ -177,11 +186,17 @@
     ;; a defrecord without its own empty can't have one (RT: UnsupportedOperation)
     (record? coll) (throw (new UnsupportedOperationException
                                (str "Can't create empty: " (.getName (class coll)))))
-    (sorted? coll) ((get (jolt.host/ref-get coll :ops) :empty) coll)
-    (map? coll) (with-meta {} (meta coll))
+    (sorted? coll) (with-meta ((get (jolt.host/ref-get coll :ops) :empty) coll) (meta coll))
+    ;; a hash map empties to an empty hash map (the arm), an array map to {}
+    (map? coll) (or (jolt.host/empty-coll-arm coll) (with-meta {} (meta coll)))
     (set? coll) (with-meta #{} (meta coll))
+    ;; a map entry is a vector with no empty one (MapEntry.empty() is null)
+    (map-entry? coll) nil
     (vector? coll) (with-meta [] (meta coll))
-    (coll? coll) (with-meta () (meta coll))
+    ;; only a list's .empty() keeps meta; a seq, lazy seq or range answers a bare
+    ;; () (ASeq/LazySeq.empty is PersistentList.EMPTY)
+    (list? coll) (with-meta () (meta coll))
+    (coll? coll) (or (jolt.host/empty-coll-arm coll) ())
     :else nil))
 
 (defn assoc-in [m [k & ks] v]
@@ -202,10 +217,6 @@
 (defn find-keyword
   ([nm] (keyword nm))
   ([ns nm] (keyword ns nm)))
-
-;; The raw Inst protocol method; jolt insts have one representation, so it is
-;; inst-ms itself.
-(defn inst-ms* [i] (inst-ms i))
 
 ;; Canonical comp — here rather than a host primitive so each stage is invoked with
 ;; jolt call semantics: (comp seq :content) works because the keyword stage
@@ -253,9 +264,10 @@
 ;; arbitrary-precision integers coincide.
 (defn int? [x] (integer? x))
 
-;; num: Clojure coerces to java.lang.Number; jolt just checks.
+;; num: Clojure casts to java.lang.Number; jolt just checks. A cast lets nil
+;; through, so this does too.
 (defn num [x]
-  (if (number? x) x (throw (ClassCastException. (str "num requires a number, got: " x)))))
+  (if (or (nil? x) (number? x)) x (throw (ClassCastException. (str "num requires a number, got: " x)))))
 
 ;; == numeric equality: 1-arity is trivially true without inspecting the value
 ;; (Clojure's shape); 2+ args must be numbers, as Numbers.equiv throws.
@@ -297,7 +309,7 @@
     (cond (= s "true") true (= s "false") false :else nil)
     (throw (IllegalArgumentException. (str "parse-boolean requires a string, got: " s)))))
 
-(defn newline [] (print "\n") nil)
+(defn newline [] (__append "\n") nil)
 
 ;; seque: jolt is single-threaded eager here — the queue is a no-op and the
 ;; coll passes through.
@@ -307,20 +319,27 @@
 
 (defn array-seq [arr & _] (seq arr))
 
-(defn to-array-2d [coll] (to-array (map to-array coll)))
+;; An Object[][] like the reference's (make-array of Object[]), each row an Object[].
+(defn to-array-2d [coll]
+  (let [ret (make-array (class (object-array 0)) (count coll))]
+    (loop [i 0 xs (seq coll)]
+      (when xs
+        (aset ret i (to-array (first xs)))
+        (recur (inc i) (next xs))))
+    ret))
 
-;; Wrapping (unchecked) coercions: truncate to the width and sign-fold like the
-;; JVM primitive conversions ((unchecked-byte 200) is -56); unchecked-char wraps
-;; into char range. unchecked-long/int are host natives (converters.ss).
+;; Wrapping (unchecked) coercions: narrow through int as Number.byteValue does (a
+;; double clamps at 32 bits first; a char is no Number, so num raises) and sign-fold
+;; ((unchecked-byte 200) is -56). unchecked-long/int/float are host natives.
 (defn unchecked-byte [x]
-  (let [b (bit-and (unchecked-long x) 0xff)] (if (< b 128) b (- b 256))))
+  (let [b (bit-and (unchecked-int (if (char? x) (num x) x)) 0xff)] (if (< b 128) b (- b 256))))
 (defn unchecked-short [x]
-  (let [s (bit-and (unchecked-long x) 0xffff)] (if (< s 32768) s (- s 65536))))
+  (let [s (bit-and (unchecked-int (if (char? x) (num x) x)) 0xffff)] (if (< s 32768) s (- s 65536))))
 (defn unchecked-char [x] (char (bit-and (unchecked-long x) 0xffff)))
-(defn unchecked-float [x] (double x))
+;; unchecked-float rounds to single precision (flsingle) in converters.ss.
 (defn unchecked-double [x] (double x))
 
-;; --- transduce / into / eduction ---------------------------------------------
+;; --- transduce / into ---------------------------------------------------------
 ;; Canonical transduce: build the stacked rf once, reduce (which honors
 ;; `reduced` and steps lazy seqs incrementally), then run the completion arity.
 (defn transduce
@@ -332,32 +351,6 @@
 ;; into stays a host primitive: it's perf-wall hot (the into-vec bench pays ~11%
 ;; through the overlay call layers — same lesson as even?/odd?).
 
-;; Eduction — a REDUCIBLE and seqable view applying xform to coll, matching
-;; clojure.core.Eduction. Reducing one drives the transducer straight into the
-;; accumulator (the IReduceInit path, which jolt-reduce honors via iface-method)
-;; with no seq cells — which is why (reduce f init (eduction …)) beats the
-;; equivalent transduce; seq realizes lazily through `sequence`, so an infinite
-;; or expensive source is not forced.
-;;
-;; It was previously just (sequence xform coll) — a plain lazy seq — so reduce
-;; allocated a cell per element and walked it: 152ms where transduce over the
-;; same xform and source took 58ms, against the JVM's 9.2ms.
-;;
-;; Interfaces follow the JVM: Sequential (so sequential? is true) but NOT
-;; IPersistentCollection (coll? false) and NOT ISeq (seq? false), and count
-;; throws — the value is reducible and seqable, not counted.
-(deftype Eduction [xform coll]
-  clojure.lang.IReduceInit
-  (reduce [_ f init] (transduce xform (completing f) init coll))
-  clojure.lang.Sequential
-  clojure.lang.Seqable
-  (seq [_] (seq (sequence xform coll)))
-  (count [_] (throw (UnsupportedOperationException.
-                     "count not supported on this type: Eduction"))))
-
-(defn eduction [& args]
-  (->Eduction (apply comp (butlast args)) (last args)))
-
 ;; --- JVM-shape stubs and trivial shells --------------------------------------
 ;; Pure compositions or documented jolt stubs; the host keeps nothing.
 ;; enumeration-seq drives a java.util.Enumeration (StringTokenizer, etc.) through
@@ -368,7 +361,7 @@
     (seq e)
     (lazy-seq (when (.hasMoreElements e)
                 (cons (.nextElement e) (enumeration-seq e))))))
-(defn iterator-seq [i] (seq i))
+;; iterator-seq is the host's (records-dispatch.ss): RT.chunkIteratorSeq.
 
 ;; jolt is single-threaded: a promise is an atom, deref never blocks
 ;; ((deref undelivered) is nil rather than a hang).
@@ -438,3 +431,124 @@
         (do (require (symbol (namespace sym)))
             (resolve sym)))
     (throw (new IllegalArgumentException (str "Not a qualified symbol: " sym)))))
+
+;; Compiler-generated synchronous instrumentation uses this runtime primitive.
+;; It is deliberately in clojure.core rather than the compiler-only
+;; jolt.aspects namespace so tree-shaken binaries can retain it as an ordinary
+;; reached core def while dropping the rest of the compiler image.
+(defn __invoke-instrumentation-around
+  ([advice join-point operation]
+   (__invoke-instrumentation-around advice join-point nil operation false))
+  ([advice join-point evaluated-args operation]
+   (__invoke-instrumentation-around advice join-point evaluated-args operation true))
+  ([advice join-point evaluated-args operation args-contract?]
+   (let [state (atom {:called false})
+         proceed (fn []
+                   (when (:called @state)
+                     (throw (ex-info "instrumentation advice invoked proceed more than once"
+                                     {:join-point (:id join-point)})))
+                   (swap! state assoc :called true)
+                   (try
+                     (let [value (operation)]
+                       (swap! state assoc :completed true :value value)
+                       value)
+                     (catch :default e
+                       (swap! state assoc :completed true :error e)
+                       (throw e))))]
+     (try
+       (if args-contract?
+         (advice join-point evaluated-args proceed)
+         (advice join-point proceed))
+       (let [{:keys [called error value]} @state]
+         (if called
+           (if error (throw error) value)
+           (proceed)))
+       (catch :default advice-error
+         (let [{:keys [called error value]} @state]
+           (cond
+             error (throw error)
+             called value
+             :else (proceed))))))))
+
+(defn __invoke-instrumentation-around-replace-args
+  "Compiler runtime for the explicit `:replace-args-v1` contract.
+
+  Advice receives `[join-point evaluated-args proceed]`. Calling `proceed`
+  with no arguments invokes the target with the original evaluated arguments;
+  calling it with one vector invokes the target with that replacement vector.
+  A non-vector or wrong-arity replacement is an advice failure and therefore
+  fails open to the original arguments before the target has run. The target
+  still runs exactly once, and its result or exception identity wins over all
+  advice behavior."
+  [advice join-point evaluated-args operation]
+  (let [state (atom {:called false})
+        expected (count evaluated-args)
+        run-operation
+        (fn [call-args]
+          (when (:called @state)
+            (throw (ex-info "instrumentation advice invoked proceed more than once"
+                            {:join-point (:id join-point)})))
+          (when-not (and (vector? call-args) (= expected (count call-args)))
+            (throw (ex-info "instrumentation advice supplied invalid replacement arguments"
+                            {:join-point (:id join-point)
+                             :expected-arity expected})))
+          (swap! state assoc :called true)
+          (try
+            (let [value (apply operation call-args)]
+              (swap! state assoc :completed true :value value)
+              value)
+            (catch :default e
+              (swap! state assoc :completed true :error e)
+              (throw e))))
+        proceed (fn
+                  ([] (run-operation evaluated-args))
+                  ([replacement-args] (run-operation replacement-args)))]
+    (try
+      (advice join-point evaluated-args proceed)
+      (let [{:keys [called error value]} @state]
+        (if called
+          (if error (throw error) value)
+          (proceed)))
+      (catch :default advice-error
+        (let [{:keys [called error value]} @state]
+          (cond
+            error (throw error)
+            called value
+            :else (proceed)))))))
+
+(defn __invoke-instrumentation-control
+  "Compiler runtime for the explicitly enabled test-only `:control-v1`
+  contract. Advice receives `[join-point evaluated-args proceed]`; its return
+  or throw becomes the application's return or throw. `proceed` may run the
+  target at most once, only during the advice call and on its owner thread,
+  using either the original arguments or one exact-arity replacement vector."
+  [advice join-point evaluated-args operation]
+  (let [active (atom true)
+        called (atom false)
+        owner (Thread/currentThread)
+        owner-fiber (jolt.host/current-fiber)
+        expected (count evaluated-args)
+        run-operation
+        (fn [call-args]
+          (when-not @active
+            (throw (ex-info "control advice invoked proceed outside its dynamic extent"
+                            {:join-point (:id join-point)})))
+          (when-not (and (identical? owner (Thread/currentThread))
+                         (identical? owner-fiber (jolt.host/current-fiber)))
+            (throw (ex-info "control advice invoked proceed from a non-owner execution context"
+                            {:join-point (:id join-point)})))
+          (when-not (compare-and-set! called false true)
+            (throw (ex-info "control advice invoked proceed more than once"
+                            {:join-point (:id join-point)})))
+          (when-not (and (vector? call-args) (= expected (count call-args)))
+            (throw (ex-info "control advice supplied invalid replacement arguments"
+                            {:join-point (:id join-point)
+                             :expected-arity expected})))
+          (apply operation call-args))
+        proceed (fn
+                  ([] (run-operation evaluated-args))
+                  ([replacement-args] (run-operation replacement-args)))]
+    (try
+      (advice join-point evaluated-args proceed)
+      (finally
+        (reset! active false)))))

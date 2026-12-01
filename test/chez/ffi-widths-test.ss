@@ -75,7 +75,14 @@
  '(("bool true round-trips" #t "(width-rw :bool true)")
    ("bool false round-trips" #f "(width-rw :bool false)")
    ("bool nil stores false" #f "(width-rw :bool nil)")
-   ("bool truthy value stores true" #t "(width-rw :bool 0)")))
+   ("bool truthy value stores true" #t "(width-rw :bool :yes)")))
+;; A number is rejected rather than stored: 0 is truthy, so a C-style 0 for
+;; false would otherwise store true.
+(for-each
+ (lambda (source)
+   (ok (string-append "bool write rejects a number: " source)
+       (raises? (lambda () (ev source)))))
+ '("(width-rw :bool 0)" "(width-rw :bool 1)" "(width-rw :bool 1.0)"))
 (for-each
  (lambda (entry)
    (ok (car entry) (= (cadr entry) (jnum->exact (ev (caddr entry))))))
@@ -120,8 +127,58 @@
     (equal? '(42 -42 -42 42)
             (map (lambda (source) (jnum->exact (ev source)))
                  '("(w-bool true)" "(w-bool false)" "(w-bool nil)" "(w-bool :yes)"))))
+(ok "a bool argument rejects a number, 0 included"
+    (and (raises? (lambda () (ev "(w-bool 0)")))
+         (raises? (lambda () (ev "(w-bool 1)")))))
+(ok "the bool rejection names the number and the fix"
+    (let ((msg (ev "(try (w-bool 0) nil (catch IllegalArgumentException e (ex-message e)))")))
+      (and (string? msg)
+           (string=? msg "jolt.ffi: :bool got the number 0, and 0 is truthy, so pass true or false"))))
 (ok "bool results come back as true and false"
     (equal? '(#t #f) (list (ev "(r-bool-true)") (ev "(r-bool-false)"))))
+
+;; Only the low byte of a _Bool register is defined, so a :bool result must read
+;; that byte and nothing above it. The witnesses return 0x100 and 0x101; :int
+;; over the same symbol shows the garbage is really there.
+(for-each
+ ev
+ '("(def r-dirty-false (jolt.ffi/__cfn \"jolt_w_return_dirty_false\" [] :bool))"
+   "(def r-dirty-true (jolt.ffi/__cfn \"jolt_w_return_dirty_true\" [] :bool))"
+   "(def r-dirty-false-int (jolt.ffi/__cfn \"jolt_w_return_dirty_false\" [] :int))"
+   "(def bool-struct-layout (jolt.ffi/__layout [:struct [[:a :int32] [:flag :bool] [:other :bool] [:b :int32]]]))"
+   "(def sizeof-bool-struct (jolt.ffi/__cfn \"jolt_w_sizeof_bool_struct\" [] :size_t))"
+   "(def offsetof-bool-other (jolt.ffi/__cfn \"jolt_w_offsetof_bool_other\" [] :size_t))"
+   "(def bool-struct-flags (jolt.ffi/__cfn \"jolt_w_bool_struct_flags\" [[:by-value [:struct [[:a :int32] [:flag :bool] [:other :bool] [:b :int32]]]]] :int64))"
+   "(def make-bool-struct (jolt.ffi/__cfn \"jolt_w_make_bool_struct\" [:bool] [:by-value [:struct [[:a :int32] [:flag :bool] [:other :bool] [:b :int32]]]]))"
+   "(def sum-promoted-bools (jolt.ffi/__cfn \"jolt_w_sum_promoted_bools\" [:int :varargs :bool :bool :bool] :int64))"))
+(ok "an int-sized read of the dirty witness sees the upper bits"
+    (= 256 (jnum->exact (ev "(r-dirty-false-int)"))))
+(ok "bool results read only the low byte"
+    (equal? '(#f #t) (list (ev "(r-dirty-false)") (ev "(r-dirty-true)"))))
+
+;; A _Bool struct field is one byte at one-byte alignment, as C lays it out, and
+;; travels by value in both directions.
+(ok "bool struct fields match C's size and offsets"
+    (and (= (jnum->exact (ev "(sizeof-bool-struct)"))
+            (jnum->exact (ev "(:size bool-struct-layout)")))
+         (= (jnum->exact (ev "(offsetof-bool-other)"))
+            (jnum->exact (ev "(get (:jolt.ffi/offsets bool-struct-layout) [:other])")))))
+(ev "(defn bool-struct-call [flag other] (let [p (jolt.ffi/alloc (:size bool-struct-layout)) o (:jolt.ffi/offsets bool-struct-layout)] (try (jolt.ffi/write p :bool flag (get o [:flag])) (jolt.ffi/write p :bool other (get o [:other])) (bool-struct-flags p) (finally (jolt.ffi/free p)))))")
+(ok "by-value struct bool fields reach C"
+    (equal? '(10 1 11 0)
+            (map (lambda (source) (jnum->exact (ev source)))
+                 '("(bool-struct-call true nil)" "(bool-struct-call false :yes)"
+                   "(bool-struct-call :a :b)" "(bool-struct-call nil false)"))))
+(ev "(defn bool-struct-made [flag field] (let [p (jolt.ffi/alloc (:size bool-struct-layout))] (try (make-bool-struct p flag) (jolt.ffi/read p :bool (get (:jolt.ffi/offsets bool-struct-layout) [field])) (finally (jolt.ffi/free p)))))")
+(ok "by-value struct bool fields come back as booleans"
+    (equal? '(#t #f #f #t)
+            (map (lambda (source) (ev source))
+                 '("(bool-struct-made true :flag)" "(bool-struct-made true :other)"
+                   "(bool-struct-made nil :flag)" "(bool-struct-made nil :other)"))))
+
+;; C promotes a _Bool passed through `...` to int, and va_arg reads an int.
+(ok "variadic bools arrive promoted to int"
+    (= 101 (jnum->exact (ev "(sum-promoted-bools 3 true nil :yes)"))))
 
 (ok "exact native arguments preserve boundaries"
     (equal? '(-128 -32768 65535 -2147483648 4294967295)
@@ -186,6 +243,11 @@
    "(def call-bool (jolt.ffi/__cfn \"jolt_w_call_bool\" [:pointer] :int64))"))
 (ok "C-invoked bool callbacks convert both directions"
     (= 1 (jnum->exact (ev "(call-bool cb-bool)"))))
+;; C passes 0x100 to the same callable: the low byte says false, so `not`
+;; answers true and C reads a 1 back.
+(ev "(def call-bool-dirty (jolt.ffi/__cfn \"jolt_w_call_bool_dirty\" [:pointer] :int64))")
+(ok "bool callback arguments read only the low byte"
+    (= 1 (jnum->exact (ev "(call-bool-dirty cb-bool)"))))
 (ev "(jolt.ffi/free-callable cb-bool)")
 (ok "C-invoked exact-width callbacks preserve boundaries"
     (equal? '(-128 -32768 65535 -2147483648 4294967295)
@@ -195,6 +257,59 @@
 (for-each
  (lambda (name) (ev (string-append "(jolt.ffi/free-callable " name ")")))
  '("cb-i8" "cb-i16" "cb-u16" "cb-i32" "cb-u32"))
+
+;; :float and :double take a java.lang.Float as well as a double. (float x) is
+;; a boxed Float, and a Chez float or double position takes only a flonum, so
+;; every place a jolt value crosses into C as one unboxes it: an argument, a
+;; bare :& tail, a write, and a callback's result. A double still passes as it
+;; did. A failure here is reported, not raised, so one red case does not hide
+;; the others.
+(define (ev-or-raised source) (guard (e (#t 'raised)) (ev source)))
+(for-each
+ ev
+ '("(def w-neg-float (jolt.ffi/__cfn \"jolt_w_neg_float\" [:float] :double))"
+   "(def w-neg-double (jolt.ffi/__cfn \"jolt_w_neg_double\" [:double] :double))"
+   "(def tail-snprintf (jolt.ffi/__cfn \"snprintf\" [:pointer :size_t :string :&] :int))"
+   "(def tail-format (fn [x] (let [p (jolt.ffi/alloc 32)] (try (tail-snprintf p 32 \"%.1f\" x) (jolt.ffi/ptr->string p) (finally (jolt.ffi/free p))))))"
+   "(def cb-float (jolt.ffi/__ccallable (fn [x] (float (* 2 x))) [:float] :float))"
+   "(def cb-double (jolt.ffi/__ccallable (fn [x] (float (* 2 x))) [:double] :double))"
+   "(def call-float (jolt.ffi/__cfn \"jolt_w_call_float\" [:pointer] :double))"
+   "(def call-double (jolt.ffi/__cfn \"jolt_w_call_double\" [:pointer] :double))"))
+(for-each
+ (lambda (entry) (ok (car entry) (equal? (cadr entry) (ev-or-raised (caddr entry)))))
+ '((":float argument takes a double" 1.5 "(w-neg-float -1.5)")
+   (":float argument takes a Float" 1.5 "(w-neg-float (float -1.5))")
+   (":double argument takes a double" 1.5 "(w-neg-double -1.5)")
+   (":double argument takes a Float" 1.5 "(w-neg-double (float -1.5))")
+   (":& tail takes a double" "2.5" "(tail-format 2.5)")
+   (":& tail takes a Float" "2.5" "(tail-format (float 2.5))")
+   ("write :double takes a Float" 2.5 "(width-rw :double (float 2.5))")
+   (":float callback may answer a Float" 3.0 "(call-float cb-float)")
+   (":double callback may answer a Float" 3.0 "(call-double cb-double)")))
+(for-each
+ (lambda (name) (ev (string-append "(jolt.ffi/free-callable " name ")")))
+ '("cb-float" "cb-double"))
+
+;; The other direction: a C float reaches jolt as a java.lang.Float, as it
+;; reaches Clojure on the JVM — a :float result, a read of :float, and a
+;; :float callback argument. A :double stays a double.
+(for-each
+ ev
+ '("(def w-half-float (jolt.ffi/__cfn \"jolt_w_half_float\" [:float] :float))"
+   "(def cb-float-arg (jolt.ffi/__ccallable (fn [x] (if (and (instance? Float x) (= x 1.5)) 1 0)) [:float] :int64))"
+   "(def call-float-arg (jolt.ffi/__cfn \"jolt_w_call_float_arg\" [:pointer] :int64))"))
+(for-each
+ (lambda (entry) (ok (car entry) (eq? #t (ev-or-raised (cdr entry)))))
+ '((":float result is a Float" . "(let [r (w-half-float 3.0)] (and (instance? Float r) (= r 1.5)))")
+   (":float result of a Float argument" . "(let [r (w-half-float (float 0.1))] (and (instance? Float r) (= r (float 0.05))))")
+   (":double result stays a double" . "(instance? Double (w-neg-double (float 1.5)))")
+   ("read :float is a Float" . "(let [r (width-rw :float 2.5)] (and (instance? Float r) (= r 2.5)))")
+   ("write and read :float of a Float" . "(let [r (width-rw :float (float 0.1))] (and (instance? Float r) (= r (float 0.1))))")
+   ("read :double stays a double" . "(instance? Double (width-rw :double (float 2.5)))")
+   (":float callback argument is a Float" . "(= 1 (call-float-arg cb-float-arg))")))
+(for-each
+ (lambda (name) (ev (string-append "(jolt.ffi/free-callable " name ")")))
+ '("cb-float-arg"))
 
 (for-each
  (lambda (entry) (ok (car entry) (raises? (lambda () (ev (cdr entry))))))

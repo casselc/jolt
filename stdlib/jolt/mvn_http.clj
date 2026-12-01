@@ -2,14 +2,18 @@
   "Minimal cert-verifying HTTPS GET-to-file for dependency download. A plain
   TCP socket (getaddrinfo/socket/connect) carries ciphertext; TLS runs against
   in-memory BIOs over the system OpenSSL via jolt.ffi, so no raw fd reaches
-  OpenSSL. libcrypto then libssl lazy-load on first use (candidate lists —
-  a JOLT_OPENSSL_LIBDIR directory first when set, then Homebrew paths on
-  macOS / bare sonames elsewhere). fetch returns true on a 2xx, false on any failure,
-  so jolt.deps falls through to the next repo. HTTPS only; the server
+  OpenSSL. libcrypto then libssl lazy-load on first use, from an ordered
+  candidate list: a JOLT_OPENSSL_LIBDIR directory first when set, then on
+  macOS the Homebrew paths, on Windows the OpenSSL 3 that Git for Windows
+  ships (Git/mingw64/bin, tried BEFORE the bare DLL names so a PATH that
+  happens to hold some other libcrypto does not decide), then the bare
+  sonames the OS loader searches. fetch returns true on a 2xx, false on any
+  failure, so jolt.deps falls through to the next repo. HTTPS only; the server
   certificate is verified (default verify paths + VERIFY_PEER + hostname check).
-  macOS and Linux are validated; the Windows path (ws2_32 + WSAStartup +
-  closesocket) is implemented but not yet tested on a Windows host."
+  On Windows the sockets are ws2_32 + WSAStartup + closesocket."
   (:require [jolt.ffi :as ffi]
+            [jolt.winsock :as winsock]
+            [jolt.socket.native :as native]
             [clojure.string :as str]))
 
 (def ^:private os-name
@@ -50,39 +54,87 @@
      "/usr/local/opt/openssl@3/lib/libssl.dylib"]
     ssl-names))
 
-;; JOLT_OPENSSL_LIBDIR names a directory whose libcrypto/libssl are tried
-;; before the platform candidates — the seam for an OpenSSL living outside
-;; the built-in paths (Nix, MacPorts, Guix, a nonstandard Homebrew prefix).
-;; The macOS hazard above does not apply to it: the entries are absolute
-;; paths into the named directory, never the bare Apple-shadowed sonames.
-(defn- lib-candidates [libdir names fallbacks]
-  (if (and libdir (not (str/blank? libdir)))
-    (into (mapv #(str libdir "/" %) names) fallbacks)
-    fallbacks))
+;; Windows has no OpenSSL of its own, but Git for Windows ships OpenSSL 3: under
+;; ucrt64/bin from 2.56 (its MINGW64 -> UCRT64 move left no mingw64 directory),
+;; under mingw64/bin before that. Both are tried, the current layout first, in
+;; the machine-wide install under ProgramFiles (ProgramW6432 is the same
+;; directory as a 32-bit process sees it) and the per-user one under
+;; LOCALAPPDATA/Programs. Pure over its three roots so the gate can pin the
+;; list. One entry per directory: Windows compares paths without case, and a
+;; root may arrive with a trailing separator.
+(defn- windows-openssl-libdirs-for [program-files program-w6432 local-app-data]
+  (let [trimmed (fn [root] (str/replace root #"[\\/]+$" ""))
+        dirs (for [[root git] [[program-files "Git"]
+                               [program-w6432 "Git"]
+                               [local-app-data "Programs\\Git"]]
+                   :when (not (str/blank? root))
+                   env ["ucrt64" "mingw64"]]
+               (str (trimmed root) "\\" git "\\" env "\\bin"))]
+    (loop [dirs dirs seen #{} acc []]
+      (if-let [[d & more] (seq dirs)]
+        (let [k (str/lower-case d)]
+          (recur more (conj seen k) (if (seen k) acc (conj acc d))))
+        acc))))
+
+;; The directories whose libcrypto/libssl are tried before the bare names, in
+;; order: JOLT_OPENSSL_LIBDIR when set — the seam for an OpenSSL living outside
+;; the built-in paths (Nix, MacPorts, Guix, a nonstandard Homebrew prefix); the
+;; macOS hazard above does not apply to it, its entries are absolute paths into
+;; the named directory, never the bare Apple-shadowed sonames — then, on
+;; Windows, the Git for Windows directories. Pure over what ensure-native!
+;; reads from the environment, so the gate pins the order.
+(defn- openssl-libdirs-for [explicit windows? program-files program-w6432 local-app-data]
+  (cond-> (if (str/blank? explicit) [] [explicit])
+    windows? (into (windows-openssl-libdirs-for program-files program-w6432 local-app-data))))
+
+(defn- runtime-openssl-libdirs []
+  (openssl-libdirs-for (System/getenv "JOLT_OPENSSL_LIBDIR") windows?
+                       (System/getenv "ProgramFiles")
+                       (System/getenv "ProgramW6432")
+                       (System/getenv "LOCALAPPDATA")))
+
+;; NAME under DIR, joined with the separator DIR itself uses, so a Windows
+;; directory stays one spelling end to end (the loader takes either).
+(defn- dir-join [dir name]
+  (str dir (if (and (str/includes? dir "\\") (not (str/includes? dir "/"))) "\\" "/") name))
+
+;; NAMES under each of LIBDIRS, directory-major (so libcrypto and libssl come
+;; from the same install), then the FALLBACKS. LIBDIRS is a list: a string
+;; would walk character by character and the explicit directory would be
+;; silently lost.
+(defn- lib-candidates [libdirs names fallbacks]
+  (when (string? libdirs)
+    (throw (ex-info "lib-candidates: libdirs is a list of directories" {:libdirs libdirs})))
+  (into (vec (mapcat (fn [libdir] (map #(dir-join libdir %) names)) libdirs))
+        fallbacks))
 
 (def ^:private native-ready? (volatile! false))
-
-(defn- load-one [path]
-  (try (ffi/load-library path) true (catch :default _ false)))
-
-(defn- try-candidates [cs]
-  (loop [cs cs]
-    (cond (empty? cs) false
-          (load-one (first cs)) true
-          :else (recur (rest cs)))))
+;; {:crypto path :ssl path} once loaded — which of the candidates this machine
+;; actually has — and, after a failed attempt, why it failed.
+(def ^:private native-libs (volatile! nil))
+(def ^:private native-failure (volatile! nil))
 
 ;; Windows sockets live in ws2_32.dll and need WSAStartup(2.2) once before any
-;; socket call; POSIX sockets are process symbols, so this is a no-op there.
-;; UNTESTED on Windows — no Windows machine was available to validate against.
-(ffi/defcfn c-WSAStartup "WSAStartup" [:int :pointer] :int)       ; Windows Winsock init
+;; socket call; POSIX sockets are process symbols, so jolt.winsock/ensure! is a
+;; no-op there. This used to be a third private copy of that, alongside
+;; jolt.nrepl's and the one jolt.socket did not have (jolt-lang/jolt#1107).
 
-(defn- init-sockets! []
-  (if-not windows?
-    true
-    (when (or (load-one "ws2_32.dll") (load-one "ws2_32"))
-      (let [wsadata (ffi/alloc 512)]
-        (try (zero? (c-WSAStartup 0x0202 wsadata))
-             (finally (ffi/free wsadata)))))))
+;; ffi/load-library takes the ordered candidates, answers the one that loaded
+;; and raises naming every one it tried when none does.
+(defn- load-native! []
+  (winsock/ensure!)
+  (let [libdirs (runtime-openssl-libdirs)
+        crypto  (:path (ffi/load-library (lib-candidates libdirs crypto-names crypto-candidates)))
+        ssl     (:path (ffi/load-library (lib-candidates libdirs ssl-names ssl-candidates)))]
+    {:crypto crypto :ssl ssl}))
+
+;; What the resolver's warning says when the transport did not load: the
+;; loader's message names the candidates tried, and the remedy is the
+;; directory variable — without it a Windows machine with no Git for Windows
+;; reports only that the transport could not be loaded.
+(defn- transport-load-error [cause]
+  (str "the native TLS transport could not be loaded: " cause
+       " (JOLT_OPENSSL_LIBDIR names the directory holding libcrypto and libssl)"))
 
 (defn- ensure-native!
   "Lazy-load the native transport on first use: (Windows) ws2_32 + WSAStartup,
@@ -91,94 +143,96 @@
   Returns true once ready; a later fetch retries."
   []
   (or @native-ready?
-      (let [libdir (System/getenv "JOLT_OPENSSL_LIBDIR")]
-        (when (and (init-sockets!)
-                   (try-candidates (lib-candidates libdir crypto-names crypto-candidates))
-                   (try-candidates (lib-candidates libdir ssl-names ssl-candidates)))
-          (vreset! native-ready? true)
-          true))))
+      (try
+        (vreset! native-libs (load-native!))
+        (vreset! native-failure nil)
+        (vreset! native-ready? true)
+        true
+        (catch :default e
+          (vreset! native-failure (or (ex-message e) (str e)))
+          false))))
 
-;; --- BSD socket layer. On POSIX these are the process's own symbols (libc);
-;; on Windows they live in ws2_32.dll (loaded, with WSAStartup, by ensure-native!
-;; before the first call), which exports the same getaddrinfo/socket/connect/
-;; recv/send names plus closesocket. ---
-(ffi/defcfn c-socket      "socket"      [:int :int :int] :int)
-(ffi/defcfn c-connect     "connect"     [:int :pointer :int] :int :blocking)
-(ffi/defcfn c-close       "close"       [:int] :int)
-(ffi/defcfn c-closesocket "closesocket" [:int] :int)              ; Windows sockets
-(ffi/defcfn c-recv        "recv"        [:int :pointer :size_t :int] :ssize_t :blocking)
-(ffi/defcfn c-send        "send"        [:int :pointer :size_t :int] :ssize_t :blocking)
-(ffi/defcfn c-getaddrinfo "getaddrinfo" [:pointer :pointer :pointer :pointer] :int :blocking)
-(ffi/defcfn c-freeaddrinfo "freeaddrinfo" [:pointer] :void)
-(ffi/defcfn c-setsockopt  "setsockopt"  [:int :int :int :pointer :int] :int)
+(defn loaded-native-libraries
+  "The OpenSSL libraries the transport loaded, {:crypto path :ssl path} — which
+  of the candidates this machine has — or nil before the first fetch or when
+  none loaded. The HTTPS smoke asserts on it: a fetch that succeeded says
+  nothing about which directory answered."
+  []
+  @native-libs)
+
+;; --- sockets: jolt.socket.native, which carries the per-platform bindings,
+;; numbers and struct layouts (including bionic's BSD-ordered addrinfo, #979).
+;; ws2_32 + WSAStartup on Windows come from ensure-native! before the first call.
 
 ;; SO_RCVTIMEO/SO_SNDTIMEO bound every blocking socket call so a stalled or
 ;; malicious repo can't wedge dependency resolution forever (a timed-out recv
-;; returns -1 -> recv-bytes throws -> fetch returns false). Levels/names differ by
-;; platform; the option value is a struct timeval (POSIX, 16 bytes LP64) or a
-;; DWORD of milliseconds (Windows).
-(def ^:private sol-socket   (if (or macos? windows?) 0xffff 1))
-(def ^:private so-rcvtimeo  (if (or macos? windows?) 0x1006 20))
-(def ^:private so-sndtimeo  (if (or macos? windows?) 0x1005 21))
+;; returns -1 -> recv-bytes throws -> fetch returns false).
 (def ^:private socket-timeout-ms 30000)
 
 (defn- set-timeouts! [fd ms]
-  (if windows?
-    (let [buf (ffi/alloc 4)]
-      (ffi/write buf :int ms)
-      (c-setsockopt fd sol-socket so-rcvtimeo buf 4)
-      (c-setsockopt fd sol-socket so-sndtimeo buf 4)
-      (ffi/free buf))
-    (let [tv (ffi/alloc 16)]
-      (ffi/write tv :long (quot ms 1000))
-      (ffi/write tv :long (* (rem ms 1000) 1000) 8)
-      (c-setsockopt fd sol-socket so-rcvtimeo tv 16)
-      (c-setsockopt fd sol-socket so-sndtimeo tv 16)
-      (ffi/free tv))))
+  (native/set-timeout! fd native/so-rcvtimeo ms)
+  (native/set-timeout! fd native/so-sndtimeo ms))
 
-;; struct addrinfo field offsets. Both macOS and Win64 place ai_addr at 32
-;; (ai_canonname before it); Linux packs ai_addr at 24.
-(def ^:private O-ai-family 4)
-(def ^:private O-ai-socktype 8)
-(def ^:private O-ai-protocol 12)
-(def ^:private O-ai-addrlen 16)
-(def ^:private O-ai-addr (if (or macos? windows?) 32 24))
-(def ^:private O-ai-next 40)
+;; Every candidate failing used to be reported as "connection refused", which
+;; is a guess: the exhaustion says only that the LAST connect failed, and for
+;; the bionic bug above the real error was EFAULT. Report the code the kernel
+;; gave, so a wrong sockaddr does not read as a network outage. strerror only
+;; speaks errno, so the Windows path (GetLastError codes) shows the number.
+(defn- connect-error-message [host port err]
+  (str "could not connect to " host ":" port
+       (cond
+         (nil? err) ""
+         (= err :timeout) (str " (no answer in " socket-timeout-ms "ms)")
+         windows?   (str " (error " err ")")
+         :else      (str " (errno " err ": " (ffi/errno-message err) ")"))))
+
+(defn- connect-one
+  "Connect fd to one resolved address within socket-timeout-ms: nil when
+  connected, else the error (:timeout for none in time). The connect runs
+  non-blocking and is waited for with poll — SO_SNDTIMEO bounds a connect only
+  on Linux, and a black-holed address would otherwise hold each attempt for the
+  kernel's SYN timeout (minutes) before the next address is tried."
+  [fd a]
+  (native/set-blocking! fd false)
+  (let [[rc code] (native/c-connect fd (:addr a) (:addrlen a))
+        err (cond
+              (zero? rc) nil
+              (not (native/connect-pending? code)) code
+              :else
+              (let [ev (native/poll-one fd native/pollout socket-timeout-ms)]
+                (cond
+                  (zero? ev) :timeout
+                  (neg? ev) -1
+                  :else (let [e (native/pending-error fd)] (when-not (zero? e) e)))))]
+    (when-not err (native/set-blocking! fd true))
+    err))
 
 (defn- connect
-  "Resolve host:port and open a connected TCP socket; return its fd."
+  "Resolve host:port and open a connected TCP socket; return its fd. Every
+  address the name resolves to is tried in order; the error reported when all
+  fail is the last connect's."
   [host port]
-  (let [node (ffi/string->ptr (str host))
-        service (ffi/string->ptr (str port))
-        respp (ffi/alloc (ffi/sizeof :pointer))
-        hints (ffi/alloc 48)]
-    ;; SOCK_STREAM in ai_socktype, else getaddrinfo also returns UDP entries
-    ;; and connect() on a datagram socket spuriously "succeeds". Every other
-    ;; field of the hints must be 0, which ffi/alloc already made them.
-    (ffi/write hints :int 1 O-ai-socktype)
+  (let [{:keys [addrs error]} (native/resolve-addrs host port)]
+    (when error
+      (throw (ex-info (str "lookup failed: " host) {:host host})))
     (try
-      (let [rc (c-getaddrinfo node service hints respp)]
-        (when-not (zero? rc)
-          (throw (ex-info (str "lookup failed: " host) {:host host})))
-        (let [res (ffi/read respp :pointer)]
-          (try
-            (loop [ai res]
-              (if (ffi/null? ai)
-                (throw (ex-info (str "connection refused: " host ":" port)
-                                {:host host :port port}))
-                (let [fam (ffi/read ai :int O-ai-family)
-                      sockt (ffi/read ai :int O-ai-socktype)
-                      proto (ffi/read ai :int O-ai-protocol)
-                      addrlen (ffi/read ai :int O-ai-addrlen)
-                      addr (ffi/read ai :pointer O-ai-addr)
-                      fd (c-socket fam sockt proto)]
-                  (cond
-                    (neg? fd) (recur (ffi/read ai :pointer O-ai-next))
-                    (zero? (c-connect fd addr addrlen)) (do (set-timeouts! fd socket-timeout-ms) fd)
-                    :else (do (if windows? (c-closesocket fd) (c-close fd))
-                              (recur (ffi/read ai :pointer O-ai-next)))))))
-            (finally (c-freeaddrinfo res)))))
-      (finally (ffi/free node) (ffi/free service) (ffi/free respp) (ffi/free hints)))))
+      (loop [[a & more] addrs err nil]
+        (if (nil? a)
+          (throw (ex-info (connect-error-message host port err)
+                          {:host host :port port :error err}))
+          (let [[fd e] (native/c-socket (:family a) (bit-or native/sock-stream (or native/sock-cloexec 0)) 0)]
+            (if (neg? fd)
+              (recur more (or err e))
+              ;; close-on-exec before connect: a subprocess spawned while the
+              ;; connect waits must not inherit the socket
+              (let [_ (native/close-on-exec! fd)
+                    code (connect-one fd a)]
+                (if (nil? code)
+                  (do (set-timeouts! fd socket-timeout-ms)
+                      fd)
+                  (do (native/c-close fd)
+                      (recur more code))))))))
+      (finally (native/free-addrs! addrs)))))
 
 (def ^:private recv-bufsize 65536)
 
@@ -187,7 +241,7 @@
   [fd]
   (let [buf (ffi/alloc recv-bufsize)]
     (try
-      (let [got (c-recv fd buf recv-bufsize 0)]
+      (let [[got _] (native/c-recv fd buf recv-bufsize 0)]
         (cond (pos? got) (ffi/read-array buf got)
               (zero? got) nil
               :else (throw (ex-info "recv failed" {}))))
@@ -199,12 +253,12 @@
       (ffi/write-array buf data)
       (loop [off 0]
         (when (< off n)
-          (let [sent (c-send fd (+ buf off) (- n off) 0)]
+          (let [[sent _] (native/c-send fd (+ buf off) (- n off) native/msg-nosignal)]
             (if (pos? sent) (recur (+ off sent))
                 (throw (ex-info "send failed" {}))))))
       (finally (ffi/free buf)))))
 
-(defn- close-sock [fd] (if windows? (c-closesocket fd) (c-close fd)) nil)
+(defn- close-sock [fd] (native/c-close fd) nil)
 
 ;; --- OpenSSL TLS client (memory-BIO) ---
 (def ^:private WANT-READ 2)
@@ -439,6 +493,14 @@
           (.toByteArray out)
           (do (.write out chunk) (recur next-i)))))))
 
+(defn- parse-retry-after
+  "Retry-After as whole seconds, or nil. Only the delta-seconds form is used; an
+  HTTP-date would mean trusting this machine's clock against the server's."
+  [v]
+  (when v
+    (when-let [n (parse-long (str/trim v))]
+      (when-not (neg? n) n))))
+
 (defn- parse-response
   "raw: the full response byte-array. Returns {:status :header-pairs :body}."
   [raw]
@@ -462,6 +524,7 @@
           body (if chunked? (dechunk body-ba) body-ba)
           clen (when-let [c (header-ci pairs "content-length")] (parse-long (str/trim c)))]
       {:status status :header-pairs pairs :body body
+       :retry-after (parse-retry-after (header-ci pairs "retry-after"))
        ;; a Content-Length only frames a non-chunked body; used to reject a
        ;; truncated download (a mid-body TLS drop reads as a short clean EOF).
        :content-length (when-not chunked? clen)})))
@@ -525,6 +588,20 @@
 ;; 503) clear in well under a second. A long backoff would trade a rare recovery
 ;; for a guaranteed stall on the genuinely-down case.
 (def ^:private retry-backoff-ms [200 600])
+;; A 429 is the exception: a rate limit lasts seconds, and Central hands them to
+;; shared CI runners, so 800 ms of retries failed whole release runs. The
+;; server's Retry-After wins when it sends one, capped so a bad header cannot
+;; stall a build for an hour.
+(def ^:private rate-limit-backoff-ms [2000 5000])
+(def ^:private max-retry-after-ms 30000)
+
+(defn- retry-delay-ms
+  "How long to wait after attempt N failed with R."
+  [r n]
+  (if-let [secs (:retry-after r)]
+    (min max-retry-after-ms (* 1000 secs))
+    (let [backoff (if (= 429 (:status r)) rate-limit-backoff-ms retry-backoff-ms)]
+      (nth backoff (dec n) (peek backoff)))))
 
 (defn- with-retries
   "Call ATTEMPT until it returns a non-:retryable outcome, at most max-attempts
@@ -535,7 +612,7 @@
     (let [r (attempt)]
       (if (or (not= :retryable (:outcome r)) (>= n max-attempts))
         r
-        (do (when-let [ms (nth retry-backoff-ms (dec n) nil)] (Thread/sleep ms))
+        (do (Thread/sleep (retry-delay-ms r n))
             (recur (inc n)))))))
 
 (defn- fetch-once [url out-path]
@@ -543,7 +620,7 @@
         st (tls-connect host port)]
     (try
       (tls-write st (.getBytes (build-request host port path) "UTF-8"))
-      (let [{:keys [status header-pairs body content-length]} (parse-response (recv-all st))
+      (let [{:keys [status header-pairs body content-length retry-after]} (parse-response (recv-all st))
             loc (header-ci header-pairs "location")]
         (cond
           (and (redirect-codes status) loc)
@@ -554,7 +631,8 @@
           (and (<= 200 status 299) content-length (not= content-length (alength body)))
           {:outcome :retryable :status status :error "truncated body"}
           (<= 200 status 299) (do (write-bytes-to-file out-path body) {:outcome :ok :status status})
-          :else {:outcome (classify-status status) :status status}))
+          :else (cond-> {:outcome (classify-status status) :status status}
+                  retry-after (assoc :retry-after retry-after))))
       (finally (tls-close st)))))
 
 (defn fetch*
@@ -566,7 +644,7 @@
   Only :ok wrote a file; a failed fetch never leaves a partial one."
   [url out-path]
   (if-not (ensure-native!)
-    {:outcome :failed :error "the native TLS transport could not be loaded"}
+    {:outcome :failed :error (transport-load-error @native-failure)}
     (with-retries
       (fn []
         ;; The catch stays — a fetch must not escape into dependency resolution

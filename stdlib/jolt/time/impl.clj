@@ -37,7 +37,8 @@
 ;; --- value machinery ---------------------------------------------------------
 
 ;; type-kw -> {:eq (fn [a b]) :hash (fn [v]) :str (fn [v]) :cmp (fn [a b]|nil)
-;;             :classes #{class-name-strings}}
+;;             :classes #{class-name-strings} :enum? true-for-an-enum-type
+;;             :class "the-class-name"}   ; optional: what (class v) answers
 (defonce ^:private registry (atom {}))
 
 (def ^:private type-key :jolt.time/type)
@@ -71,6 +72,17 @@
       :tick (let [m (clock-millis (field c :base)) dm (field c :ms)] (if (pos? dm) (* (quot m dm) dm) m))
       (System/currentTimeMillis))
     (System/currentTimeMillis)))
+
+;; java.time's compareTo answers the first field difference, a magnitude, not
+;; its sign: LocalDate's is the year difference, then the month's, then the
+;; day's. The :cmp fns build that from the per-field differences in order.
+(defn first-nonzero [& cs] (or (some #(when-not (zero? %) %) cs) 0))
+
+;; Instant and Duration: Long.compare on the seconds, then the nano difference.
+(defn secs-nanos-cmp [a b]
+  (let [na (mod a 1000000000) nb (mod b 1000000000)
+        sa (quot (- a na) 1000000000) sb (quot (- b nb) 1000000000)]
+    (if (= sa sb) (- na nb) (compare sa sb))))
 
 (defn jt?
   "Is v one of our java.time values?"
@@ -117,26 +129,39 @@
   ;; java.time values have no reader literal, so pr renders the same as str
   ;; (time-literals layers #time/… readable printing on top separately).
   (__register-str! jt? (fn [v] ((:str (spec-of v)) v)))
-  (__register-pr!  jt? (fn [v] ((:str (spec-of v)) v)))
+  ;; an enum constant (:enum? in its spec) prints as the JVM's #object form,
+  ;; which the enum model renders over its str
+  (__register-pr!  (fn [v] (and (jt? v) (not (:enum? (spec-of v)))))
+                   (fn [v] ((:str (spec-of v)) v)))
   (__register-compare!
    (fn [a b] (or (jt? a) (jt? b)))
    (fn [a b]
-     (when-not (same-type? a b)
-       (throw (ex-info "compare: incomparable time values" {:a a :b b})))
+     ;; compareTo's cast refuses a value of another type, and a type with no
+     ;; order is not Comparable at all: both are ClassCastExceptions on the JVM
      (let [cmp (:cmp (spec-of a))]
-       (when-not cmp
-         (throw (ex-info "compare: unordered time type" {:type (type-of a)})))
+       (when-not (and cmp (same-type? a b))
+         (throw (jolt.host/throwable "java.lang.ClassCastException"
+                                     (str (pr-str a) " cannot be compared to " (pr-str b)))))
        (cmp a b))))
+  ;; java.lang.Object is answered here too, not just by the host's root rule: an
+  ;; arm returns a DEFINITIVE false for any class the value's set does not list,
+  ;; and a host whose root rule is consulted after the arms would otherwise read
+  ;; that false and make (instance? Object v) — and (.cast Object v), which every
+  ;; SCI interop argument goes through — fail (#985). Both spellings: Class.cast
+  ;; passes "java.lang.Object", (instance? Object x) passes "Object".
   (__register-instance-check!
    (fn [class-name v]
      (when (jt? v)
-       (boolean (or (contains? (:classes (spec-of v)) class-name) (contains? #{"java.io.Serializable" "Serializable"} class-name))))))
+       (boolean (or (contains? (:classes (spec-of v)) class-name)
+                    (contains? #{"java.io.Serializable" "Serializable"
+                                 "java.lang.Object" "Object"} class-name))))))
   ;; (class x)/(type x) and — crucially — protocol dispatch on these values, which
   ;; keys on value-host-tags. Without this a value's class is :object and
   ;; (extend-protocol P java.time.X …) never fires (tick extends its protocols this way).
   (__register-class!
    jt?
-   (fn [x] (get type->class (type-of x) "java.lang.Object"))
+   ;; a type a library registers names its own class (:class); core's are here
+   (fn [x] (or (:class (spec-of x)) (get type->class (type-of x) "java.lang.Object")))
    (fn [x] (conj (vec (:classes (spec-of x))) "java.io.Serializable" "Serializable"))
    :host-table))
 

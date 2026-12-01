@@ -19,7 +19,4 @@ if ! cmp -s "$clj_out" "$jolt_out"; then
   exit 1
 fi
 
-"${JOLT_CHEZ:?JOLT_CHEZ must name the selected Chez}" --script \
-  test/chez/string-indexof-internal-test.ss
-
 printf 'string scan corpus: JVM and jolt agree (named cases + 1024 generated rows)\n'

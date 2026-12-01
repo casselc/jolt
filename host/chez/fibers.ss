@@ -79,11 +79,32 @@
           (mutable sm)
           (mutable monitors)
           (mutable sic)
-          (mutable queued?)
-          (mutable park-handoff?)
-          (mutable wake-pending?)
-          (mutable pending-wake-source)
-          (mutable diag-id))
+          (mutable interrupt)
+          (mutable parked-on)
+          (mutable mask)
+          ;; the handler of this fiber's latest interruptible channel wait
+          ;; (<!!, >!!, alts!!), or #f if it never made one — see
+          ;; jolt-fiber-commit-park/ibox!
+          (mutable iwait)
+          ;; A fiber is a VIRTUAL THREAD: its own interrupt flag, which every
+          ;; interruptible wait and Thread/interrupted read while it runs
+          ;; (host-static-methods.ss current-interrupt-box), and its own
+          ;; java.lang.Thread object, made the first time someone asks for it
+          ;; (java/io.ss current-thread-handle). The box is made on first use
+          ;; (jolt-fiber-ibox!), so a fiber that never meets an interruptible
+          ;; wait or its own Thread object does not carry one.
+          (mutable ibox)
+          (mutable thread)
+          ;; what a park through jolt-lock-wait is, for Thread.getState when it
+          ;; is not plain WAITING: TIMED_WAITING for a wait with a deadline,
+          ;; BLOCKED for entering a monitor. #f otherwise, cleared on the resume.
+          (mutable wstate)
+          ;; where a kill (jolt-fiber-kill!) leaves to: the continuation of the
+          ;; fiber's entry, and of its outermost unmasked region while it is in
+          ;; one (#f otherwise). A kill escapes rather than raises, so no guard
+          ;; -- no try/catch -- between the safe point and here sees it.
+          (mutable exit-k)
+          (mutable edge-k))
   (nongenerative jolt-fiber-v8))
 
 ;; --- the per-fiber dynamic slice ---------------------------------------------
@@ -318,188 +339,13 @@
   (fields mu cv (mutable head) (mutable tail)
           (mutable sched-k) sched-slice (mutable thread) (mutable stop?)
           (mutable sm-parks) (mutable chan-parks) (mutable preempts)
-          (mutable sic) diag-id trace-mu trace-ring
-          (mutable trace-seq) (mutable trace-pos) (mutable trace-count)
-          (mutable next-fiber-id))
-  (nongenerative jolt-carrier-v6))
-
-;; --- bounded queue/state diagnostics -----------------------------------------
-;; Opt in with JOLT_FIBER_TRACE_LIMIT=N. Each carrier owns its ring and trace
-;; mutex, so diagnostics do not serialize unrelated carrier queues. A ring
-;; contains scheduler metadata only: a carrier-local sequence, carrier/fiber ids,
-;; transition kind, old/new state, queue membership before/after, a bounded
-;; queue-link/continuation classification, handoff flags, and a fixed wake-source
-;; label. It never retains a fiber/carrier pointer, queue link, thunk,
-;; continuation, result, exception, dynamic slice, or application value. N is
-;; clamped so a production diagnostic cannot grow without bound.
-(define jolt-fiber-trace-limit
-  (let ((s (getenv "JOLT_FIBER_TRACE_LIMIT")))
-    (and s
-         (let ((n (string->number s)))
-           (if (and (integer? n) (> n 0)) (min 4096 n) 256)))))
-(define (jolt-fiber-queue-link-class f)
-  (let ((next (jolt-fiber-next f)))
-    (cond ((not next) 'clear)
-          ((eq? next f) 'self)
-          (else 'linked))))
-
-;; Do not let a future internal caller accidentally turn an application value
-;; into diagnostic data. Only this closed vocabulary can enter the ring or the
-;; pending-wake field; every unknown label is reduced to 'other.
-(define (jolt-fiber-wake-source-class source)
-  (if (memq source '(unspecified condition loader async monitor process
-                     poller timer cancellation test multiple other))
-      source
-      'other))
-
-;; This describes scheduler-owned control shape without retaining or rendering
-;; either the captured continuation or the state-machine step procedure.
-(define (jolt-fiber-continuation-class f)
-  (cond ((jolt-fiber-k f) 'captured)
-        ((procedure? (jolt-fiber-sm f)) 'state-machine-step)
-        ((eq? (jolt-fiber-sm f) 'running) 'state-machine-running)
-        ((jolt-fiber-sm f) 'state-machine-other)
-        (else 'none)))
-
-(define (jolt-fiber-pending-source-class f)
-  (or (jolt-fiber-pending-wake-source f) 'none))
-
-(define (jolt-fiber-trace! f kind old-state new-state queued-before queued-after
-                           . maybe-wake-source)
-  (let ((c (jolt-fiber-carrier f)))
-    (when (jolt-carrier-trace-ring c)
-      (let ((wake-source
-             (jolt-fiber-wake-source-class
-               (if (null? maybe-wake-source) 'unspecified
-                   (car maybe-wake-source)))))
-      (jolt-lock! (jolt-carrier-trace-mu c))
-      (jolt-carrier-trace-seq-set! c (+ 1 (jolt-carrier-trace-seq c)))
-      (vector-set! (jolt-carrier-trace-ring c) (jolt-carrier-trace-pos c)
-        (vector (jolt-carrier-trace-seq c)
-              (jolt-carrier-diag-id (jolt-fiber-carrier f))
-              (jolt-fiber-diag-id f)
-              kind old-state new-state queued-before queued-after
-              (jolt-fiber-queue-link-class f)
-              (jolt-fiber-park-handoff? f)
-              (jolt-fiber-wake-pending? f)
-              wake-source
-              (jolt-fiber-pending-source-class f)
-              (jolt-fiber-continuation-class f)))
-      (jolt-carrier-trace-pos-set!
-        c (mod (+ (jolt-carrier-trace-pos c) 1) jolt-fiber-trace-limit))
-      (jolt-carrier-trace-count-set!
-        c (min jolt-fiber-trace-limit (+ (jolt-carrier-trace-count c) 1)))
-      (jolt-unlock! (jolt-carrier-trace-mu c))))))
-
-(define (jolt-fiber-trace-snapshot c)
-  (if (not (jolt-carrier-trace-ring c))
-      '()
-      (begin
-        (jolt-lock! (jolt-carrier-trace-mu c))
-        (let* ((count (jolt-carrier-trace-count c))
-               (start (mod (- (jolt-carrier-trace-pos c) count)
-                           jolt-fiber-trace-limit))
-               (out (let loop ((i 0) (xs '()))
-                      (if (= i count)
-                          (reverse xs)
-                          (loop (+ i 1)
-                                (cons (vector-ref (jolt-carrier-trace-ring c)
-                                                  (mod (+ start i)
-                                                       jolt-fiber-trace-limit))
-                                      xs))))))
-          (jolt-unlock! (jolt-carrier-trace-mu c))
-          out))))
-
-(define (jolt-fiber-invariant-status! where f message . maybe-wake-source)
-  (let ((wake-source
-         (jolt-fiber-wake-source-class
-           (if (null? maybe-wake-source) 'unspecified
-               (car maybe-wake-source)))))
-  (jolt-fiber-trace! f where (jolt-fiber-state f) (jolt-fiber-state f)
-                     (jolt-fiber-queued? f) (jolt-fiber-queued? f)
-                     wake-source)
-  ;; Snapshot while the caller still has the fiber. The returned status is
-  ;; entirely bounded metadata, so the deferred reporter never retains a raw
-  ;; carrier/fiber/queue pointer while a raw queue lock is being released.
-  (vector where message
-          (jolt-carrier-diag-id (jolt-fiber-carrier f))
-          (jolt-fiber-diag-id f) (jolt-fiber-state f) (jolt-fiber-queued? f)
-          (jolt-fiber-queue-link-class f)
-          (jolt-fiber-park-handoff? f)
-          (jolt-fiber-wake-pending? f)
-          wake-source
-          (jolt-fiber-pending-source-class f)
-          (jolt-fiber-continuation-class f)
-          (jolt-fiber-trace-snapshot (jolt-fiber-carrier f)))))
-
-(define (jolt-fiber-invariant-raise! status)
-  (let ((where (vector-ref status 0))
-        (message (vector-ref status 1))
-        (carrier-id (vector-ref status 2))
-        (fiber-id (vector-ref status 3))
-        (state (vector-ref status 4))
-        (queued? (vector-ref status 5))
-        (queue-link (vector-ref status 6))
-        (handoff? (vector-ref status 7))
-        (pending? (vector-ref status 8))
-        (wake-source (vector-ref status 9))
-        (pending-source (vector-ref status 10))
-        (continuation (vector-ref status 11))
-        (events (vector-ref status 12)))
-      (fprintf (current-error-port)
-               "JOLT_FIBER_INVARIANT where=~a carrier=~a fiber=~a state=~a queued=~a queue-link=~a handoff=~a pending=~a wake-source=~a pending-source=~a continuation=~a trace-count=~a\n"
-               where carrier-id fiber-id state queued? queue-link handoff?
-               pending? wake-source pending-source continuation (length events))
-      (for-each
-        (lambda (e)
-          (fprintf (current-error-port)
-                   "JOLT_FIBER_EVENT seq=~a carrier=~a fiber=~a kind=~a old=~a new=~a queued-before=~a queued-after=~a queue-link=~a handoff=~a pending=~a wake-source=~a pending-source=~a continuation=~a\n"
-                   (vector-ref e 0) (vector-ref e 1) (vector-ref e 2)
-                   (vector-ref e 3) (vector-ref e 4) (vector-ref e 5)
-                   (vector-ref e 6) (vector-ref e 7) (vector-ref e 8)
-                   (vector-ref e 9) (vector-ref e 10) (vector-ref e 11)
-                   (vector-ref e 12) (vector-ref e 13)))
-        events)
-    (error where message
-           (vector 'carrier carrier-id 'fiber fiber-id
-                   'state state 'queued queued? 'queue-link queue-link
-                   'handoff handoff? 'pending pending?
-                   'wake-source wake-source 'pending-source pending-source
-                   'continuation continuation))))
-
-;; The status form lets raw-lock queue paths defer reporting until after unlock;
-;; other transition sites use the raising wrapper directly.
-(define (jolt-fiber-transition/status! f kind new-state . maybe-wake-source)
-  (let ((old-state (jolt-fiber-state f))
-        (queued? (jolt-fiber-queued? f))
-        (wake-source (if (null? maybe-wake-source) 'unspecified
-                         (car maybe-wake-source))))
-    (if (and queued? (not (eq? new-state 'ready)))
-        (jolt-fiber-invariant-status! kind f "queued fiber cannot leave ready state"
-                                      wake-source)
-        (begin
-          (jolt-fiber-state-set! f new-state)
-          (jolt-fiber-trace! f kind old-state new-state queued? queued? wake-source)
-          #f))))
-
-(define (jolt-fiber-transition! f kind new-state)
-  (let ((status (jolt-fiber-transition/status! f kind new-state)))
-    (when status (jolt-fiber-invariant-raise! status))))
-
-;; Commit a park while the waitable's mutex (or the direct-park interrupt
-;; exclusion) still prevents a wake. park-handoff? remains true until the
-;; carrier scheduler has fully regained control. A wake in that interval must
-;; not publish the still-current fiber on the ready queue; sa-fiber-resume
-;; records it in wake-pending? and the scheduler publishes it afterward.
-(define (jolt-fiber-park-commit! f kind)
-  (let ((c (jolt-fiber-carrier f)))
-    (jolt-lock! (jolt-carrier-mu c))
-    (let ((status (jolt-fiber-transition/status! f kind 'parked)))
-      (unless status
-        (jolt-fiber-park-handoff?-set! f #t)
-        (jolt-fiber-trace! f 'park-handoff-open 'parked 'parked #f #f))
-      (jolt-unlock! (jolt-carrier-mu c))
-      (when status (jolt-fiber-invariant-raise! status)))))
+          (mutable sic)
+          ;; pool: the jolt-pool this carrier belongs to, or #f for the
+          ;; default pool. live: how many fibers spawned onto it have not
+          ;; finished, counted under mu for a pool carrier only, so a shut-down
+          ;; pool's carrier knows when it may stop (see jolt-fiber-pool-make).
+          pool (mutable live))
+  (nongenerative jolt-carrier-v7))
 
 ;; (jolt-fiber-bump-sm-parks! f) / (jolt-fiber-bump-chan-parks! f) — called by the
 ;; parking fiber, on its own carrier's field, so no two threads touch one field.
@@ -597,11 +443,7 @@
         (do ((i 0 (fx+ i 1))) ((fx=? i n))
           (vector-set! v i
             (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
-                               (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 i
-                               (make-mutex)
-                               (and jolt-fiber-trace-limit
-                                    (make-vector jolt-fiber-trace-limit #f))
-                               0 0 0 1)))
+                               (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 #f 0)))
         (set! jolt-fiber-carriers v)))
     (jolt-unlock! jolt-fiber-rr-mu)))
 
@@ -649,70 +491,31 @@
 ;; f.next = f and the queue never drains again — the carrier dispatches the same
 ;; fiber forever. That is why sa-fiber-resume decides and enqueues under this
 ;; mutex rather than checking the state first and enqueueing after.
-;;
-;; An invariant failure is returned as bounded scheduler metadata, not raised
-;; here: every caller holds the raw carrier mutex, whose explicit unlock an
-;; exception would bypass. The public wrappers unlock first, then report/raise.
-(define (jolt-fiber-enqueue!/locked c f cause . maybe-wake-source)
-  (let ((wake-source (if (null? maybe-wake-source) 'unspecified
-                         (car maybe-wake-source))))
-  ;; First enqueue assigns a carrier-local id under the queue mutex already held
-  ;; by every caller. Trace-disabled spawns therefore acquire no diagnostic lock.
-  (unless (jolt-fiber-diag-id f)
-    (jolt-fiber-diag-id-set! f (jolt-carrier-next-fiber-id c))
-    (jolt-carrier-next-fiber-id-set! c (+ 1 (jolt-carrier-next-fiber-id c))))
-  (cond
-    ((jolt-fiber-queued? f)
-     (jolt-fiber-invariant-status! cause f "fiber enqueued while already queued"
-                                   wake-source))
-    ((jolt-fiber-next f)
-     (jolt-fiber-invariant-status! cause f "unqueued fiber retained a queue link"
-                                   wake-source))
-    ((not (eq? (jolt-fiber-state f) 'ready))
-     (jolt-fiber-invariant-status! cause f "only a ready fiber may be enqueued"
-                                   wake-source))
-    (else
-     (if (jolt-carrier-tail c)
-         (begin (jolt-fiber-next-set! (jolt-carrier-tail c) f)
-                (jolt-carrier-tail-set! c f))
-         (begin (condition-signal (jolt-carrier-cv c))
-                (jolt-carrier-head-set! c f)
-                (jolt-carrier-tail-set! c f)))
-     (jolt-fiber-queued?-set! f #t)
-     (jolt-fiber-trace! f cause (jolt-fiber-state f) (jolt-fiber-state f) #f #t
-                        wake-source)
-     #f))))
+(define (jolt-fiber-enqueue!/locked c f)
+  (if (jolt-carrier-tail c)
+      (begin (jolt-fiber-next-set! (jolt-carrier-tail c) f)
+             (jolt-carrier-tail-set! c f))
+      (begin (condition-signal (jolt-carrier-cv c))
+             (jolt-carrier-head-set! c f)
+             (jolt-carrier-tail-set! c f))))
 
-(define (jolt-fiber-enqueue! c f cause)
-  (jolt-lock! (jolt-carrier-mu c))
-  (let ((status (jolt-fiber-enqueue!/locked c f cause)))
-    (jolt-unlock! (jolt-carrier-mu c))
-    (when status (jolt-fiber-invariant-raise! status))))
+(define (jolt-fiber-enqueue! c f)
+  (begin
+    (jolt-lock! (jolt-carrier-mu c))
+    (jolt-fiber-enqueue!/locked c f)
+    (jolt-unlock! (jolt-carrier-mu c))))
 
 (define (jolt-fiber-dequeue! c)
-  (jolt-lock! (jolt-carrier-mu c))
-  (let ((f (jolt-carrier-head c))
-        (status #f))
-    (when f
-      (cond
-        ((not (jolt-fiber-queued? f))
-         (set! status
-               (jolt-fiber-invariant-status!
-                 'dequeue f "queue head is not marked queued")))
-        ((not (eq? (jolt-fiber-state f) 'ready))
-         (set! status
-               (jolt-fiber-invariant-status!
-                 'dequeue f "queued fiber is not ready")))
-        (else
-         (jolt-carrier-head-set! c (jolt-fiber-next f))
-         (unless (jolt-carrier-head c) (jolt-carrier-tail-set! c #f))
-         ;; clear the link so a completed fiber does not retain the queue
-         (jolt-fiber-next-set! f #f)
-         (jolt-fiber-queued?-set! f #f)
-         (jolt-fiber-trace! f 'dequeue (jolt-fiber-state f) (jolt-fiber-state f)
-                            #t #f))))
-    (jolt-unlock! (jolt-carrier-mu c))
-    (if status (jolt-fiber-invariant-raise! status) f)))
+  (begin
+    (jolt-lock! (jolt-carrier-mu c))
+    (let ((f (jolt-carrier-head c)))
+      (when f
+        (jolt-carrier-head-set! c (jolt-fiber-next f))
+        (unless (jolt-carrier-head c) (jolt-carrier-tail-set! c #f))
+        ;; clear the link so a completed fiber does not retain the queue
+        (jolt-fiber-next-set! f #f))
+      (jolt-unlock! (jolt-carrier-mu c))
+      f)))
 
 ;; The three thread parameters that make up a fiber's dynamic slice live in
 ;; other host files (dyn-binding.ss's dyn-binding-stack, multimethods.ss's
@@ -830,16 +633,18 @@
 (define (sa-fiber-yield)
   (let ((f (jolt-current-fiber)))
     (if f
-        (begin (disable-interrupts)
-               (jolt-fiber-transition! f 'yield-ready 'ready)
-               (jolt-fiber-enqueue! (jolt-fiber-carrier f) f 'yield-enqueue)
+        (begin (jolt-fiber-may-park! 'sa-fiber-yield)   ; before the enqueue commits
+               (disable-interrupts)
+               (jolt-fiber-state-set! f 'ready)
+               (jolt-fiber-enqueue! (jolt-fiber-carrier f) f)
                (jolt-fiber-to-scheduler! f)
                ;; The restart point, and it must BALANCE the disable above —
                ;; swish's @check-and-enable-interrupts. Without it every yield
                ;; leaves the depth one higher than it found it, the stored sic
                ;; grows without bound, and jolt-adjust-interrupts! turns a drain
                ;; quadratic: 10k yields still finished, 200k hung.
-               (enable-interrupts))
+               (enable-interrupts)
+               (jolt-fiber-check-interrupt! f))
         (error 'sa-fiber-yield "yield called outside a fiber"))))
 
 ;; Park WITHOUT re-enqueueing: the fiber is not runnable until sa-fiber-resume.
@@ -850,42 +655,17 @@
 (define (jolt-fiber-park!)
   (let ((f (jolt-current-fiber)))
     (if f
-        (begin (disable-interrupts)
-               (jolt-fiber-park-commit! f 'direct-park)
-               (jolt-fiber-to-scheduler! f)
-               (enable-interrupts))          ; balance, see sa-fiber-yield
+        (begin (jolt-fiber-may-park! 'jolt-fiber-park!)  ; before 'parked commits
+               (disable-interrupts)
+               (when (jolt-fiber-commit-park! f #f)
+                 (jolt-fiber-to-scheduler! f))
+               (enable-interrupts)           ; balance, see sa-fiber-yield
+               (jolt-fiber-check-interrupt! f))
         (error 'jolt-fiber-park! "park called outside a fiber"))))
 
-;; Internal wake paths attach one of the closed diagnostic source labels. The
-;; adapter seam below deliberately stays one-argument and supplies 'unspecified,
-;; preserving the public contract and preventing caller values from entering
-;; scheduler diagnostics.
-(define (jolt-fiber-resume/source f source)
-  (let ((source (jolt-fiber-wake-source-class source))
-        (c (jolt-fiber-carrier f)))
-    (jolt-lock! (jolt-carrier-mu c))
-    (let ((status #f))
-      (when (eq? (jolt-fiber-state f) 'parked)
-        (if (jolt-fiber-park-handoff? f)
-            (let ((old-source (jolt-fiber-pending-wake-source f)))
-              (jolt-fiber-wake-pending?-set! f #t)
-              (jolt-fiber-pending-wake-source-set!
-                f (cond ((not old-source) source)
-                        ((eq? old-source source) source)
-                        (else 'multiple)))
-              (jolt-fiber-trace! f 'resume-pending 'parked 'parked #f #f
-                                 source))
-            (set! status
-                  (or (jolt-fiber-transition/status!
-                        f 'resume-ready 'ready source)
-                      (jolt-fiber-enqueue!/locked
-                        c f 'resume-enqueue source)))))
-      (jolt-unlock! (jolt-carrier-mu c))
-      (when status (jolt-fiber-invariant-raise! status)))))
-
-;; (sa-fiber-resume f) -> void. Make a PARKED fiber runnable again. During the
-;; park-to-scheduler handoff it records a pending wake; afterward it enqueues on
-;; the fiber's own carrier, never another's. A no-op when the fiber is
+;; (sa-fiber-resume f) -> void. Make a PARKED fiber runnable again (enqueue on
+;; ITS carrier — the resume can come from any thread, and the enqueue lands on
+;; the fiber's own carrier, never another's). A no-op when the fiber is
 ;; already runnable — a double wakeup (a value and a timeout both firing is
 ;; exactly the R4 alts! commit race) must not corrupt the queue.
 ;;
@@ -903,37 +683,12 @@
 ;; holding it across the decision closes no cycle and costs an acquire the
 ;; enqueue was going to pay anyway.
 (define (sa-fiber-resume f)
-  (jolt-fiber-resume/source f 'unspecified))
-
-;; Called by the carrier only after a park/finish escape has returned to the
-;; scheduler. It closes the pre-switch ownership window under the same queue
-;; mutex sa-fiber-resume uses. A pending wake of a still-parked fiber is
-;; published exactly once; a terminal fiber merely drops the obsolete wake.
-(define (jolt-fiber-complete-park-handoff! f)
   (let ((c (jolt-fiber-carrier f)))
     (jolt-lock! (jolt-carrier-mu c))
-    (let ((status #f))
-      (when (jolt-fiber-park-handoff? f)
-        (jolt-fiber-park-handoff?-set! f #f)
-        (jolt-fiber-trace! f 'park-handoff-close
-                           (jolt-fiber-state f) (jolt-fiber-state f)
-                           (jolt-fiber-queued? f) (jolt-fiber-queued? f)
-                           (or (jolt-fiber-pending-wake-source f) 'unspecified))
-        (when (jolt-fiber-wake-pending? f)
-          (let ((source (jolt-fiber-pending-wake-source f)))
-            (jolt-fiber-wake-pending?-set! f #f)
-            (jolt-fiber-pending-wake-source-set! f #f)
-            (if (eq? (jolt-fiber-state f) 'parked)
-                (set! status
-                      (or (jolt-fiber-transition/status!
-                            f 'pending-resume-ready 'ready source)
-                          (jolt-fiber-enqueue!/locked
-                            c f 'pending-resume-enqueue source)))
-                (jolt-fiber-trace! f 'pending-wake-drop
-                                   (jolt-fiber-state f) (jolt-fiber-state f)
-                                   #f #f source)))))
-      (jolt-unlock! (jolt-carrier-mu c))
-      (when status (jolt-fiber-invariant-raise! status)))))
+    (when (eq? (jolt-fiber-state f) 'parked)
+      (jolt-fiber-state-set! f 'ready)
+      (jolt-fiber-enqueue!/locked c f))
+    (jolt-unlock! (jolt-carrier-mu c))))
 
 ;; (sa-fiber-spawn thunk) -> fiber. Create a fiber running THUNK, place it
 ;; round-robin on a carrier, and make it runnable; return the record.
@@ -943,16 +698,42 @@
 ;; (dyn-binding-stack) for a thread today; *txn* is always #f so a child
 ;; spawned inside a dosync cannot join the parent's transaction (ref-sets into
 ;; the parent's log would be committed by the parent, not the child).
-(define (sa-fiber-spawn thunk)
-  (let ((c (jolt-fiber-pick!)))
-    (let ((f (make-jolt-fiber
-              'ready thunk #f #f #f #f
-              (make-jolt-dslice (jolt-slice-stack-param)
-                                (jolt-slice-ns-param)
-                                #f)
-              c #f '() 0 #f #f #f #f #f)))
-      (jolt-fiber-enqueue! c f 'spawn-enqueue)
-      f)))
+(define (sa-fiber-spawn thunk) (jolt-fiber-spawn* thunk #f #f))
+
+;; F's interrupt box, made the first time it is needed. Only F's own code or a
+;; spawn that binds a Thread object before F runs reaches here, so no two threads
+;; race to make it.
+(define (jolt-fiber-ibox! f)
+  (or (jolt-fiber-ibox f)
+      (let ((b (box #f))) (jolt-fiber-ibox-set! f b) (jolt-fiber-own-ibox! f b) b)))
+
+;; Make F the owner of interrupt box B (locks.ss jolt-interrupt-owner-set!): an
+;; interrupt delivered through the box resumes F from an interruptible channel
+;; wait (jolt-fiber-iwait-wake!, installed below as the owners' wake), whoever
+;; holds the box.
+(define (jolt-fiber-own-ibox! f b) (jolt-interrupt-owner-set! b f))
+
+;; The same, with the fiber's interrupt box given and a hook run on the new fiber
+;; BEFORE it can run: a virtual thread started from a Thread object (java/
+;; concurrency.ss) binds that object to the fiber there, so the fiber's own
+;; Thread/currentThread can never see it unbound.
+(define (jolt-fiber-spawn* thunk ibox before-run)
+  (jolt-fiber-spawn-on* (jolt-fiber-pick!) thunk ibox before-run))
+
+;; The same, onto carrier c: the default pool's pick or a pool's.
+(define (jolt-fiber-spawn-on* c thunk ibox before-run)
+  (let ((f (make-jolt-fiber
+            'ready thunk #f #f #f #f
+            (make-jolt-dslice (jolt-slice-stack-param)
+                              (jolt-slice-ns-param)
+                              #f)
+            c #f '() 0 #f #f 0 #f ibox #f #f #f #f)))
+    (when ibox (jolt-fiber-own-ibox! f ibox))
+    (when before-run (before-run f))
+    ;; listed before it can run, so it can't finish (and be unlisted) first
+    (jolt-fiber-live-add! f)
+    (jolt-fiber-enqueue! c f)
+    f))
 
 ;; --- preemption (swish's quantum, erlang.ss:872 and @yield) ------------------
 ;; Without this a fiber only ever leaves its carrier at a channel op, so a
@@ -1094,6 +875,23 @@
 ;; — so this lands the preemption just after the region instead of a whole
 ;; quantum later.
 (define (jolt-fiber-preempt-retry-ticks) jolt-fiber-preempt-ticks-min)
+;; The C-call chain this thread's drain started under (sa-foreign-call-chain).
+;; A fiber running with any other chain is inside a foreign callback: C frames
+;; sit on the carrier's stack under it, and switching away lets another fiber
+;; call into C over them, so the first one's return raises `attempt to return to
+;; stale foreign context`. The callback body holds the lock count too
+;; (java/ffi.ss jolt-ffi-callable-body), but only from inside its dynamic-wind:
+;; the callback's own entry, where Chez checks the timer before any of its code
+;; runs, is outside it. A preemption deferred inside one callback is retried a
+;; few ticks later, which is very often exactly the next callback's entry, under
+;; the same C caller -- 45 of 50 fibers sorting through a qsort comparator lost
+;; themselves there once calls got cheaper (#1713). The chain covers every point
+;; of the callback, entry included.
+(define jolt-carrier-base-cchain (make-thread-parameter #f))
+;; Through the adapter, like the winder chain above; without it every chain
+;; reads #f, the base included, so the arm below never defers.
+(define jolt-foreign-call-chain
+  (guard (e (#t (lambda () #f))) sa-foreign-call-chain))
 
 (define (jolt-fiber-preempt-handler)
   (let ((f (jolt-current-fiber)))
@@ -1121,9 +919,8 @@
       ;;              because the commit did. So it escapes neither queued nor
       ;;              'parked, and sa-fiber-resume (which acts only on 'parked) is a
       ;;              silent no-op for the rest of the process.
-      ;;   'ready     yield/preempt committed an enqueue and the switch has not
-      ;;              finished: the fiber is queued AND still executing toward
-      ;;              switch. Early park wakes now stay pending instead. Enqueueing it
+      ;;   'ready     the same window, one step later: the wake arrived first, so the
+      ;;              fiber is on the run queue AND still running. Enqueueing it
       ;;              again is not a duplicate, it is a cycle — see
       ;;              jolt-fiber-enqueue!/locked, which writes f.next := f when f is
       ;;              the sole entry and leaves the carrier dispatching it forever.
@@ -1136,8 +933,7 @@
       ;; may in principle sit in the gap for a while, and the promise at the head of
       ;; this section is that no setting opens an unbounded starvation window.
       ((not (eq? (jolt-fiber-state f) 'running))
-       (set-timer (jolt-fiber-preempt-retry-ticks))
-       (void))
+       (jolt-tick-preempt! (jolt-fiber-preempt-retry-ticks)))
       ;; A LOCK IS HELD. Switching here loses mutual exclusion whichever way it
       ;; goes: unwinding releases the mutex mid-section, and not unwinding leaves
       ;; this fiber holding an OS mutex while another fiber on the SAME carrier
@@ -1146,53 +942,299 @@
       ;; the request instead would quietly restore starvation for a fiber that is
       ;; inside a region whenever the timer fires.
       ((fx>? (jolt-locks-held) 0)
-       (set-timer (jolt-fiber-preempt-retry-ticks))
-       (void))
+       (jolt-tick-preempt! (jolt-fiber-preempt-retry-ticks)))
+      ;; INSIDE A FOREIGN CALLBACK, as the lock arm defers, and for the reason
+      ;; jolt-carrier-base-cchain gives.
+      ((not (eq? (jolt-foreign-call-chain) (jolt-carrier-base-cchain)))
+       (jolt-tick-preempt! (jolt-fiber-preempt-retry-ticks)))
+      ;; The same transition sa-fiber-yield makes, under the same rule: the
+      ;; state change, the enqueue and the switch are one step. The timer this
+      ;; handler answered has fired, but the tick scheduler may have armed it
+      ;; again for another client (a sample, a run-interruptible poll), and a
+      ;; fire between the enqueue and the switch would queue this fiber twice.
       (else
+       (disable-interrupts)
        (jolt-fiber-bump-preempts! f)
-       (jolt-fiber-transition! f 'preempt-ready 'ready)
-       (jolt-fiber-enqueue! (jolt-fiber-carrier f) f 'preempt-enqueue)
+       (jolt-fiber-state-set! f 'ready)
+       (jolt-fiber-enqueue! (jolt-fiber-carrier f) f)
        ;; re-armed by jolt-fiber-arm-preempt! when this fiber is next dispatched
-       (jolt-fiber-to-scheduler! f)))))
+       (jolt-fiber-to-scheduler! f)
+       (enable-interrupts)           ; balance, see sa-fiber-yield
+       ;; Resumed. A compute-bound fiber that was interrupted meets it here, on
+       ;; its next quantum, the only safe point it ever reaches.
+       (jolt-fiber-check-interrupt! f)))))
 
 ;; Arm around a dispatch, disarm on the way back to the drain loop, so the
-;; scheduler itself is never preempted. Installing the handler per dispatch
-;; rather than once per carrier keeps this composable with
-;; jolt-run-interruptible, which saves and restores the handler around its own
-;; thunk; the cost is that a run-interruptible inside a fiber leaves the timer
-;; disarmed (it ends with set-timer 0), so that fiber runs cooperatively until
-;; its next dispatch.
+;; scheduler itself is never preempted. The timer belongs to the tick scheduler
+;; (ticks.ss), and the quantum is its preempt demand: on a carrier with nothing
+;; else registered that is a bare set-timer, and with a sampler or a
+;; run-interruptible borrow registered too it is one demand among them, charged
+;; the same ticks. So a borrow no longer hides the quantum and nothing has to
+;; hand the timer back afterwards.
 ;; Installing the HANDLER is per drain, not per dispatch: it is a parameter
 ;; write, and paying it on every fiber dispatch showed up as a third of the cost
-;; of a yield. Per drain still composes with jolt-run-interruptible, which saves
-;; and restores the handler around its own thunk.
+;; of a yield. It has to be installed here at all because a solo carrier arms
+;; the raw timer, which never passes through the place ticks.ss installs it.
 (define (jolt-fiber-install-preempt-handler!)
-  (timer-interrupt-handler jolt-fiber-preempt-handler))
+  (timer-interrupt-handler jolt-tick-fire))
 (define (jolt-fiber-arm-preempt!)
-  (set-timer jolt-fiber-preempt-ticks-global))
-(define (jolt-fiber-disarm-preempt!) (set-timer 0))
+  (jolt-tick-preempt! jolt-fiber-preempt-ticks-global))
+(define (jolt-fiber-disarm-preempt!) (jolt-tick-preempt! 0))
 
-;; Hand the timer back to the scheduler after something else borrowed it.
+;; --- interrupts (an Erlang exit signal: raise in a fiber from outside) -------
+;; A fiber otherwise stops only when its body returns or raises. An interrupt
+;; asks another fiber to raise a given throwable, the way an Erlang process that
+;; receives an exit signal dies wherever it is -- in a receive, in a long
+;; computation, parked on a channel.
 ;;
-;; The one borrower is jolt-run-interruptible (java/concurrency.ss), which saves
-;; the handler, installs one of its own, and arms its own tick. Restoring the
-;; HANDLER is only half of it: the timer is the other half, and a bare
-;; (set-timer 0) on the way out left the fiber running with nothing to preempt it
-;; until its next dispatch — a compute-bound fiber that borrowed the timer once
-;; then pinned its carrier for as long as it liked. That is the starvation window
-;; the head of this section says no setting can open, reachable from ordinary
-;; jolt code through jolt.host/run-interruptible (jolt-ly62).
+;; The fiber raises it ITSELF, at points where it is already safe for it to be
+;; switched out: the tail of a yield or a park, a park that finds the interrupt
+;; pending as it commits, the resume from a preemption, and the entry of a CPS'd
+;; body's driver. So a raise never lands inside a runtime critical section -- a
+;; preemption is refused while a counted lock is held, and every park asserts
+;; none is -- and never between a commit and its switch. A compute-bound fiber
+;; raises within one quantum; a parked one at once, since interrupt! wakes it.
 ;;
-;; Off a fiber it stays disarmed, which is not a fallback but the same rule
-;; jolt-fiber-run follows: a timer over the scheduler would park the carrier's own
-;; loop, and a plain thread has nothing to preempt.
+;; Waking a parked fiber must not lose a value. A fiber parked on a channel wait
+;; is woken by claiming the wait's alt handler -- the one-shot claim an alts!
+;; timeout makes -- so no channel can deliver into it afterwards; if a delivery
+;; won the claim, it wakes the fiber itself, and the value is the last thing the
+;; fiber took. Any other park (a deref, the poller) is woken with sa-fiber-resume;
+;; whatever it waited for finds a fiber that is not 'parked when it comes, which
+;; sa-fiber-resume ignores.
 ;;
-;; The caller must restore the handler BEFORE calling this. Arming first would
-;; leave a window where a fiber's quantum can fall due while the borrower's
-;; handler is still installed, and that handler answers a quantum by re-arming
-;; its own tick — so the borrow would silently outlive itself.
-(define (jolt-fiber-rearm-preempt!)
-  (if (jolt-current-fiber) (jolt-fiber-arm-preempt!) (set-timer 0)))
+;; The race a wake could lose -- an interrupt landing just before the fiber
+;; commits to a park, so the wake finds it running and the park then waits
+;; forever -- is closed by the carrier's run-queue mutex: a park commits under
+;; it (jolt-fiber-commit-park!), reading the pending interrupt, and interrupt!
+;; reads the fiber's state and wait under it after setting the interrupt. One of
+;; the two sees the other. The run-queue mutex is the last lock in the order
+;; (async.ss), so taking it inside a channel wait's wmu closes no cycle.
+;;
+;; The pending field is set under the monitor mutex, the lock jolt-fiber-finish!
+;; publishes the terminal state through: an interrupt either reaches a fiber that
+;; has not finished, or is refused.
+
+;; Commit fiber F to a park on alt handler H (#f for a park that is not a channel
+;; wait), unless an interrupt is pending. #t when committed ('parked); #f when an
+;; interrupt is pending, in which case nothing changed and the caller must not
+;; park but raise (jolt-fiber-check-interrupt!) once its region is closed.
+;; The same commit for a wait a Thread.interrupt of this FIBER may end (<!!, >!!,
+;; alts!!). IBOX is the fiber's own interrupt box. 'interrupted when its flag was
+;; set: consumed here, and nothing committed. Read under the carrier's run-queue
+;; mutex, the lock jolt-fiber-iwait-wake! takes, so an interrupt either set the
+;; flag before this read and is seen, or finds the fiber already 'parked and
+;; resumes it.
+;;
+;; HOW THE INTERRUPT FINDS THE FIBER. A fiber is a virtual thread with its own
+;; Thread object and flag (java/io.ss), so .interrupt knows the fiber it means and
+;; wakes it directly: the park records its handler in the fiber's iwait field, and
+;; the wake resumes the fiber only while it is 'parked on that very handler. There
+;; is no registry to add to or take out of, so the park writes one field under a
+;; mutex it already holds.
+(define (jolt-fiber-commit-park/ibox! f h ibox)
+  (let ((mu (jolt-carrier-mu (jolt-fiber-carrier f))))
+    (jolt-lock! mu)
+    (let ((r (cond
+               ((and (jolt-fiber-interrupt f) (fx=? 0 (jolt-fiber-mask f))) #f)
+               ((unbox ibox) (set-box! ibox #f) 'interrupted)
+               (else
+                (jolt-fiber-iwait-set! f h)
+                (jolt-fiber-parked-on-set! f h)
+                (jolt-fiber-state-set! f 'parked)
+                #t))))
+      (jolt-unlock! mu)
+      r)))
+
+;; The interrupt's wake for F (java/concurrency.ss, Thread.interrupt on a virtual
+;; thread): resume F if it is parked in an interruptible channel wait. It
+;; re-commits, reads its flag and throws. A handler belongs to one op, so a wake
+;; that lands after that op ended finds parked-on and iwait disagreeing and does
+;; nothing.
+(define (jolt-fiber-iwait-wake! f)
+  (let* ((c (jolt-fiber-carrier f)) (mu (jolt-carrier-mu c)))
+    (jolt-lock! mu)
+    (when (and (eq? (jolt-fiber-state f) 'parked)
+               (jolt-fiber-iwait f)
+               (eq? (jolt-fiber-parked-on f) (jolt-fiber-iwait f)))
+      (jolt-fiber-state-set! f 'ready)
+      (jolt-fiber-enqueue!/locked c f))
+    (jolt-unlock! mu)))
+
+(set! jolt-interrupt-owner-wake jolt-fiber-iwait-wake!)
+
+(define (jolt-fiber-commit-park! f h)
+  (let ((mu (jolt-carrier-mu (jolt-fiber-carrier f))))
+    (jolt-lock! mu)
+    (let ((park? (not (and (jolt-fiber-interrupt f) (fx=? 0 (jolt-fiber-mask f))))))
+      (when park?
+        (jolt-fiber-parked-on-set! f h)
+        (jolt-fiber-state-set! f 'parked))
+      (jolt-unlock! mu)
+      park?)))
+
+;; For a park committed by a decision taken under some other lock (jolt-lock-wait:
+;; a monitor, a condition variable, the load barrier) -- the fiber is 'parked
+;; and registered as a waiter, the lock released, the switch not yet made. #t
+;; means switch. #f means an interrupt is pending and the park is taken back:
+;; the fiber is 'running again, and a later wake of its stale registration finds
+;; it not 'parked and does nothing. When a wake already queued it, it must still
+;; switch, and raises on its way back.
+(define (jolt-fiber-switch-for-park? f)
+  (let ((mu (jolt-carrier-mu (jolt-fiber-carrier f))))
+    (jolt-lock! mu)
+    (let ((take-back? (and (jolt-fiber-interrupt f) (fx=? 0 (jolt-fiber-mask f))
+                           (eq? (jolt-fiber-state f) 'parked))))
+      (when take-back? (jolt-fiber-state-set! f 'running))
+      (jolt-unlock! mu)
+      (not take-back?))))
+
+;; (jolt-fiber-interrupt! f throwable) -> #t if F will raise THROWABLE, #f if F
+;; had already finished. Callable from any thread or fiber.
+;; A kill is an interrupt that leaves by escape: pending, it is this record in
+;; the fiber's interrupt field, which every "is an interrupt pending" test reads
+;; as true; only jolt-fiber-check-interrupt! tells it apart.
+(define-record-type jolt-kill
+  (fields throwable)
+  (nongenerative jolt-kill-v1))
+
+(define (jolt-fiber-interrupt! f throwable)
+  (jolt-fiber-deliver-interrupt! f throwable))
+
+;; Set F's pending interrupt to PAYLOAD -- a throwable, or a jolt-kill -- and
+;; wake F if it is parked. A kill already pending is not replaced: it is final.
+(define (jolt-fiber-deliver-interrupt! f payload)
+  (let ((live? (jolt-with-mutex jolt-fiber-monitor-mu
+                 (let ((st (jolt-fiber-state f)))
+                   (and (not (eq? st 'done)) (not (eq? st 'dead))
+                        (begin
+                          (unless (jolt-kill? (jolt-fiber-interrupt f))
+                            (jolt-fiber-interrupt-set! f payload))
+                          #t))))))
+    (when live?
+      (let* ((mu (jolt-carrier-mu (jolt-fiber-carrier f)))
+             (parked-on (begin (jolt-lock! mu)
+                               (let ((r (and (eq? (jolt-fiber-state f) 'parked)
+                                             ;; masked: raised when it unmasks, not woken now
+                                             (fx=? 0 (jolt-fiber-mask f))
+                                             (or (jolt-fiber-parked-on f) 'park))))
+                                 (jolt-unlock! mu)
+                                 r))))
+        (cond
+          ((not parked-on) (void))          ; running or queued: it raises at its next safe point
+          ((eq? parked-on 'park) (sa-fiber-resume f))
+          ((alt-claim! parked-on) (sa-fiber-resume f))
+          (else (void)))))                  ; a delivery won the claim and wakes it
+    live?))
+
+;; Kill F with THROWABLE, as Erlang's kill: delivered as an interrupt is, but at
+;; its safe point F escapes instead of raising, so no try/catch of F's sees it
+;; and only its finally blocks (dynamic-wind exits) run. It lands at F's
+;; outermost unmasked region, and is raised there, in the masked code around
+;; it -- the cleanup the mask exists for -- or, outside any, at F's entry, and F
+;; dies with it. A CPS'd go body has no stack to escape and is raised into as an
+;; interrupt is. #f when F had already finished.
+(define (jolt-fiber-kill! f throwable)
+  (jolt-fiber-deliver-interrupt! f (make-jolt-kill throwable)))
+
+;; Raise F's pending interrupt, on F. The raise leaves the interrupt depth where
+;; the fiber's own code runs -- the depth its carrier starts every fiber at --
+;; which is what the park site whose tail this is would have restored had it
+;; returned, since a raise does not unwind the count.
+(define (jolt-fiber-check-interrupt! f)
+  (let ((e (and f (fx=? 0 (jolt-fiber-mask f)) (jolt-fiber-interrupt f))))
+    (when e
+      (jolt-fiber-parked-on-set! f #f)
+      (jolt-adjust-interrupts! (jolt-current-disable-count)
+                               (jolt-carrier-sic (jolt-fiber-carrier f)))
+      (if (jolt-kill? e)
+          ;; A kill stays pending until it lands, so a finally that reaches a
+          ;; safe point on the way out escapes again, to the same place.
+          (let ((out (or (jolt-fiber-edge-k f) (jolt-fiber-exit-k f))))
+            (if out
+                (out e)
+                (begin (jolt-fiber-interrupt-set! f #f)
+                       (jolt-throw (jolt-kill-throwable e)))))
+          (begin (jolt-fiber-interrupt-set! f #f)
+                 (jolt-throw e))))))
+
+;; What an escape target does with what reached it: a kill is raised here, where
+;; it landed, and is no longer pending; anything else is the value it returned.
+(define (jolt-fiber-landed f v)
+  (if (jolt-kill? v)
+      (begin (when (eq? v (jolt-fiber-interrupt f)) (jolt-fiber-interrupt-set! f #f))
+             (jolt-throw (jolt-kill-throwable v)))
+      v))
+
+;; --- masking ----------------------------------------------------------------
+;; A region that must not be torn by an interrupt -- a process telling its links
+;; it died, a cleanup that must finish -- runs masked, as Haskell's mask does: an
+;; interrupt arriving then stays pending, and is raised when the region is left.
+;; unmasked opens an interruptible region inside a masked one, so the shape
+;;
+;;   (masked (fn [] (let [r (try (unmasked body) (catch ...))] (cleanup r))))
+;;
+;; lets body be interrupted and never cleanup. The mask is a per-fiber count,
+;; written only by the fiber itself, so it needs no lock; it survives a park, and
+;; a masked fiber parked when an interrupt comes is left parked (interrupt!
+;; skips the wake), since it would only defer the raise.
+;;
+;; A park inside either region escapes through its winds and a resume rewinds
+;; them, so both keep the count across a park, as the loader's claim does: the
+;; before-thunk acts on the first entry only, the after-thunk not while a park
+;; unwinds (jolt-park-unwinding?).
+(define (jolt-fiber-masked thunk)
+  (let ((f (jolt-current-fiber)))
+    (if (not f)
+        (thunk)
+        ;; The wind's own edges are masked against an escape (jolt-wind*,
+        ;; locks.ss); the counted-lock mask is dropped before the pending
+        ;; interrupt is raised, which would otherwise leave it held.
+        (let ((entered #f) (lv (jolt-locks-held)))
+          (jolt-locks-enter!)
+          (dynamic-wind
+            (lambda ()
+              (unless entered
+                (set! entered #t)
+                (jolt-fiber-mask-set! f (fx+ 1 (jolt-fiber-mask f)))))
+            (jolt-masked-body thunk)
+            (lambda ()
+              (unless (jolt-park-unwinding?)
+                (jolt-fiber-mask-set! f (fx- (jolt-fiber-mask f) 1))
+                (when (fx>? (jolt-locks-held) lv) (jolt-locks-exit!))
+                ;; leaving the outermost masked region: a pending interrupt lands
+                (when (fx=? 0 (jolt-fiber-mask f))
+                  (jolt-fiber-check-interrupt! f)))))))))
+
+;; The outermost unmasked region is where a kill lands: its edge-k is set on
+;; entry and cleared on exit (a park's unwind and rewind leave it, as they leave
+;; the mask), and the kill is raised once the mask is back, after the region.
+(define (jolt-fiber-unmasked thunk)
+  (let ((f (jolt-current-fiber)))
+    (if (not f)
+        (thunk)
+        (jolt-fiber-landed f
+          (call/cc
+            (lambda (out)
+              (let ((saved #f) (outermost? #f) (lv (jolt-locks-held)))
+                (jolt-locks-enter!)
+                (dynamic-wind
+                  (lambda ()
+                    (unless saved
+                      (set! saved (jolt-fiber-mask f))
+                      (jolt-fiber-mask-set! f 0)
+                      (unless (jolt-fiber-edge-k f)
+                        (set! outermost? #t)
+                        (jolt-fiber-edge-k-set! f out))))
+                  (jolt-masked-body
+                    (lambda ()
+                      ;; an interrupt that waited for the mask to open lands at once
+                      (jolt-fiber-check-interrupt! f)
+                      (thunk)))
+                  (jolt-masked-after lv
+                    (unless (jolt-park-unwinding?)
+                      (when outermost? (jolt-fiber-edge-k-set! f #f))
+                      (jolt-fiber-mask-set! f saved)))))))))))
 
 ;; --- monitors (the observable half of swish's, erlang.ss:434) ----------------
 ;; A fiber that dies is otherwise unobservable. fibers-async.ss and sm.ss both
@@ -1211,6 +1253,97 @@
 ;; treatment as the others (jolt-3907): one mutex, held only to swap the list,
 ;; never while a monitor runs.
 (define jolt-fiber-monitor-mu (make-mutex))
+
+;; --- the live fibers (jolt#1606) ---------------------------------------------
+;; Every fiber that has been spawned and not finished, whoever spawned it:
+;; jolt.fibers/spawn, a pool, io-thread, a :fiber go block, a flow process. They
+;; all come through jolt-fiber-spawn-on*, which pushes the fiber here.
+;;
+;; A chain of weak pairs, newest first, so it never keeps a fiber alive: a parked
+;; fiber nothing else references (waiting on a channel nobody holds any more) can
+;; never be resumed, and it goes when the collector finds it, as it would without
+;; the list. Spawn is hot, so the push is one CAS on the head and nothing else; a
+;; mutex there (dynamic-wind and all) cost spawn 2.4x. Finish does nothing here.
+;; Finish only bumps a count, inside the monitor mutex it already holds. Cells
+;; whose fiber is terminal or collected are unlinked lazily by a prune that runs
+;; once the finishes since the last one outnumber what it kept, so its walk is
+;; paid for by garbage it finds: amortized O(1) a finish, and the chain stays
+;; within a constant factor of the live set. A fiber collected while parked never
+;; finishes, so pushes past eight times what was kept prune too; that backstop is
+;; rare enough that a spawn storm of parked fibers never walks the chain.
+;;
+;; The prune only ever rewrites the cdr of a cell it reached from a snapshot of
+;; the head, and never unlinks that first cell, so a concurrent push (which only
+;; touches the head box) is never lost, and a concurrent reader walks either the
+;; old link or the new one, both of which reach every live cell. Two prunes are
+;; kept apart by a CAS flag rather than a mutex: Chez mutexes are recursive per
+;; OS thread, and two fibers on one carrier would both get in.
+(define jolt-fiber-live-head (box '()))
+(define jolt-fiber-live-pushes (box 0))      ; since the last prune; racy, a hint
+(define jolt-fiber-live-finishes (box 0))    ; since the last prune; a hint
+(define jolt-fiber-live-kept (box 0))        ; what the last prune kept
+(define jolt-fiber-live-pruning (box #f))
+
+(define (jolt-fiber-terminal? f)
+  (let ((st (jolt-fiber-state f))) (or (eq? st 'done) (eq? st 'dead))))
+
+(define (jolt-fiber-live-add! f)
+  (let ((cell (weak-cons f '())))
+    (let push ()
+      (let ((old (unbox jolt-fiber-live-head)))
+        (set-cdr! cell old)
+        ;; the cell's fields are written before another thread can reach it
+        (memory-order-release)
+        (unless (box-cas! jolt-fiber-live-head old cell) (push)))))
+  (let ((n (fx+ (unbox jolt-fiber-live-pushes) 1))
+        (kept (unbox jolt-fiber-live-kept)))
+    (set-box! jolt-fiber-live-pushes n)
+    (when (or (fx> (unbox jolt-fiber-live-finishes) (fxmax 4096 kept))
+              (fx> n (fxmax 65536 (fx* 8 kept))))
+      (jolt-fiber-live-prune!))))
+
+;; Unlink the cells whose fiber finished or was collected. A terminal state never
+;; changes back, so reading it without the monitor mutex can only keep a cell one
+;; prune longer, never drop a live one. Skips if another prune is running.
+(define (jolt-fiber-live-prune!)
+  ;; The flag is reset at the end with no wind, so the walk must not be a place a
+  ;; fiber can leave: a preemption here resumes through jolt-fiber-check-interrupt!,
+  ;; and an interrupt or kill raised there would leave the flag set for good (no
+  ;; prune again, the chain growing by a cell per spawn). Counting as a held lock
+  ;; makes the tick handler defer instead of switching; the walk itself is plain
+  ;; list surgery that cannot raise, so enter and exit always pair.
+  (jolt-locks-enter!)
+  (when (box-cas! jolt-fiber-live-pruning #f #t)
+    (memory-order-acquire)
+    (let ((head (unbox jolt-fiber-live-head)))
+      (let loop ((prev head) (kept 1))
+        (if (and (pair? prev) (pair? (cdr prev)))
+            (let* ((c (cdr prev)) (f (car c)))
+              (if (or (bwp-object? f) (jolt-fiber-terminal? f))
+                  (begin (set-cdr! prev (cdr c)) (loop prev kept))
+                  (loop c (fx+ kept 1))))
+            (begin
+              (set-box! jolt-fiber-live-pushes 0)
+              (set-box! jolt-fiber-live-finishes 0)
+              (set-box! jolt-fiber-live-kept kept)))))
+    (memory-order-release)
+    (set-box! jolt-fiber-live-pruning #f))
+  (jolt-locks-exit!))
+
+;; (jolt-fiber-live) -> list of fibers, a snapshot. Read under the monitor mutex,
+;; which jolt-fiber-finish! holds to publish the terminal state, so a fiber
+;; listed is one whose state was not terminal when the snapshot was taken. It
+;; may finish before the caller looks at it, so state is the caller's to read.
+(define (jolt-fiber-live)
+  (jolt-fiber-live-prune!)
+  (jolt-with-mutex jolt-fiber-monitor-mu
+    (memory-order-acquire)
+    (let loop ((c (unbox jolt-fiber-live-head)) (acc '()))
+      (if (pair? c)
+          (let ((f (car c)))
+            (loop (cdr c)
+                  (if (or (bwp-object? f) (jolt-fiber-terminal? f)) acc (cons f acc))))
+          acc))))
 
 ;; (jolt-fiber-monitor! f proc) -> void. Register PROC on fiber F.
 ;;
@@ -1272,7 +1405,9 @@
 (define (jolt-fiber-finish! f state err)
   (let ((ms (jolt-with-mutex jolt-fiber-monitor-mu
               (when err (jolt-fiber-error-set! f err))
-              (jolt-fiber-transition! f 'finish state)
+              (jolt-fiber-state-set! f state)
+              (set-box! jolt-fiber-live-finishes
+                        (fx+ (unbox jolt-fiber-live-finishes) 1))
               (let ((ms (jolt-fiber-monitors f)))
                 (jolt-fiber-monitors-set! f '())
                 ms))))
@@ -1338,10 +1473,7 @@
     ;; (binding frames, current ns) is still live on the carrier — a continuation
     ;; escape does not undo a setter write (R0(a)). fiber -> scheduler: revert to
     ;; the scheduler's slice so the carrier between fibers is the CALLER's state.
-    (jolt-fiber-slice-restore! (jolt-carrier-sched-slice c))
-    ;; Only now is the fiber no longer executing or unwinding. Publish an early
-    ;; wake that arrived after its park commit but before this ownership point.
-    (jolt-fiber-complete-park-handoff! f)))
+    (jolt-fiber-slice-restore! (jolt-carrier-sched-slice c))))
 
 ;; Per-fiber exception isolation: the guard frame sits BELOW the fiber's own
 ;; frames and is part of the fiber's captured continuation, so it catches a
@@ -1356,7 +1488,7 @@
 ;; cheap park leaves k clear and stashes the pending step in the sm field, so
 ;; the thunk is a re-entrant driver that runs the step — which is what puts this
 ;; guard back around the body on each resume. 'parked fibers are never dequeued:
-;; sa-fiber-resume or the completed handoff moves them to 'ready before enqueue.
+;; sa-fiber-resume moves them to 'ready before enqueue.
 (define (jolt-fiber-resume* f)
   (case (jolt-fiber-state f)
     ((ready)
@@ -1366,16 +1498,17 @@
      ;; (async.ss) both name 'running for the second. Nothing reads it: the
      ;; deliver race turns on the commit under the handler's wmu, and
      ;; sa-fiber-resume acts only on 'parked. The comments should still be true.
-     (jolt-fiber-transition! f 'dispatch-running 'running)
+     (jolt-fiber-state-set! f 'running)
      (cond
        ((jolt-fiber-k f) ((jolt-fiber-k f)))
-       ;; An sm RESUME (a pending step, not #f/'running): the thunk is java/sm.ss's
+       ;; An sm RESUME (a pending step, not #f/'running — a procedure, or an sm-wait
+       ;; record for an interruptible <!! / >!! park): the thunk is java/sm.ss's
        ;; driver, which installs its own handler and escapes to the scheduler
        ;; itself. Guarding it here would be redundant AND wrong — this handler
        ;; marks the fiber dead without closing the body's go channel, so a reader
        ;; of that channel would wait forever. Skipping it also keeps the guard's
        ;; call/cc off the resume path the cheap park exists to make cheap.
-       ((procedure? (jolt-fiber-sm f))
+       ((let ((sm (jolt-fiber-sm f))) (and sm (not (eq? sm 'running))))
         ((jolt-fiber-thunk f))
         ;; Unreachable: jolt-sm-drive parks, finishes, or dies, and each of those
         ;; escapes to the scheduler through the carrier's sched-k. But it is the
@@ -1415,16 +1548,18 @@
         ;;
         ;; So the escape discipline above is the invariant. Keep it.
         (let ((r (guard (e (#t (jolt-fiber-dead! f e)))
-                    ((jolt-fiber-thunk f)))))
+                    ;; the entry is where a kill outside any unmasked region
+                    ;; lands, raised inside this guard so the fiber dies of it
+                    (jolt-fiber-landed f
+                      (call/cc
+                        (lambda (exit)
+                          (jolt-fiber-exit-k-set! f exit)
+                          ;; interrupted before it ever ran: it dies on entry
+                          (jolt-fiber-check-interrupt! f)
+                          ((jolt-fiber-thunk f))))))))
           (jolt-fiber-done! f r)))))
-    (else
-     ;; Fail at dispatch with the same bounded metadata-only report used by
-     ;; queue/state invariants. In particular this classifies, but never
-     ;; retains or renders, a captured continuation or pending SM step.
-     (jolt-fiber-invariant-raise!
-       (jolt-fiber-invariant-status!
-         'dispatch f "fiber in unexpected state"
-         (or (jolt-fiber-pending-wake-source f) 'unspecified))))))
+    (else (error 'jolt-fiber-run "fiber in unexpected state"
+                 (jolt-fiber-state f)))))
 
 ;; Completion paths: settle the fiber's payload, PUBLISH the terminal state
 ;; (jolt-fiber-finish!, which also runs the monitors), clear the current-fiber vreg
@@ -1493,6 +1628,7 @@
 ;; restores onto the carrier.
 (define (jolt-fiber-drain! c)
   (jolt-fiber-install-preempt-handler!)
+  (jolt-carrier-base-cchain (jolt-foreign-call-chain))
   ;; The carrier's own interrupt depth, measured once per drain. Every fiber is
   ;; put back to this before the scheduler runs again, and a first run starts
   ;; here. Measured rather than assumed 0, because a drain can be entered from
@@ -1556,7 +1692,8 @@
       (do ((i 0 (fx+ i 1))) ((fx=? i n))
         (let ((c (vector-ref v i)))
           (jolt-carrier-thread-set! c
-            (fork-thread (lambda () (rdr-default-modes!) (jolt-fiber-carrier-loop c))))))))
+            ;; daemon, as the JVM's go dispatch threads are
+            (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-fiber-carrier-loop c))))))))
   (jolt-unlock! jolt-fiber-pool-mu))
 
 ;; (jolt-fiber-pool-reset!) -> void. Stop every carrier thread (each finishes
@@ -1587,3 +1724,112 @@
   (jolt-unlock! jolt-fiber-rr-mu)
   (set! jolt-fiber-pool-started? #f)
   (jolt-unlock! jolt-fiber-pool-mu))
+
+;; --- pools besides the default one --------------------------------------------
+;; A pool is a set of carriers of its own, made explicitly and sized when made,
+;; so fibers that may pin a carrier (a blocking foreign call) or hog one can be
+;; kept off the carriers that everything else runs on. The default pool above
+;; is untouched by this: no field it reads changed, and its hot paths do not
+;; know pools exist.
+;;
+;; Nothing else needs to know either. Placement is still once, at spawn, onto
+;; one of the pool's carriers by round-robin, and from then on every park,
+;; resume, interrupt and kill goes through the fiber's own carrier record, as
+;; it does in the default pool. So a fiber in one pool parks on a channel that
+;; a fiber in another puts to, and is woken onto its own carrier.
+;;
+;; Shutting a pool down refuses new spawns at once, but each carrier keeps
+;; running until every fiber placed on it has finished, parked ones included,
+;; and only then lets its thread end. The default pool's reset abandons parked
+;; fibers instead; that is a test knob, and this is not. The count of fibers
+;; still to finish (the carrier's live field) is kept under the carrier's mu,
+;; raised at spawn and lowered by a monitor on each fiber, so the default pool
+;; pays nothing for it.
+;;
+;; Lock order: pool mu, then carrier mu, which keeps the run-queue mu last.
+(define-record-type jolt-pool
+  (fields name (mutable carriers) (mutable rr) mu (mutable stopped?))
+  (nongenerative jolt-pool-v1))
+
+;; A pool carrier's loop: the default carrier loop, except a stop only ends it
+;; once nothing placed on it is left to run.
+(define (jolt-fiber-pool-carrier-loop c)
+  (let loop ()
+    (jolt-fiber-drain! c)
+    (jolt-lock! (jolt-carrier-mu c))
+    (cond
+      ((jolt-carrier-head c) (jolt-unlock! (jolt-carrier-mu c)) (loop))
+      ((and (jolt-carrier-stop? c) (fx=? 0 (jolt-carrier-live c)))
+       (jolt-unlock! (jolt-carrier-mu c)) (void))
+      (else (jolt-condition-wait (jolt-carrier-cv c) (jolt-carrier-mu c))
+            (jolt-unlock! (jolt-carrier-mu c))
+            (loop)))))
+
+;; (jolt-fiber-pool-make name n) -> pool. n carriers, their threads started now.
+;; Reads *fiber-preempt-ticks* as the default pool's start does, since a pool
+;; made first would otherwise run on the default quantum whatever it says.
+(define (jolt-fiber-pool-make name n)
+  (jolt-fiber-preempt-refresh!)
+  (let ((p (make-jolt-pool name #f 0 (make-mutex) #f))
+        (v (make-vector n)))
+    (do ((i 0 (fx+ i 1))) ((fx=? i n))
+      (vector-set! v i
+        (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
+                           (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 p 0)))
+    (jolt-pool-carriers-set! p v)
+    (do ((i 0 (fx+ i 1))) ((fx=? i n))
+      (let ((c (vector-ref v i)))
+        (jolt-carrier-thread-set! c
+          (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-fiber-pool-carrier-loop c))))))
+    p))
+
+(define (jolt-fiber-pool-size p) (vector-length (jolt-pool-carriers p)))
+
+;; The pool fiber f runs in, or #f for the default pool.
+(define (jolt-fiber-pool-of f) (jolt-carrier-pool (jolt-fiber-carrier f)))
+
+;; Reserve a carrier of p for one more fiber, or #f if p is shut down. The
+;; reservation is made under p's mu, so a shutdown cannot let the carrier stop
+;; between the pick and the fiber's arrival on its queue.
+(define (jolt-fiber-pool-reserve! p)
+  (jolt-lock! (jolt-pool-mu p))
+  (if (jolt-pool-stopped? p)
+      (begin (jolt-unlock! (jolt-pool-mu p)) #f)
+      (let* ((v (jolt-pool-carriers p))
+             (c (vector-ref v (mod (jolt-pool-rr p) (vector-length v)))))
+        (jolt-pool-rr-set! p (fx+ (jolt-pool-rr p) 1))
+        (jolt-lock! (jolt-carrier-mu c))
+        (jolt-carrier-live-set! c (fx+ (jolt-carrier-live c) 1))
+        (jolt-unlock! (jolt-carrier-mu c))
+        (jolt-unlock! (jolt-pool-mu p))
+        c)))
+
+;; A pool fiber has finished: one fewer for its carrier, and a stopped carrier
+;; with none left is woken to end.
+(define (jolt-fiber-pool-release! c)
+  (jolt-lock! (jolt-carrier-mu c))
+  (jolt-carrier-live-set! c (fx- (jolt-carrier-live c) 1))
+  (when (jolt-carrier-stop? c) (condition-signal (jolt-carrier-cv c)))
+  (jolt-unlock! (jolt-carrier-mu c)))
+
+;; (jolt-fiber-pool-spawn p thunk) -> fiber, or #f if p is shut down.
+(define (jolt-fiber-pool-spawn p thunk)
+  (let ((c (jolt-fiber-pool-reserve! p)))
+    (and c
+         (jolt-fiber-spawn-on* c thunk #f
+           (lambda (f) (jolt-fiber-monitor! f (lambda (err) (jolt-fiber-pool-release! c))))))))
+
+;; (jolt-fiber-pool-shutdown! p) -> void. No new spawns; each carrier ends once
+;; the fibers already on it have finished. Does not wait for them.
+(define (jolt-fiber-pool-shutdown! p)
+  (jolt-lock! (jolt-pool-mu p))
+  (unless (jolt-pool-stopped? p)
+    (jolt-pool-stopped?-set! p #t)
+    (vector-for-each
+      (lambda (c)
+        (jolt-lock! (jolt-carrier-mu c))
+        (jolt-carrier-stop?-set! c #t)
+        (condition-broadcast (jolt-carrier-cv c))
+        (jolt-unlock! (jolt-carrier-mu c)))
+      (jolt-pool-carriers p)))
+  (jolt-unlock! (jolt-pool-mu p)))

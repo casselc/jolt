@@ -27,13 +27,16 @@
 ;; Milliseconds as a double, from the nanosecond clock: a row whose small arm
 ;; takes a millisecond or two is otherwise quantized to 1 or 2, and its ratio
 ;; to 5.0 or 10.0 — which is where the timeout row's noise came from.
-(defn- timed [f]
-  (let [t (System/nanoTime)
-        v (f)]
-    [(/ (- (System/nanoTime) t) 1e6) v]))
+;; This thread's CPU time, not the wall clock: under make -j beside other gates, a
+;; preempted sample reads as a regression. The work timed here all runs on this
+;; thread, collections included.
+(def ^:private thread-mx (java.lang.management.ManagementFactory/getThreadMXBean))
+(defn- cpu-ns [] (.getCurrentThreadCpuTime thread-mx))
 
-(defn- best-of [k f]
-  (reduce min (map first (repeatedly k #(timed f)))))
+(defn- timed [f]
+  (let [t (cpu-ns)
+        v (f)]
+    [(/ (- (cpu-ns) t) 1e6) v]))
 
 (def ^:private failures (atom 0))
 
@@ -52,9 +55,22 @@
 ;; which reads as the long arm being superlinear — the deque row read 8.33 on a
 ;; 4-vs-16 expectation that way, then the tokenizer row 8.50. A miss is measured
 ;; once more before it counts; a regression misses twice.
-(defn- judge-thunks [label fa fb ceiling detail]
-  (let [measure (fn []
-                  (let [ts (doall (repeatedly 5 #(vector (first (timed fa)) (first (timed fb)))))]
+;;
+;; Each sample starts from a fresh collection, as fastpath_ratio_test's do. The
+;; timeout arms allocate ~0.6MB and ~2.4MB, and the pending timers they arm stay
+;; live, so a collection that trips inside the big arm copies them all and the
+;; small arm rarely pays one: with the nursery pinned at 4MB the row read 6.3-6.8
+;; against its linear 4, and a CI run read 8.37 and then 8.38 against the 8.0
+;; ceiling. After a collect neither arm reaches the nursery floor, and the row
+;; reads 3.8-4.2 at every nursery size from 4MB up.
+;;
+;; judge-staged takes each arm as a STAGE: a fn run untimed before every sample
+;; that puts the image in that arm's state and returns the thunk to time. It is
+;; what lets an arm be a state of the whole image (ns-shape) and still alternate.
+(defn- judge-staged [label sa sb ceiling detail]
+  (let [sample (fn [stage] (let [f (stage)] (System/gc) (first (timed f))))
+        measure (fn []
+                  (let [ts (doall (repeatedly 5 #(vector (sample sa) (sample sb))))]
                     [(reduce min (map first ts)) (reduce min (map second ts))]))
         [ta tb] (measure)
         ratio (double (/ tb (max 0.05 ta)))]
@@ -63,6 +79,9 @@
       (do (println (format "hotpath %-9s %7.1fms vs %7.1fms, ratio %6.2f — over %.1f, measuring again"
                            label ta tb ratio (double ceiling)))
           (let [[ua ub] (measure)] (judge label ua ub ceiling detail))))))
+
+(defn- judge-thunks [label fa fb ceiling detail]
+  (judge-staged label (constantly fa) (constantly fb) ceiling detail))
 
 ;; A scaling row: f1 drains the base size, f4 four times it. The arms are
 ;; balanced to the SAME wall time for a linear implementation — f1 runs 4×reps
@@ -114,17 +133,24 @@
            "StringTokenizer is scanning its token list per token again (host-static-classes.ss)"))
 
   ;; ns-publics shape independence: a tiny namespace's ns-publics must not get
-  ;; slower because unrelated vars exist. R repetitions beat the clock floor.
+  ;; slower because unrelated vars exist. The two arms are the same probe in two
+  ;; states of the image, without and with 30k unrelated vars, and remove-ns
+  ;; takes the image back, so the states alternate like every other row's arms.
+  ;; This was one reading of each, taken before and after the interning, with
+  ;; 300 reps that took 0.1ms: a loaded machine read 3.02 against the 3.0
+  ;; ceiling. A regressed scan costs O(every var in the image) per call, which
+  ;; is 10x and more here, so the ceiling has room either way.
   (let [_ (eval '(do (ns tiny-probe-ns) (def a 1) (def b 2) (def c 3) (ns hotpath-scaling-test)))
-        reps 300
-        probe #(dotimes [_ reps] (ns-publics 'tiny-probe-ns))
-        t-before (best-of 3 probe)
-        _ (doseq [i (range 30)]
-            (let [n (create-ns (symbol (str "bulk-ns-" i)))]
-              (dotimes [j 1000] (intern n (symbol (str "v" j)) 1))))
-        t-after (best-of 3 probe)]
-    (judge "ns-shape" t-before t-after 3.0
-           "ns-publics is scanning the whole var table again (ns.ss) — 30k unrelated vars changed a 3-var namespace's cost"))
+        reps 3000
+        bulk (mapv #(symbol (str "bulk-ns-" %)) (range 30))
+        without (fn [] (doseq [s bulk] (remove-ns s)))
+        with (fn [] (doseq [s bulk]
+                      (let [n (create-ns s)]
+                        (dotimes [j 1000] (intern n (symbol (str "v" j)) 1)))))
+        probe (fn [enter] (fn [] (enter) #(dotimes [_ reps] (ns-publics 'tiny-probe-ns))))]
+    (judge-staged "ns-shape" (probe without) (probe with) 3.0
+                  "ns-publics is scanning the whole var table again (ns.ss) — 30k unrelated vars changed a 3-var namespace's cost")
+    (without))
 
   ;; intersection shape independence: big ∩ small vs small ∩ big.
   (let [big (set (range 100000))
@@ -165,7 +191,7 @@
                          (contains? one :x) (contains? many :x))
             (println "FAIL hotpath proto-shape: record ops answered wrong")
             (System/exit 1))
-        probe (fn [r] #(dotimes [_ reps] (do (count r) (contains? r :x) (seq r))))]
+        probe (fn [r] #(dotimes [_ reps] (count r) (contains? r :x) (seq r)))]
     (judge-thunks "proto-shape" (probe one) (probe many) 3.0
            "record collection ops are re-walking the type's protocol table (find-method-any-protocol, protocols.ss) — 8 protocols cost more than 1"))
 

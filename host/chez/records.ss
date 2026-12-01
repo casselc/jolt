@@ -69,23 +69,19 @@
          (define (pred k) (sym "jrec~a?" k))
          (define (rtname k) (sym "jrec~a" k))
          (define (mkname k) (sym "make-jrec~a" k))
-         (define (ngname k) (sym "chez-jrec~av2" k))
+         (define (ngname k) (sym "chez-jrec~av3" k))
          (define (acc k i) (sym "jrec~a-f~a" k i))
          (define (mut k i) (sym "jrec~a-f~a-set!" k i))
          (define (fsyms k) (map fsym (range 0 (- k 1))))
-         ;; hasheq is the defrecord __hasheq slot generalized to the family:
-         ;; 0 = unset; a defrecord caches its structural hash here, a plain
-         ;; deftype its identity hash, and a type with a declared
-         ;; hasheq/hashCode never fills it (records-coll.ss jrec-hasheq-slow).
-         ;; make-jrecN is the raw ctor, so every call passes the slot's 0
-         ;; explicitly — a ctor protocol would keep the old arity but costs two
-         ;; closure hops per construction (measured 40 -> 64 ns). The slot makes
-         ;; the family's layout new image surface: every nongenerative tag
-         ;; bumps, and state-image.ss reads older images through a legacy arm.
-         (define base-def
-           '(define-record-type (jrec make-jrec0 jrec?)
-             (fields (immutable desc) (immutable ext) (mutable hasheq))
-             (nongenerative chez-jrec-v5)))
+         ;; The base type jrec (desc ext hasheq meta) is defined in values.ss,
+         ;; ahead of the dispatchers that test jrec?; the children inherit its
+         ;; four fields. make-jrecN is the raw ctor, so every call passes the
+         ;; hasheq slot's 0 and the meta slot's jolt-nil explicitly — a ctor
+         ;; protocol would keep the old arity but
+         ;; costs two closure hops per construction (measured 40 -> 64 ns). The
+         ;; slot makes the family's layout image surface: every nongenerative
+         ;; tag bumps with it, and state-image.ss reads older images through a
+         ;; legacy arm.
          (define (child-def k)
            `(define-record-type (,(rtname k) ,(mkname k) ,(pred k))
               (parent jrec)
@@ -93,7 +89,7 @@
               (nongenerative ,(ngname k))))
          (define spill-def
            '(define-record-type (jrec* make-jrec* jrec*?)
-             (parent jrec) (fields (mutable vals)) (nongenerative chez-jrecsp-v2)))
+             (parent jrec) (fields (mutable vals)) (nongenerative chez-jrecsp-v3)))
          (define nfields-def
            `(define (jrec-nfields r)
               (cond ,@(map (lambda (k) `((,(pred k) r) ,k)) (range 1 mn))
@@ -142,21 +138,20 @@
           ;; verbatim (dissoc / meta-copy). Spill (>8 fields) copies the backing vals
           ;; vector. Replaces the old jrec-vals + jrec-vec-copy + make-jrec triple-copy.
           (define (fromexisting-clause k)
-            `((,k) (,(mkname k) desc ext 0
+            `((,k) (,(mkname k) desc ext 0 meta
                     ,@(map (lambda (j) `(if (eq? ov ,j) ov-val (,(acc k j) src)))
                            (range 0 (- k 1))))))
           (define fromexisting-def
             `(define (make-jrec-from-existing src ov ov-val ext)
-               (let ((desc (jrec-desc src)))
-                 (case (jrec-nfields src)
-                   ((0) (make-jrec0 desc ext 0))
+               (let ((desc (jrec-desc src)) (meta (jrec-meta src)))
+                 (case (jrdesc-nfields desc)
+                   ((0) (make-jrec0 desc ext 0 meta))
                    ,@(map fromexisting-clause (range 1 mn))
                    (else (let ((nv (jrec-vec-copy (jrec*-vals src))))
                            (when ov (vector-set! nv ov ov-val))
-                           (make-jrec* desc ext 0 nv)))))))
+                           (make-jrec* desc ext 0 meta nv)))))))
           (datum->syntax tid
-            `(begin ,base-def
-                    ,@(map child-def (range 1 mn))
+            `(begin ,@(map child-def (range 1 mn))
                     ,spill-def
                     ,nfields-def ,fieldref-def ,fieldset-def ,fieldat-def
                     ,ctor-vec-def ,fromexisting-def)))))))
@@ -168,8 +163,8 @@
 (define (make-jrec desc vals ext)
   (let ((n (vector-length vals)))
     (if (fx<= n 8)
-        (apply (vector-ref jrec-ctor-vec n) desc ext 0 (vector->list vals))
-        (make-jrec* desc ext 0 vals))))
+        (apply (vector-ref jrec-ctor-vec n) desc ext 0 jolt-nil (vector->list vals))
+        (make-jrec* desc ext 0 jolt-nil vals))))
 ;; One throwaway record, built here at load and reused, for the arm registries to
 ;; probe a candidate predicate against (reject-fast-type-claim!, values.ss).
 ;; Built ONCE rather than per registration: registrations also happen at runtime,
@@ -249,15 +244,17 @@
       (hashtable-set! t ctor tag)
       (set-box! chez-deftype-ctor-tag-box t))))
 ;; A deftype/defrecord name used as a multimethod DISPATCH VALUE evaluates to its
-;; ctor token (a procedure). Normalize it to the "ns.Name" class-name STRING that
-;; __type-tag / class / type yield for an INSTANCE (jolt models a class as its name
-;; string), so a JVM-style (defmethod print-method SomeType …) matches a (class x)
-;; / __type-tag dispatch. Any non-deftype dispatch value passes through unchanged.
-;; Called from multimethods.ss (forward-referenced; records.ss loads after it but
-;; before any user defmethod runs).
+;; ctor token (a procedure). A table files it under the type's Class, as the JVM
+;; does: the class is = to the token with the same hash, so (get (methods f)
+;; SomeType) finds it, and it stays apart from a string dispatch value spelled
+;; like the class name. A (class x) or __type-tag dispatch value reaches it as an
+;; exact key or through isa?, which takes the tag string for its class. Any
+;; non-deftype dispatch value passes through unchanged. Called from
+;; multimethods.ss (forward-referenced; records.ss loads after it but before any
+;; user defmethod runs; jolt-class-for is the java layer's, loaded by then too).
 (define (mm-dispatch-val-canon dval)
-  (or (and (procedure? dval) (deftype-ctor-tag dval))
-      dval))
+  (let ((tag (and (procedure? dval) (deftype-ctor-tag dval))))
+    (if tag (jolt-class-for tag) dval)))
 (define chez-simple-name-tag (make-hashtable string-hash string=?))
 ;; simple deftype/defrecord name -> its "ns.Name" tag, or #f. Used by the analyzer
 ;; (host-contract.ss) to resolve a bare class name to its class-name string.
@@ -270,6 +267,54 @@
 ;; mirrors an impl into desc's ptable through this index so protocol-resolve's
 ;; record branch can resolve by descriptor identity.
 (define chez-tag-desc (make-hashtable string-hash string=?))
+;; ---- retired descriptors: a redefined type's old class ------------------------
+;; Re-evaluating a deftype/defrecord makes a NEW class on the JVM. Instances built
+;; before keep the old class: they are not instance? of the new one, their class is
+;; not = to it, a record of the old class is not = to one of the new, and protocol
+;; dispatch on them answers what the OLD class implemented -- its own inline
+;; methods and the extend-type impls filed against it -- never what is extended
+;; onto the new class afterwards.
+;;
+;; jolt keys a type's impls by its tag string, which the new definition takes over.
+;; So a redefinition RETIRES the old descriptor: its impls move from the tag to a
+;; registry tag of its own (TAG$jolt-retired$N) and this table maps the old
+;; descriptor to it. Everything that asks the registry about an instance asks it
+;; under jrec-rtag; what presents the type (its name, its print form, its hash)
+;; still reads the real tag.
+;;
+;; Copy-on-write, like chez-deftype-ctor-tag-box: read on dispatch paths, written
+;; only by a redefinition. #f until the first one, so a program that never
+;; redefines a type pays one unbox per question.
+(define retired-tag-marker "$jolt-retired$")
+(define retired-desc-box (box #f))
+(define retired-tag-next 0)
+(define (jrdesc-rtag d)
+  (let ((t (unbox retired-desc-box)))
+    (or (and t (hashtable-ref t d #f)) (jrdesc-tag d))))
+(define (jrdesc-retired? d)
+  (let ((t (unbox retired-desc-box)))
+    (and t (hashtable-ref t d #f) #t)))
+(define (jrec-rtag r) (jrdesc-rtag (jrec-desc r)))
+(define (jrec-retired? r) (and (jrec? r) (jrdesc-retired? (jrec-desc r))))
+;; Mint D's registry tag and record D as retired. Caller holds rec-tbl-mu.
+(define (retire-desc! d)
+  (let ((rtag (string-append (jrdesc-tag d) retired-tag-marker (number->string retired-tag-next))))
+    (set! retired-tag-next (fx+ retired-tag-next 1))
+    (let ((t (if (unbox retired-desc-box)
+                 (hashtable-copy (unbox retired-desc-box) #t)
+                 (make-weak-eq-hashtable))))
+      (hashtable-set! t d rtag)
+      (set-box! retired-desc-box t))
+    rtag))
+;; Every retired descriptor with its registry tag, as a list of pairs.
+(define (retired-descs)
+  (let ((t (unbox retired-desc-box)))
+    (if t
+        (let-values (((ks vs) (hashtable-entries t)))
+          (let loop ((i 0) (acc '()))
+            (if (fx=? i (vector-length ks)) acc
+                (loop (fx+ i 1) (cons (cons (vector-ref ks i) (vector-ref vs i)) acc)))))
+        '())))
 ;; type-tag STRING -> fixed-arity ctor procedure: (lambda (f0 .. fn) (make-jrec ...))
 ;; with one arg per field, no rest-list walk. Used by the backend's emit-invoke
 ;; a jrec that is coll? — a record, or a deftype implementing a collection
@@ -278,7 +323,7 @@
 (define (jrec-collection? x)
   (and (jrec? x)
        (or (jrec-record? x)
-           (let ((tag (jrec-tag x)))
+           (let ((tag (jrec-rtag x)))
              ;; coll? is instance? IPersistentCollection — its marker is `cons`
              ;; (and ISeq's `first`). ILookup(valAt) / Indexed(nth) / Counted(count)
              ;; / Seqable(seq) alone do NOT make a value coll?, matching the JVM
@@ -292,7 +337,7 @@
 (define (jrec-maplike? x)
   (and (jrec? x)
        (or (jrec-record? x)
-           (find-method-any-protocol (jrec-tag x) "without"))
+           (find-method-any-protocol (jrec-rtag x) "without"))
        #t))
 (define jolt-deftype-kw (keyword "jolt" "deftype"))
 ;; unique present-vs-absent sentinel for extension-map lookups (so a present nil
@@ -334,13 +379,42 @@
 ;; handed a class and has to answer what that class declares.
 (define chez-record-fields-tbl (make-hashtable string-hash string=?))
 
+;; --- inference-registry materialization cache ---------------------------------
+;; chez-record-shapes-map / chez-protocol-methods-map walk the registries above
+;; and rebuild a whole jolt map on every call. jolt.passes/run-passes calls BOTH
+;; once per emitted top-level form — 441us + 173us measured against kmet's 153
+;; records / 124 methods, ~615us a form, ~4.8s of a build whose 7750 forms are
+;; emitted. The registries only change when a type or protocol is DEFINED, so a
+;; cached map is served until the next registration.
+;;
+;; Every writer clears the cache under chez-infer-map-mu, and the reader
+;; re-checks the generation after building, so a registration racing a read can
+;; never publish a map that predates it. The reader never holds
+;; chez-infer-map-mu while scanning the tables, so a writer holding rec-tbl-mu
+;; can take chez-infer-map-mu without a lock-order cycle. A miss on the race just
+;; rebuilds next call — the same work the uncached version did every call.
+;; register-record-type! and register-protocol-method bump too, though they
+;; mutate other tables: chez-type-owns-lookup? (consulted per record while
+;; building the shapes map) reads the defrecord-type and protocol-method
+;; registries, so a change there changes the materialized map.
+(define chez-infer-map-mu (make-mutex))
+(define chez-infer-registry-gen 0)
+(define chez-record-shapes-memo #f)      ; (generation . map) or #f
+(define chez-protocol-methods-memo #f)
+(define (chez-infer-registry-bump!)
+  (jolt-with-mutex chez-infer-map-mu
+    (set! chez-infer-registry-gen (fx+ chez-infer-registry-gen 1))
+    (set! chez-record-shapes-memo #f)
+    (set! chez-protocol-methods-memo #f)))
+
 (define (register-record-shape! ctor-key field-kws field-tags type-tag)
   (jolt-with-mutex rec-tbl-mu
     (hashtable-set! chez-record-shapes-tbl ctor-key
                     (vector field-kws field-tags type-tag))
     (hashtable-set! chez-record-fields-tbl type-tag field-kws)
     (hashtable-set! chez-record-dbl-tbl type-tag
-                    (list->vector (map chez-double-tag? field-tags)))))
+                    (list->vector (map chez-double-tag? field-tags))))
+  (chez-infer-registry-bump!))
 
 ;; Coerce ^double fields to flonums in-place on a freshly-built field vector.
 ;; simple name of a dotted/slashed string: the segment after the last . or /.
@@ -389,10 +463,14 @@
           (else (loop (+ i 1))))))
 
 ;; materialize chez-record-shapes-tbl into "ns/->Name" -> {:fields :tags :type},
-;; the shape record-type-from-entry consumes.
-(define (chez-record-shapes-map)
+;; the shape record-type-from-entry consumes, plus :record true for a defrecord:
+;; a deftype has a shape too, and what a record? or seq? on one answers depends
+;; on which it is (the passes fold both — types.clj pred-on). Built fresh; chez-record-shapes-map
+;; below serves it from the generation cache.
+(define (chez-record-shapes-map-build)
   (let ((by-name (make-hashtable string-hash string=?))
         (kw-fields (keyword #f "fields")) (kw-tags (keyword #f "tags")) (kw-type (keyword #f "type"))
+        (kw-record (keyword #f "record"))
         (out (jolt-hash-map)))
     ;; index the full type tag "ns.Name" AND the simple record name -> ctor-key
     ;; for nested-field-tag resolution (qualified entries are unambiguous; the
@@ -419,9 +497,12 @@
                  (rtags (map (lambda (t) (chez-resolve-field-tag t by-name owner-ns)) tags)))
             (unless (chez-type-owns-lookup? type-tag)
               (set! out (jolt-assoc out k
-                                    (jolt-hash-map kw-fields (apply jolt-vector fields)
-                                                   kw-tags   (apply jolt-vector rtags)
-                                                   kw-type   type-tag))))))
+                                    (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
+                                                            kw-tags   (apply jolt-vector rtags)
+                                                            kw-type   type-tag)))
+                                      (if (hashtable-ref chez-record-type-tbl type-tag #f)
+                                          (jolt-assoc m kw-record #t)
+                                          m)))))))
         ks vs))
     out))
 
@@ -441,7 +522,8 @@
                 (else (loop (cdr ks))))))))
 
 ;; materialize chez-protocol-methods-tbl into "ns/method" -> [proto method].
-(define (chez-protocol-methods-map)
+;; Built fresh; chez-protocol-methods-map below serves it from the generation cache.
+(define (chez-protocol-methods-map-build)
   (let ((out (jolt-hash-map)))
     (let-values (((ks vs) (jolt-with-mutex rec-tbl-mu
                             (let-values (((a b) (hashtable-entries chez-protocol-methods-tbl)))
@@ -450,6 +532,34 @@
         (lambda (k v) (set! out (jolt-assoc out k (jolt-vector (car v) (cdr v)))))
         ks vs))
     out))
+
+;; Serve the shapes map from the generation cache, rebuilding only after a
+;; registration moved the generation. The generation is re-read after the build:
+;; a writer that bumped while the build was in flight leaves the generation
+;; different, and the fresh map is used for this call but not published, so the
+;; next call rebuilds against the newer registries instead of installing a
+;; pre-registration snapshot. See the cache block above.
+(define (chez-record-shapes-map)
+  (let ((gen chez-infer-registry-gen))
+    (let ((memo chez-record-shapes-memo))
+      (if (and memo (fx=? (car memo) gen))
+          (cdr memo)
+          (let ((m (chez-record-shapes-map-build)))
+            (jolt-with-mutex chez-infer-map-mu
+              (when (fx=? chez-infer-registry-gen gen)
+                (set! chez-record-shapes-memo (cons gen m))))
+            m)))))
+
+(define (chez-protocol-methods-map)
+  (let ((gen chez-infer-registry-gen))
+    (let ((memo chez-protocol-methods-memo))
+      (if (and memo (fx=? (car memo) gen))
+          (cdr memo)
+          (let ((m (chez-protocol-methods-map-build)))
+            (jolt-with-mutex chez-infer-map-mu
+              (when (fx=? chez-infer-registry-gen gen)
+                (set! chez-protocol-methods-memo (cons gen m))))
+            m)))))
 
 ;; A type that declares its own clojure.lang.ILookup has its fields MASKED from
 ;; the get path: on the JVM a bare deftype has no key lookup but the one it
@@ -461,15 +571,53 @@
 ;; (:field r) on a defrecord at exactly the cost it had: a per-type flag
 ;; consulted ahead of the index measured 1.27x on that path.
 ;;
+;; Field keys are interned keywords, so for a record of up to 8 fields an eq?
+;; scan of the declared key vector finds the slot faster than the eq-hashtable
+;; probe does (the vector is in slot order, so the position IS the index) —
+;; Clojure's valAt is the same idea, a case on keyword identity. The table stays
+;; the answer for a wider record, and for the get path once any type in the
+;; process has had its fields masked (jrdesc-masked-any?, below): the mask lives
+;; only in the table.
+(define (jrec-fkey-scan fk k)
+  (let ((n (vector-length fk)))
+    (let loop ((i 0))
+      (cond ((fx=? i n) #f)
+            ((eq? (vector-ref fk i) k) i)
+            (else (loop (fx+ i 1)))))))
 ;; index of a declared field key, or #f (only an interned keyword can be one).
 (define (jrec-field-index r k)
-  (let ((i (hashtable-ref (jrdesc-index (jrec-desc r)) k #f)))
-    (and i (if (fx<? i 0) (fx- -1 i) i))))
+  (let* ((d (jrec-desc r)) (fk (jrdesc-fkeys d)))
+    (if (fx<=? (vector-length fk) 8)
+        (jrec-fkey-scan fk k)
+        (let ((i (hashtable-ref (jrdesc-index d) k #f)))
+          (and i (if (fx<? i 0) (fx- -1 i) i))))))
+;; The declared slot an interop member name K (a keyword) reads or sets, as its
+;; keyword, or #f. The JVM compiler munges a member name before the reflector
+;; looks, and a slot's Java field is its own munged name, so two spellings that
+;; munge alike name one slot: (.-processed_count r) reads [processed-count],
+;; (.-my-field r) reads [my_field], (.-ready_QMARK_ r) reads [ready?]. The
+;; spelling as written is tried first, so a read that matches never munges.
+;; Only the interop field paths go through this; a keyword read stays exact, as
+;; on the JVM ((:processed_count r) is nil). class-munge-name
+;; (java/host-class.ss) loads after this file and is resolved at call time.
+(define (jrec-member-field r k)
+  (if (jrec-field-index r k)
+      k
+      (let ((m (class-munge-name (keyword-t-name k)))
+            (fkeys (jrdesc-fkeys (jrec-desc r))))
+        (let loop ((i 0))
+          (cond ((fx=? i (vector-length fkeys)) #f)
+                ((string=? (class-munge-name (keyword-t-name (vector-ref fkeys i))) m)
+                 (vector-ref fkeys i))
+                (else (loop (fx+ i 1))))))))
 ;; the slot the GET path may read — #f for a masked type, so get falls through to
 ;; the valAt that type declares.
 (define (jrec-get-index r k)
-  (let ((i (hashtable-ref (jrdesc-index (jrec-desc r)) k #f)))
-    (and i (fx>=? i 0) i)))
+  (let* ((d (jrec-desc r)) (fk (jrdesc-fkeys d)))
+    (if (and (not jrdesc-masked-any?) (fx<=? (vector-length fk) 8))
+        (jrec-fkey-scan fk k)
+        (let ((i (hashtable-ref (jrdesc-index d) k #f)))
+          (and i (fx>=? i 0) i)))))
 ;; #t when TAG answers every key through a valAt IT declares — a bare deftype
 ;; implementing clojure.lang.ILookup. Such a type has no field-first lookup at
 ;; all, so three things have to agree about it: the get path (which reads the
@@ -486,7 +634,11 @@
 ;; Bias every field of DESC negative. Driven by register-protocol-method the
 ;; moment a non-record type registers a valAt; fkeys is walked (not the table's
 ;; keys) so nothing scans a hashtable another thread may be writing.
+;; jrdesc-masked-any? turns jrec-get-index's key scan off for good, before the
+;; first mask lands: from then on the get path reads the table, where the mask is.
+(define jrdesc-masked-any? #f)
 (define (jrdesc-mask-fields! desc)
+  (set! jrdesc-masked-any? #t)
   (let ((idx (jrdesc-index desc)))
     (vector-for-each
       (lambda (k)
@@ -504,6 +656,14 @@
     (if (jolt-nil? s) (reverse acc)
         (let ((e (seq-first s)))
           (loop (jolt-seq (seq-more s)) (cons (cons (jolt-nth e 0) (jolt-nth e 1)) acc))))))
+
+;; every entry, fields then extension map, as an (k . v) alist
+(define (jrec-entry-pairs r)
+  (let ((fkeys (jrdesc-fkeys (jrec-desc r))) (ext (jrec-ext r)))
+    (let loop ((i (fx- (jrec-nfields r) 1))
+               (acc (if (jolt-nil? ext) '() (jrec-ext-pairs ext))))
+      (if (fx<? i 0) acc
+          (loop (fx- i 1) (cons (cons (vector-ref fkeys i) (jrec-field-ref r i)) acc))))))
 
 ;; lookup with default d: a declared field reads index+vector-ref (a present nil
 ;; returns nil), then the extension map, then d.
@@ -569,17 +729,22 @@
   (let* ((ext (jrec-ext coll))
          (v (if (jolt-nil? ext) jrec-absent (jolt-get ext k jrec-absent))))
     (if (eq? v jrec-absent)
-        (cond ((jrec-declared-valat coll)
+        (cond ;; a plain defrecord (records-coll.ss jrec-plain?) declares no
+              ;; valAt and no get, so a key its fields and extension map miss
+              ;; is the default: (:missing rec) asked the type's method table
+              ;; for both by name on every call, 155 ns against the JVM's 14
+              ((jrec-plain? coll) d)
+              ((jrec-declared-valat coll)
                 => (lambda (va) (jrec-call-valat va coll k d)))
               ;; a defrecord that declares a valAt anyway (the JVM refuses to
               ;; compile one, but jolt has always allowed it): its fields are not
               ;; masked, so this only answers keys they miss.
-              ((find-method-any-protocol (jrec-tag coll) "valAt")
+              ((find-method-any-protocol (jrec-rtag coll) "valAt")
                 => (lambda (m) (jolt-invoke m coll k d)))
               ;; a deftype implementing clojure.lang.IPersistentSet.get
               ;; (get returns the element when present, else nil) — a
               ;; membership lookup, so (get an-ordered-set k) works.
-              ((find-method-any-protocol (jrec-tag coll) "get")
+              ((find-method-any-protocol (jrec-rtag coll) "get")
                 => (lambda (m) (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
               (else d))
         v)))
@@ -599,8 +764,10 @@
 ;; this; returns v, as set! does.
 (define (jolt-set-field! inst k v)
   (if (jrec? inst)
-      (let ((i (jrec-field-index inst k)))
-        (if i (let* ((flags (hashtable-ref chez-record-dbl-tbl (jrec-tag inst) #f))
+      (let ((i (let ((k2 (and (keyword-t? k) (jrec-member-field inst k))))
+                 (and k2 (jrec-field-index inst k2)))))
+        ;; slot 15 of the descriptor's derived vector caches the chez-record-dbl-tbl entry
+        (if i (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                      ;; a ^double field stays a flonum across set!, like the ctor —
                      ;; keeps a later field read sound to unbox.
                      (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i)
@@ -615,18 +782,43 @@
             (and kn (string=? kn "__methodImplCache")))
           v
           (throw-jvm (quote IllegalArgumentException) "set! of a field on a non-record"))))
+;; (set! field v) with a per-site cache: the slot jolt-set-field! resolved, keyed
+;; on the descriptor (its field keys never change; each deftype evaluation makes
+;; a new one). The ^double coercion is still read per call. Any other receiver
+;; takes jolt-set-field!, which also owns every error.
+(define (jolt-set-own-field! site inst k v)
+  (let ((c (unbox site)))
+    (if (and c (jrec? inst) (eq? (jrec-desc inst) (car c)))
+        (let* ((i (cdr c))
+               (flags (vector-ref (jrdesc-ifc-of inst) 15))
+               (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i)
+                            (number? v) (not (flonum? v)))
+                       (exact->inexact v) v)))
+          (jrec-field-set! inst i v2) v2)
+        (let ((r (jolt-set-field! inst k v)))
+          ;; it returned, so inst is a jrec and k named a slot
+          (when (and (jrec? inst) (keyword-t? k))
+            (let ((k2 (jrec-member-field inst k)))
+              (when k2 (set-box! site (cons (jrec-desc inst) (jrec-field-index inst k2))))))
+          r))))
 (define (jrec-ext=? ea eb)
   (cond ((and (jolt-nil? ea) (jolt-nil? eb)) #t)
         ((or (jolt-nil? ea) (jolt-nil? eb)) #f)
         (else (jolt=2 ea eb))))
 (define (jrec=? a b)
-  (and (string=? (jrec-tag a) (jrec-tag b))
-       (let ((n (jrec-nfields a)))
-         (and (= n (jrec-nfields b))
-              (let loop ((i 0))
-                (or (= i n)
-                    (and (jolt=2 (jrec-field-ref a i) (jrec-field-ref b i)) (loop (+ i 1)))))))
-       (jrec-ext=? (jrec-ext a) (jrec-ext b))))
+  (let ((da (jrec-desc a)) (db (jrec-desc b)))
+    ;; the registry tags: a redefined type's old instance is of another class
+    ;; than the new definition's, and = between the two is false (records.ss
+    ;; jrdesc-rtag)
+    (and (or (eq? da db) (string=? (jrdesc-rtag da) (jrdesc-rtag db)))
+         ;; one descriptor is one field count; only a redefinition's old and new
+         ;; descriptors (same tag) can differ
+         (let ((n (jrdesc-nfields da)))
+           (and (or (eq? da db) (fx=? n (jrdesc-nfields db)))
+                (let loop ((i 0))
+                  (or (fx=? i n)
+                      (and (jolt=2 (jrec-field-ref a i) (jrec-field-ref b i)) (loop (fx+ i 1)))))))
+         (jrec-ext=? (jrec-ext a) (jrec-ext b)))))
 ;; The class-hash half of a record's hash is a murmur over the type tag, so it
 ;; is a per-TYPE constant — but it was recomputed on every hash of every
 ;; instance, walking the tag's characters each time. A symbol's hasheq is cached
@@ -676,31 +868,69 @@
 ;; Elements render through jolt-pr-readable, so print / println reach this too
 ;; (with *print-readably* off) rather than a type's toString, again as on the JVM.
 (define (jrec-coll-print-shape r) (vector-ref (jrdesc-ifc-of r) 1))
-(define (jrec-coll-pr r shape)
-  (if (jolt-print-hash?)
-      "#"
+;; The java.util arms print the collection only under *print-readably*, as
+;; core_print's do; print and println write the #object form instead.
+(define (jrec-coll-pr r shape readable?)
+  (cond
+    ((and (memq shape '(jmap jvec jlist jset)) (not (jolt-pr-readable?)))
+     (jolt-object-repr r readable?))
+    ((jolt-print-hash?) "#")
+    (else
       (with-deeper-print
-        (if (eq? shape 'map)
+        (if (memq shape '(map jmap))
             ;; a map's seq yields entries; render each as "k v" and comma-join, in
             ;; the order the type's own seq produced them (the JVM prints an
-            ;; insertion-ordered map-like deftype in that order too).
+            ;; insertion-ordered map-like deftype in that order too). A
+            ;; java.util.Map that is not a Clojure map is seq'd through its
+            ;; entrySet, as RT.seq does.
             (string-append "{"
               (jolt-str-join-comma
                 (jolt-limited-list-strs
                   (map (lambda (e) (string-append (jolt-pr-readable (jolt-nth e 0)) " "
                                                   (jolt-pr-readable (jolt-nth e 1))))
-                       (seq->list r))))
+                       (if (eq? shape 'jmap)
+                           (seq->list (jolt-seq (record-method-dispatch r "entrySet" jolt-nil)))
+                           (seq->list r)))))
               "}")
             (let ((body (jolt-str-join (jolt-limited-seq-strs (jolt-seq r) jolt-pr-readable))))
               (case shape
-                ((seq) (string-append "(" body ")"))
-                ((vec) (string-append "[" body "]"))
-                (else (string-append "#{" body "}"))))))))
-(define (jrec-pr r)                      ; #ns.Name{:k v, :k v}
+                ((seq jlist) (string-append "(" body ")"))
+                ((vec jvec) (string-append "[" body "]"))
+                (else (string-append "#{" body "}")))))))))
+;; A defrecord prints #ns.Name{:k v, :k v}. A plain deftype is an Object to
+;; print-method on the JVM, so it prints the #object form over its toString,
+;; identity hash included, and one that implements IDeref prints its
+;; deref-as-map the way an atom does (jolt-jon4). READABLE? is pr's against
+;; print's, which only the #object content's quoting depends on.
+(define (jrec-pr r readable?)
   (cond
-    ((jrec-coll-print-shape r) => (lambda (shape) (jrec-coll-pr r shape)))
-    (else (jrec-field-pr r))))
+    ((jrec-coll-print-shape r) => (lambda (shape) (jrec-coll-pr r shape readable?)))
+    ;; a type this process never defined (an instance that came in through an
+    ;; image, its code not loaded) cannot say whether it was a defrecord or a
+    ;; deftype; it keeps the field form rather than guess
+    ((or (jrec-record? r) (not (hashtable-ref chez-deftype-tag-set (jrec-tag r) #f))) (jrec-field-pr r))
+    ((rec-coll-method r "deref")
+     (let ((port (open-output-string)))
+       (deref-print-to! port r jrec-deref-print-state readable?)
+       (get-output-string port)))
+    (else (jolt-object-repr r readable?))))
+;; clojure.core/deref-as-map: an IPending that is not realized is :pending with
+;; no value; a deref that throws is :failed with the throwable.
+(define (jrec-deref-print-state r)
+  (let ((realized (rec-coll-method r "isRealized")))
+    (if (and realized (not (jolt-truthy? (jolt-invoke realized r))))
+        (cons "pending" jolt-nil)
+        (guard (e (#t (cons "failed" (jolt-unwrap-throw e))))
+          (cons "ready" (jolt-invoke (rec-coll-method r "deref") r))))))
 (define (jrec-field-pr r)
+  ;; the JVM spelling of the tag (my_app.core.Foo for a type in my-app.core):
+  ;; what the JVM's reader resolves a record literal by, and what its own
+  ;; printer writes. jolt's reader takes either spelling (reader.ss).
+  ;; The map part obeys *print-level* / *print-length* like any map — the JVM
+  ;; writes #tag then print-map, so a level past the limit is #tag#.
+  (string-append "#" (jch-munge-segments (jrec-tag r))
+                 (if (jolt-print-hash?) "#" (with-deeper-print (jrec-field-body r)))))
+(define (jrec-field-body r)
   ;; one "k v" string per entry, joined once: the extension map is unbounded
   ;; (any non-field key assoc'd on lands there), and appending each entry to a
   ;; growing accumulator is quadratic in the entry count.
@@ -721,7 +951,4 @@
                       (cons (string-append (jolt-pr-readable (vector-ref fkeys i)) " "
                                            (jolt-pr-readable (jrec-field-ref r i)))
                             acc))))))
-    ;; the JVM spelling of the tag (my_app.core.Foo for a type in my-app.core):
-    ;; what the JVM's reader resolves a record literal by, and what its own
-    ;; printer writes. jolt's reader takes either spelling (reader.ss).
-    (string-append "#" (jch-munge-segments (jrec-tag r)) "{" (jolt-str-join-comma entry-strs) "}")))
+    (string-append "{" (jolt-str-join-comma (jolt-limited-list-strs entry-strs)) "}")))

@@ -1,10 +1,13 @@
+;;   Portions of this file are adapted from jasentaa (https://github.com/rm-hull/jasentaa),
+;;   Copyright (c) 2016 Richard Hull. MIT License (licenses/MIT-jasentaa.txt).
+
 ;; Top-level parse driver, adapted from rm-hull/jasentaa (MIT).
 
 (ns jolt.parser
   (:refer-clojure :exclude [apply])
   (:require
    [jolt.parser.combinators :refer [spaces]]
-   [jolt.parser.monad :as m :refer [>>=]]
+   [jolt.parser.monad :as m]
    [jolt.parser.position :refer [augment-location parse-exception]]))
 
 (defn apply

@@ -1,3 +1,6 @@
+;;   Portions of this file are adapted from jasentaa (https://github.com/rm-hull/jasentaa),
+;;   Copyright (c) 2016 Richard Hull. MIT License (licenses/MIT-jasentaa.txt).
+
 ;; Source-location tracking + parse-error reporting, adapted from
 ;; rm-hull/jasentaa (MIT). Parse failures are signalled with a natural jolt
 ;; ex-info carrying :offset/:line/:col rather than a host exception class.
@@ -14,7 +17,7 @@
 
   ([text line col offset full-text]
    (let [ch (first text)]
-     (if-not (nil? ch)
+     (when-not (nil? ch)
        (cons
         (Location. ch line col offset full-text)
         (lazy-seq
@@ -37,7 +40,7 @@
     input))
 
 (defn show-error [location]
-  (if (and location (< (:offset location) (count (:full-text location))))
+  (when (and location (< (:offset location) (count (:full-text location))))
     (let [input   (:full-text location)
           start   (inc (or (s/last-index-of input "\n" (:offset location)) -1))
           end     (or (s/index-of input "\n" (:offset location)) (count input))

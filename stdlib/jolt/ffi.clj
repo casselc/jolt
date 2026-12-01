@@ -27,6 +27,17 @@
   other value sends 1 — a C predicate answers true/false rather than the truthy
   number 0.
 
+  A NUMBER in a :bool position throws IllegalArgumentException. 0 is truthy in
+  jolt, so C's habit of 0 for false would send true:
+
+    (set-enabled 0)            ; throws, where it would have sent true
+    (set-enabled (if on? 1 0)) ; throws; pass on? itself, or (boolean on?)
+
+  The same goes for a :bool written with write or into a layout field, and for
+  a foreign-callable whose fn returns a number for a :bool result. On the way
+  back a :bool is true or false, never 1 or 0, so test it with `if` rather
+  than (= 1 ...).
+
   :string carries NULL as nil in both directions: nil as an argument reaches C
   as a null char*, which is how APIs like setlocale spell \"query instead of
   set\", and a function returning NULL reads as nil. ffi/null stays the
@@ -42,13 +53,37 @@
   it means what it says.) Every other non-string is rejected too, which the
   other foreign types already did on their own.
 
+  A :string argument is copied, as UTF-8 with its NUL, into memory the
+  collector does not move, and the copy stays alive until C returns. So a C
+  function that calls back into jolt before it is done with the text (a GTK
+  signal emitted ahead of the copy, a bsearch comparator) still reads what it
+  was given, even when the callback collects. The copy is gone once the call
+  returns, so C must not keep the pointer: pass a :pointer from string->ptr,
+  or an arena-owned string, when it does.
+
   A struct passed or returned by value uses the same literal descriptor as
   layout, wrapped in [:by-value descriptor]. An argument value is a non-null
   caller-owned pointer to the struct bytes. An aggregate-returning callable takes
   a non-null caller-owned destination pointer as its first Jolt argument, writes
-  the C return there, and returns that pointer. Aggregate callbacks and exports
-  are not supported. A fixed aggregate may precede the variadic marker, but
+  the C return there, and returns that pointer. A callback (foreign-callable,
+  callback, export!) takes the same descriptors with the roles swapped: see
+  foreign-callable. A fixed aggregate may precede the variadic marker, but
   aggregate variadic arguments and aggregate-return-plus-varargs are rejected.
+
+  (stack-args-correct?) says whether this Chez puts arguments past the
+  argument registers where C reads them. Chez 10.4.1 gets some wrong once the
+  registers are used up (cisco/ChezScheme#1091). On arm64 macOS it packs a
+  struct of 16 bytes or less like a scalar unless it is all floats or all
+  doubles, and on any arm64 it can't compile a struct over 16 bytes there. On
+  x86_64 a struct of 3, 5, 6, 7, 11, 13, 14 or 15 bytes overwrites the start
+  of the argument after it. jolt's release binaries carry a patched Chez, but a
+  jolt built over an unpatched Chez runs without the patch and looks the same. The answer is true or
+  false, probed once per process, or nil where jolt can't tell (another
+  machine, a pb build, or a binary without the compiler). A library that passes
+  structs by value can refuse a signature only where it would be misplaced:
+
+      (when (false? (ffi/stack-args-correct?))
+        (refuse-stack-struct-signatures!))
 
   LAYOUTS. (layout [:struct [[field type] ...]]) compiles a literal descriptor
   to ABI layout data. Fields may use [:array element-type positive-count];
@@ -82,7 +117,7 @@
 
   That pointer carries no RECORDED size (see `size`): reinterpret it where copy
   or clone needs one. `write` names the member, as a pair —
-  (write p curl-msg {:msg 1 :easy nil :data [:result 0]}) — since the members
+  (write p curl-msg {:msg 1 :easy ffi/null :data [:result 0]}) — since the members
   overlap and writing them all would leave only the last. A union is not passed
   BY VALUE in a signature, alone or inside a struct: which member is live is the
   program's knowledge rather than the type's, and the register classification
@@ -95,9 +130,9 @@
   It is not fine for one linked against the base's STATIC archive: that library
   carries its own copy, so writes through one never appear in the other, and
   nothing raises. raygui built against libraylib.a is the case that named this
-  — every control reads a mouse that never moves. jolt reports a duplicate
-  native symbol on stderr the first time such a symbol is bound, and
-  defining-libraries answers which libraries supply distinct definitions. The
+  — every control reads a mouse that never moves. With JOLT_WARNINGS=1 jolt
+  reports a duplicate native symbol on stderr the first time such a symbol is
+  bound, and defining-libraries answers which libraries supply distinct definitions. The
   fix is always to rebuild the dependent against the shared base library.
 
   ARENAS. An arena is a group of allocations with one lifetime: allocate into
@@ -125,7 +160,9 @@
   under load. An integer byte count aligns to 16; a type or layout aligns
   naturally; a third argument overrides. string->ptr, clone, reinterpret,
   segment, slice and callback all take an arena in the same first position, and
-  free forgets the size it recorded.
+  free forgets the size it recorded. reinterpret also takes babashka.ffi's
+  order, (reinterpret p byte-count arena cleanup?), since a pointer and an arena
+  cannot be mistaken for each other.
 
       (with-open [a (ffi/shared-arena)]
         (let [buf (ffi/alloc a 4096)
@@ -144,11 +181,18 @@
 
   The memory/library primitives (read/write/sizeof/load-library/ptr->string/
   string->ptr/null/null?) are host-provided, as are the buffer moves:
-  read-bytes/write-bytes decode and encode UTF-8, read-array/write-array move
-  raw octets to and from a byte-array, and read-into! fills a slice of an
-  EXISTING byte-array — so a caller reading a stream whose length it already
-  knows fills one buffer instead of regrowing an accumulator per chunk. All of
-  them move the block in one copy, not a byte at a time.
+  read-bytes decodes UTF-8 and write-bytes encodes it, read-array/write-array
+  move raw octets to and from a byte-array, and read-into! fills a slice of an
+  EXISTING array — so a caller reading a stream whose length it already knows
+  fills one buffer instead of regrowing an accumulator per chunk. All of them
+  move the block in one copy, not a byte at a time.
+
+  write-bytes takes a byte-array too, and then writes its octets exactly rather
+  than encoding anything — the same block move write-array makes. Its `str`
+  coercion below is for VALUES, and a byte-array is not one: rendering it would
+  write the characters of \"#object[[B]\" and lose the bytes with nothing raised
+  at any layer. read-bytes has no such case, since decoding is the whole of what
+  it does; read-array is the half that reads data back unharmed.
 
   Those four COPY. byte-buffer does not: it answers a direct
   java.nio.ByteBuffer sharing the pointer's bytes, so a decoder that speaks
@@ -175,7 +219,7 @@
         (loop [off 0]
           (when (< off total)
             (let [n (recv fd buf 65536 0)]
-              (ffi/read-into! buf frame off n)     ; no per-chunk array
+              (ffi/read-into! buf :byte frame 0 off n)   ; no per-chunk array
               (recur (+ off n))))))
 
   foreign-fn lowers a compile-time-typed signature to a real Chez
@@ -185,7 +229,9 @@
   a non-void scalar result. foreign-callable is the inverse — it wraps a jolt fn
   as a C-callable function pointer so C can call back into jolt (e.g. GTK signal
   handlers); free-callable releases it, and `callback` is the arena-owned form
-  that needs no explicit release.
+  that needs no explicit release. pointer-fn calls the other way through a
+  pointer: given a signature it answers a fn that takes a C function pointer
+  first, for a function a library exposes only as a struct's callback slot.
 
   BABASHKA.FFI COMPATIBILITY. This namespace is a name-for-name, semantics-for-
   semantics match of babashka.ffi wherever one substrate can match the other, so
@@ -194,9 +240,9 @@
   read/write (INCLUDING the argument order — the offset is last), sizeof,
   alignof, place, copy, clone, size, address, segment, slice, reinterpret,
   pointer?, null, null?, ptr->string, string->ptr, read-array, write-array,
-  find-symbol, load-library, load-system-library, cfn, defcfn, callback,
-  byte-buffer, both forms of the :& variadic marker, [:union ...] layouts, and
-  the type keywords with :bool included.
+  find-symbol (with or without a library), load-library, load-system-library,
+  cfn, defcfn, callback, byte-buffer, with-open, both forms of the :& variadic
+  marker, [:union ...] layouts, and the type keywords with :bool included.
 
   Where the two differ, they differ because the substrate does:
 
@@ -208,8 +254,9 @@
       pointer? answers true for any non-negative integer, because that is all a
       pointer is here.
     - cfn/foreign-fn is a MACRO: Chez's foreign-procedure needs its types at
-      compile time. Computed argtypes and a function-pointer target are not
-      available, and the library-scoped 4-argument cfn raises rather than
+      compile time. Computed argtypes are not available, a function-pointer
+      target goes through pointer-fn (the pointer is its call's first
+      argument), and the library-scoped 4-argument cfn raises rather than
       silently searching everything — jolt already resolves a declared native's
       symbols through its own handle (see TWO LIBRARIES above).
     - `callback` is likewise a macro, and takes jolt's :collect-safe option.
@@ -226,15 +273,28 @@
       compile time, which is also why the descriptor must be a literal —
       (layout d) on a runtime value has nothing to compile. The same holds for
       the [:union ...] descriptor, which is otherwise babashka.ffi's.
-    - read-array and write-array copy the one-byte widths in a single block move
-      and the wider ones element by element.
+    - read-array and write-array copy every scalar width as a block move, into
+      a jolt array of that width or out of one, and read-into! takes a type to
+      fill an existing typed array the same way. The typed read-into! and
+      write-array's index-and-count form keep babashka.ffi's argument order:
+      position four is a byte offset into the pointer, and an index into the
+      array and a count trail it. write-array answers the element count where
+      babashka.ffi answers nil. The byte forms (read-array p n) and
+      (write-array p arr) are jolt's own; a count or a byte-array where
+      babashka.ffi has the type keyword tells them apart.
+    - babashka.ffi removed read-bytes and write-bytes in favour of read-array
+      and write-array. jolt keeps both under its own meaning: they decode and
+      encode UTF-8 strings rather than copy raw octets.
+    - babashka.ffi removed (alloc n), free and (string->ptr s) to leave one
+      ownership model, the arena. jolt keeps them, for the scoped helpers and
+      for code written before arenas.
     - jolt adds: (alloc n) with no arena, the with-* scoped helpers, arena?,
       arena-open?, close-arena, drain-auto-arenas!, layout-size,
       layout-alignment, field-offset, read-field, write-field, :varargs (a
       second spelling of :&),
       :blocking, :capture-native-error, errno, export!, foreign-callable,
-      free-callable, loaded?, defining-libraries, read-bytes, write-bytes,
-      read-into!, and the exact-width type aliases.
+      free-callable, loaded?, defining-libraries, on-gc-stall, read-bytes,
+      write-bytes, read-into!, and the exact-width type aliases.
 
   VARIADIC. :& marks the fixed/variadic boundary of a C function that takes an
   ellipsis, as it does in babashka.ffi; :varargs is jolt's older spelling of the
@@ -243,13 +303,13 @@
   DECLARE THE TAIL and the binding is one compiled call, exactly as a fixed
   signature is:
 
-      (defcfn c-fcntl "fcntl" [:int :int :& :int] :int)
+      (defcfn c-fcntl \"fcntl\" [:int :int :& :int] :int)
 
   LEAVE IT BARE and the binding serves every tail shape, each call reading its
   own tail off the values it is given — the more useful half for the libc
   functions the marker exists for, where the caller's arity varies:
 
-      (defcfn c-open "open" [:string :int :&] :int)
+      (defcfn c-open \"open\" [:string :int :&] :int)
       (c-open path O_RDONLY)          ; empty tail
       (c-open path flags 0644)        ; one-int tail, same binding
 
@@ -272,18 +332,120 @@
   _Bool promotes to int in a variadic call. Neither form combines with :blocking
   (a varargs convention and __collect_safe cannot both be emitted), and the bare
   form additionally takes no by-value aggregate — its tail is compiled at the
-  call, where an ftype the binding declared is not available.")
+  call, where an ftype the binding declared is not available."
+  (:refer-clojure :exclude [with-open read]))
 
 ;; The primitives this namespace is built over are the host's, reached by their
-;; reserved __ names: alloc, read, write, sizeof, string->ptr, copy, read-array
-;; and write-array are all DEFINED here, over the host functions of the same
-;; name, so each needs a name its own definition has not taken.
+;; reserved __ names: alloc, read, write, sizeof, string->ptr, copy, read-array,
+;; write-array, read-into!, read-bytes and write-bytes are all DEFINED here, over
+;; the host functions of the same name, so each needs a name its own definition
+;; has not taken.
 ;;
 ;; They are called rather than captured into locals. A jolt host with no FFI
 ;; layer has none of them, and a top-level capture would then fail to LOAD this
 ;; namespace instead of failing at the first foreign call — the difference
 ;; between a host that cannot call C and a host that cannot read a jolt program.
 ;; Inside a function body the reference resolves when it runs.
+
+;; -- docs for the host's public vars ------------------------------------------
+;; The host defines these without metadata, so `doc` and editors would show
+;; nothing. A host without the FFI layer has none of them and skips the entry.
+;; The lookup is jolt.host/find-var: clojure.core/find-var is a tree-shake bail
+;; ref, and this runs at load, so it would keep the compiler in every ffi app.
+(doseq [[sym arglists doc]
+        [['null nil
+          "The NULL pointer, the number 0. It's a value rather than a function:
+  pass ffi/null where C expects NULL."]
+         ['null? '([p])
+          "True when p is the NULL pointer, a number equal to 0. Anything else,
+  nil included, answers false."]
+         ['ptr->string '([p] [p limit])
+          "Read the NUL-terminated UTF-8 C string at pointer p into a string.
+  NULL answers nil, so it round-trips nil with string->ptr.
+
+  Without limit the scan runs to the first NUL wherever it is, so a buffer
+  with none is read past its end. With limit at most that many bytes are
+  read, and ex-info is raised when none of them is NUL."]
+         ['load-library '([] [spec])
+          "Load a shared library so bindings resolve their C symbols in it.
+  spec is a name the OS loader resolves (\"libz.so.1\"), a path, a sequence
+  of candidates tried in order, or a per-OS map {:darwin ... :linux ...
+  :windows ...} (:mac is accepted for :darwin) whose entry for this platform
+  is one of those.
+
+  Answers {:path candidate}, naming the candidate that loaded, and raises
+  ex-info with :candidates when none does. The library is opened RTLD_LOCAL:
+  its symbols reach jolt's own bindings ahead of the global namespace and
+  never enter it. On Windows it loads into the process namespace.
+
+  With no argument, or nil, nothing is loaded and the answer is nil, since
+  the process's own symbols (libc) already resolve."]
+         ['load-system-library '([name])
+          "Load a library by its bare name, trying the platform's usual
+  spellings from system-library-candidates in order: (load-system-library
+  \"z\") tries libz.dylib and z.dylib on macOS, libz.so and its versioned
+  sonames on Linux. Answers and raises as load-library does."]
+         ['system-library-candidates '([name])
+          "The file names load-system-library tries for the bare library name,
+  in order, as a seq. On Linux they include the versioned sonames found on
+  the search path, and on Windows the versioned DLLs."]
+         ['loaded? '([name])
+          "True when the library name loads, false when it doesn't. It loads the
+  library to find out, and a library that loads stays loaded, registered as
+  load-library would register it. A nil name raises."]
+         ['load-native '([path])
+          "Open the shared library at path as a declared :jolt/native is opened,
+  RTLD_LOCAL with its handle registered for symbol resolution. Answers the
+  handle, true when path is already loaded (and on Windows), or false when it
+  doesn't load. load-library raises where this answers false."]
+         ['load-failure-note '([candidates])
+          "For library file names that didn't load, one sentence for each that
+  exists on disk but failed to load, joined with \"; \", or nil when every
+  candidate is simply absent. A missing-library report appends it, so a file
+  that's there but broken isn't reported as not found."]
+         ['find-symbol '([sym] [lib sym])
+          "The address of the C symbol sym, or nil when nothing defines it. The
+  declared native libraries are searched first, in declaration order, and
+  then the process's own symbols, so the answer is where a binding of that
+  name would go.
+
+  With lib, a map load-library answered, only that library and its
+  dependencies are searched, and a nil lib searches everything. A
+  library-scoped search raises on Windows, where jolt holds no handle."]
+         ['dlsym-native '([sym])
+          "The address of sym in the declared native libraries loaded so far,
+  searched in declaration order, or false when none resolves it. A lookup
+  through a library's handle also reaches what that library links against,
+  so once one is loaded a libc name can answer too. With none loaded the
+  process's own symbols aren't searched. find-symbol searches both."]
+         ['defining-libraries '([sym])
+          "A vector with one entry for each distinct definition (address) of
+  the C symbol sym among the declared native libraries, in declaration
+  order. Each entry is the path of the first library whose handle resolves
+  that definition, which can be one that only links against the library
+  defining it. One entry is the normal answer, however many libraries use
+  the symbol. Two mean two copies of its code, usually a library linked
+  against another's static archive, and are worth checking for when a
+  native call answers something impossible and nothing raises."]
+         ['free-callable '([ptr])
+          "Release a callback that foreign-callable made, so it can be
+  collected. C must not call ptr after this. A pointer that isn't a live
+  callback, one already freed included, is ignored. Answers nil. A
+  `callback` is released by its arena instead."]
+         ['register-export '([name addr])
+          "Publish the C-callable address addr under the string name, for an
+  embedder of a `jolt build --library` binary to look up with
+  jolt_lookup(name). export! expands to this. Registering a name again
+  replaces the address. Answers addr."]
+         ['stack-args-correct? '([])
+          "Whether this Chez puts foreign-call arguments past the argument
+  registers where C reads them: true, false, or nil when this build can't
+  tell (an unrecognised architecture, a pb build, a binary without the
+  compiler). A Chez 10.4.1 without jolt's patches answers false, and then a
+  call with more arguments than registers can pass the wrong values. The
+  probe runs once per process."]]]
+  (when-let [v (jolt.host/find-var "jolt.ffi" (name sym))]
+    (alter-meta! v assoc :doc doc :arglists arglists)))
 
 ;; -- layouts ------------------------------------------------------------------
 
@@ -323,8 +485,16 @@
                       {:path path})))
     p))
 
-(defn layout-size [layout] (:size (checked-layout layout)))
-(defn layout-alignment [layout] (:alignment (checked-layout layout)))
+(defn layout-size
+  "The size in bytes of a compiled layout, padding included, as C's sizeof
+  reports it."
+  [layout]
+  (:size (checked-layout layout)))
+
+(defn layout-alignment
+  "The alignment in bytes of a compiled layout, as C's _Alignof reports it."
+  [layout]
+  (:alignment (checked-layout layout)))
 
 (def ^:private layout-index-marker :jolt.ffi/index)
 
@@ -345,7 +515,11 @@
                      (+ delta (* part stride))))
             (recur (rest parts) (conj compact part) delta)))))))
 
-(defn field-offset [layout path]
+(defn field-offset
+  "The byte offset of the field at path inside layout, as C's offsetof
+  reports it. path is a keyword, or a vector of field keywords and array
+  indices ([:origin :x], [:matrix 1 2]). An unknown path raises ex-info."
+  [layout path]
   (let [layout (checked-layout layout)
         path (checked-field-path path)
         [compact delta] (resolve-field-path layout path)
@@ -392,6 +566,10 @@
 
 (defn- remember-size! [pointer byte-count]
   (jolt.ffi/__remember-size! pointer byte-count))
+
+(defn- forget-size! [pointer]
+  (jolt.ffi/__forget-size! pointer)
+  nil)
 
 (defn- forget-sizes! [pointers]
   (jolt.ffi/__forget-sizes! pointers)
@@ -475,12 +653,10 @@
 ;; allocator. :shared is usable from any thread; the atom's swap! is what makes
 ;; that safe. :global and :auto cannot be closed by hand.
 
-(def ^:private arena-marker :jolt.ffi/arena)
-
 (defn arena?
   "True for a value from one of the arena constructors."
   [x]
-  (and (map? x) (= true (get x arena-marker))))
+  (and (map? x) (= true (get x :jolt.ffi/arena))))
 
 (defn- checked-arena [a]
   (when-not (arena? a)
@@ -552,7 +728,7 @@
            (and (empty? views) (empty? callables) (= 1 (count blocks)))
            (let [[usable raw] (first blocks)]
              (try (jolt.ffi/__free raw)
-                  (finally (forget-sizes! [usable]))))
+                  (finally (forget-size! usable))))
 
            (or (seq views) (seq callables) (seq blocks))
            (let [failure (volatile! nil)]
@@ -587,7 +763,7 @@
 (defn- new-arena [kind thread]
   (drain-auto-arenas!)
   (let [state (atom {:open? true :blocks [] :callables [] :views []})
-        arena {arena-marker true
+        arena {:jolt.ffi/arena true
                :jolt.ffi/kind kind
                :jolt.ffi/thread thread
                :jolt.ffi/state state
@@ -665,7 +841,7 @@
 ;; the confined path below builds no closure at all, and calls this only on the
 ;; rare loss.
 (defn- arena-swap-add! [state key value]
-  (first (swap-vals! state (fn [m] (if (:open? m) (update m key conj value) m)))))
+  (first (swap-vals! state (fn [m] (if (:open? m) (assoc m key (conj (get m key) value)) m)))))
 
 (defn- arena-add!
   ([a key value] (arena-add! a key value nil))
@@ -677,7 +853,7 @@
                   ;; code and close the arena before attachment.
                   (let [before @state]
                     (if (and (:open? before)
-                             (not (compare-and-set! state before (update before key conj value))))
+                             (not (compare-and-set! state before (assoc before key (conj (get before key) value)))))
                       ;; The publish is a compare-and-set!, not a reset!, because
                       ;; "one owner THREAD" is not "one mutator": fibers share
                       ;; their carrier's thread-id (jolt.host/thread-id is
@@ -770,8 +946,10 @@
   arena, the arena owns it; without one, the caller frees it.
 
   nil answers NULL and allocates nothing, which is how an optional C string
-  argument is passed and what round-trips against ptr->string. Every other value
-  goes through the `str` coercion, because this copies a VALUE."
+  argument is passed and what round-trips against ptr->string. A BYTE-ARRAY
+  copies its own octets, byte for byte, then the NUL, as write-bytes does; a C
+  API that reads it as a string stops at the first 0x00 it holds. Every other
+  value goes through the `str` coercion, because this copies a VALUE."
   ([s] (jolt.ffi/__string->ptr s))
   ([arena s]
    (let [arena (arena-usable! arena "string->ptr")
@@ -790,7 +968,7 @@
   a size for a block that never had one — which copy and clone would then use as
   a byte count. Arena memory is released by closing the arena, not by this."
   [p]
-  (forget-sizes! [p])
+  (forget-size! p)
   (jolt.ffi/__free p)
   nil)
 
@@ -866,16 +1044,27 @@
      (arena-add! arena :views [q nil])
      (remember-size! q (byte-count-of len)))))
 
+(defn- reinterpret-in [arena p byte-count cleanup]
+  (let [arena (arena-usable! arena "reinterpret")]
+    (arena-add! arena :views [p cleanup])
+    (remember-size! p (byte-count-of byte-count))))
+
 (defn reinterpret
   "Declare that pointer p addresses `byte-count` bytes, and answer p. This is how
   a pointer from C gets a size, which is what `size`, copy and clone read.
 
-  The arena comes first, as it does for alloc, string->ptr, clone and callback:
-  (reinterpret arena p byte-count [cleanup]). With one, the declaration is
-  forgotten when the arena closes and the arena calls the optional cleanup
-  function with p — the place to hand a C library's own deallocator. Without an
-  arena the declaration lasts for the life of the process, so pass one when
-  calling this in a loop.
+      (reinterpret p byte-count)
+      (reinterpret p byte-count arena)            ; babashka.ffi's order
+      (reinterpret p byte-count arena cleanup)
+      (reinterpret arena p byte-count)            ; jolt's order, arena first
+      (reinterpret arena p byte-count cleanup)
+
+  Both orders are accepted: an arena and a pointer are told apart by type, so
+  neither can be read as the other. With an arena, the declaration is forgotten
+  when the arena closes and the arena calls the optional cleanup function with
+  p — the place to hand a C library's own deallocator. Without an arena the
+  declaration lasts for the life of the process, so pass one when calling this
+  in a loop.
 
   CAUTION: give the ACTUAL size. Nothing can check it, and jolt does not
   bounds-check a read; a size larger than the allocation is a read off the end.
@@ -884,14 +1073,14 @@
   the declaration and, through the cleanup function, whatever C wants released."
   ([p byte-count]
    (when (arena? p)
-     (throw (ex-info "jolt.ffi/reinterpret: the arena comes first — (reinterpret arena p byte-count)"
+     (throw (ex-info "jolt.ffi/reinterpret: expected (reinterpret p byte-count arena) or (reinterpret arena p byte-count)"
                      {:arena p})))
    (remember-size! p (byte-count-of byte-count)))
-  ([arena p byte-count] (reinterpret arena p byte-count nil))
-  ([arena p byte-count cleanup]
-   (let [arena (arena-usable! arena "reinterpret")]
-     (arena-add! arena :views [p cleanup])
-     (remember-size! p (byte-count-of byte-count)))))
+  ([a b c] (reinterpret a b c nil))
+  ([a b c cleanup]
+   (if (and (not (arena? a)) (arena? c))
+     (reinterpret-in c a b cleanup)                ; (reinterpret p byte-count arena cleanup)
+     (reinterpret-in a b c cleanup))))
 
 ;; -- reading and writing ------------------------------------------------------
 
@@ -1111,12 +1300,18 @@
                  (let [parts (composite-parts t "write")]
                    (encode-desc p (nth parts 0) (nth parts 1) (nth parts 2) (nth parts 3) off v)))))
 
-(defn read-field [pointer layout path]
+(defn read-field
+  "Read the field at path of the layout-shaped memory at pointer, by the
+  field's declared type and its offset (field-offset's path)."
+  [pointer layout path]
   (let [layout (checked-layout layout)
         path (checked-field-path path)]
     (jolt.ffi/__read pointer (field-type layout path) (field-offset layout path))))
 
-(defn write-field [pointer layout path value]
+(defn write-field
+  "Write value to the field at path of the layout-shaped memory at pointer,
+  by the field's declared type and its offset (field-offset's path)."
+  [pointer layout path value]
   (let [layout (checked-layout layout)
         path (checked-field-path path)]
     (jolt.ffi/__write pointer (field-type layout path) value (field-offset layout path))))
@@ -1128,19 +1323,42 @@
 ;; exactly as a memcpy into a Java int[] does, which is what makes a round trip
 ;; through these byte-exact.
 ;;
-;; The one-byte widths move as one block (read-array / write-array below the
-;; dispatch, which is a single foreign block copy); the wider ones move element
-;; by element, since a jolt array of 4- or 8-byte elements has no bytevector to
-;; copy into. :string cannot be copied at all — its elements are pointers to
-;; bytes elsewhere, which a copy cannot follow.
-(def ^:private array-byte-types
-  #{:int8 :i8 :uint8 :u8 :byte :char :bool})
+;; Every width moves as one block. The one-byte widths are read-array /
+;; write-array below the dispatch, a single foreign block copy into the byte
+;; array's bytevector. The wider ones are the host's __read-into-typed! and
+;; __write-array-typed: one block copy through a bytevector, decoded into (or
+;; encoded from) the array's flvector or fxvector backing. The host only fills
+;; or drains an array it is handed; a fresh read-array is the carrier's
+;; constructor and then the fill. __write-array-typed answers false for what it
+;; does not handle — a vector of values, a long array widened to hold a bignum
+;; — and the element loop does the copy instead.
+;; :string cannot be copied at all — its elements are pointers to bytes
+;; elsewhere, which a copy cannot follow.
+(defn- byte-type? [t]
+  (case t
+    (:int8 :i8 :uint8 :u8 :byte :char :bool) true
+    false))
+
+;; The carriers are constants: building one per call (it holds the array
+;; constructor, so it is not a literal the compiler can hoist) was a large share
+;; of a small write-array.
+(def ^:private byte-carrier {:width 1})
+(def ^:private float-carrier
+  {:width 4 :ctor float-array :read-type :float :write-type :float :float? true})
+(def ^:private double-carrier
+  {:width 8 :ctor double-array :read-type :double :write-type :double :float? true})
+(def ^:private short-carrier
+  {:width 2 :ctor short-array :read-type :int16 :write-type :uint16 :mask 0xffff})
+(def ^:private int-carrier
+  {:width 4 :ctor int-array :read-type :int32 :write-type :uint32 :mask 0xffffffff})
+(def ^:private long-carrier
+  {:width 8 :ctor long-array :read-type :int64 :write-type :uint64 :signed-type :int64})
 
 (defn- array-carrier [t]
   (cond
-    (contains? array-byte-types t) {:width 1}
-    (= t :float) {:width 4 :ctor float-array :read-type :float :write-type :float :float? true}
-    (= t :double) {:width 8 :ctor double-array :read-type :double :write-type :double :float? true}
+    (= t :double) double-carrier
+    (byte-type? t) byte-carrier
+    (= t :float) float-carrier
     (or (= t :string) (= t :void) (not (keyword? t)))
     (throw (ex-info (str "jolt.ffi: read-array and write-array copy scalars; "
                          (if (= t :string)
@@ -1150,10 +1368,9 @@
     :else
     (let [w (jolt.ffi/__sizeof t)]
       (case w
-        2 {:width 2 :ctor short-array :read-type :int16 :write-type :uint16 :mask 0xffff}
-        4 {:width 4 :ctor int-array :read-type :int32 :write-type :uint32 :mask 0xffffffff}
-        8 {:width 8 :ctor long-array :read-type :int64 :write-type :uint64
-           :signed-type :int64}
+        2 short-carrier
+        4 int-carrier
+        8 long-carrier
         (throw (ex-info (str "jolt.ffi: cannot copy " (pr-str t) " as an array element")
                         {:type t :width w}))))))
 
@@ -1161,10 +1378,10 @@
   (let [carrier (array-carrier t)]
     (if (nil? (:ctor carrier))
       (jolt.ffi/__read-array (+ p off) n)
-      (let [width (:width carrier)
-            element (:read-type carrier)
-            arr ((:ctor carrier) n)]
-        (dotimes [i n] (aset arr i (jolt.ffi/__read p element (+ off (* i width)))))
+      ;; A negative n is the constructor's NegativeArraySizeException, as it is
+      ;; for (double-array -1).
+      (let [arr ((:ctor carrier) n)]
+        (jolt.ffi/__read-into-typed! (+ p off) (:read-type carrier) arr 0 n)
         arr))))
 
 ;; One element, written so the BITS land as they are: a value wider than its
@@ -1181,15 +1398,37 @@
       (neg? v) (jolt.ffi/__write p (:signed-type carrier) v off)
       :else (jolt.ffi/__write p element v off))))
 
-(defn- write-array-typed [p t arr off]
-  (let [carrier (array-carrier t)]
+;; The typed array moves follow babashka.ffi's argument order (its ADR 0004):
+;; the pointer, the type, the array, then an optional BYTE offset into the
+;; pointer, then optionally an index into the array and a count. Position four
+;; is a byte offset in every typed form, so a call carried between the two
+;; libraries never reads an index there.
+;;
+;; index and n select arr[index, index+n); a nil n is the whole array. The range
+;; is checked here, before anything is written, so the host, the element loop and
+;; the one-byte route all see a range within the array.
+(defn- check-array-range
+  ([who arr index n] (check-array-range who arr index n (count arr)))
+  ([who arr index n cap]
+   (when-not (and (number? index) (number? n)
+                  (<= 0 index) (<= 0 n) (<= (+ index n) cap))
+     (throw (ex-info (str "jolt.ffi/" who ": range outside the array")
+                     {:index index :length n :capacity cap})))))
+
+(defn- write-array-typed [p t arr off index n]
+  (let [carrier (array-carrier t)
+        cap (count arr)
+        n (if (nil? n) cap n)]
+    (check-array-range "write-array" arr index n cap)
     (if (nil? (:ctor carrier))
-      (jolt.ffi/__write-array (+ p off) arr)
-      (let [width (:width carrier)
-            n (count arr)]
-        (dotimes [i n]
-          (write-array-element p carrier (nth arr i) (+ off (* i width))))
-        n))))
+      (jolt.ffi/__write-array (+ p off) arr index n)
+      ;; The host's block encode takes the :read-type too: it picks the width
+      ;; and the family, and the encode keeps the low bits whatever the sign.
+      (or (jolt.ffi/__write-array-typed (+ p off) (:read-type carrier) arr index n)
+          (let [width (:width carrier)]
+            (dotimes [i n]
+              (write-array-element p carrier (nth arr (+ index i)) (+ off (* i width))))
+            n)))))
 
 (defn read-array
   "Copy elements out of foreign memory into a fresh jolt array.
@@ -1197,6 +1436,9 @@
       (read-array p n)             ; n raw octets -> a byte-array (jolt's form)
       (read-array p t n)           ; n elements of type t -> an array of its width
       (read-array p t n offset)    ; the same, starting `offset` bytes in
+
+  The typed forms are babashka.ffi's: the pointer, the type, the count, then
+  an optional byte offset into the pointer.
 
   The typed form answers a byte-array for the one-byte types, a short-array,
   int-array or long-array for the 2-, 4- and 8-byte integer and pointer types,
@@ -1210,24 +1452,136 @@
 (defn write-array
   "Copy a jolt array's elements into foreign memory; answers the element count.
 
-      (write-array p arr)          ; every octet of a byte-array (jolt's form)
-      (write-array p arr off n)    ; n octets of it, from index off
-      (write-array p t arr)        ; arr's elements as type t
-      (write-array p t arr offset) ; the same, starting `offset` bytes in
+      (write-array p arr)                        ; every octet of a byte-array (jolt's form)
+      (write-array p t arr)                      ; arr's elements as type t
+      (write-array p t arr offset)               ; the same, starting `offset` bytes into p
+      (write-array p t arr offset index count)   ; only arr[index, index+count)
 
-  The array must be the one for the type's width, as read-array answers it. A
-  value wider than its element truncates to the element, since the copy carries
-  bits and not a range."
+  The array must be the one for the type's width, as read-array answers it,
+  except that :float and :double each write from a float-array or a
+  double-array. A value wider than its element truncates to the element, since
+  the copy carries bits and not a range.
+
+  index and count let a staging array sized for the largest batch be written
+  part full, without first copying its used part into a right-sized array. A
+  range outside the array throws before anything is written. offset is always
+  a byte offset into p, as in babashka.ffi. To write a slice of a byte-array,
+  give it a one-byte type: (write-array p :byte arr 0 index count)."
   ([p arr] (jolt.ffi/__write-array p arr))
   ([p a b]
    (if (keyword? a)
-     (write-array-typed p a b 0)
-     (throw (ex-info "jolt.ffi/write-array: expected (write-array p t arr) or (write-array p arr off n)"
+     (write-array-typed p a b 0 0 nil)
+     (throw (ex-info "jolt.ffi/write-array: expected (write-array p t arr)"
                      {:second a}))))
+  ;; (write-array p arr off n), with off an index into a byte-array, was removed
+  ;; for babashka.ffi's order, where position four is a byte offset into p. The
+  ;; old call raises, naming its replacement, rather than meaning something else.
   ([p a b c]
    (if (keyword? a)
-     (write-array-typed p a b c)
-     (jolt.ffi/__write-array p a b c))))
+     (write-array-typed p a b c 0 nil)
+     (throw (ex-info (str "jolt.ffi/write-array takes a type before the array: "
+                          "(write-array p :byte arr 0 index count) writes a slice of a byte-array")
+                     {:second a}))))
+  ([p t arr off index n]
+   ;; A slice of a byte-array is what the removed (write-array p arr off n)
+   ;; became, so it goes to the primitive here, without another six-argument
+   ;; call: the primitive checks the array and the range itself.
+   (cond
+     (or (identical? t :byte) (byte-type? t))
+     (jolt.ffi/__write-array (+ p off) arr index (if (nil? n) (count arr) n))
+
+     (keyword? t) (write-array-typed p t arr off index n)
+     :else (throw (ex-info "jolt.ffi/write-array: expected (write-array p t arr offset index count)"
+                           {:second t})))))
+
+(defn- read-into-typed! [p t arr off index n]
+  (let [carrier (array-carrier t)
+        n (if (nil? n) (count arr) n)]
+    (check-array-range "read-into!" arr index n)
+    (if (nil? (:ctor carrier))
+      (jolt.ffi/__read-into! (+ p off) arr index n)
+      (jolt.ffi/__read-into-typed! (+ p off) (:read-type carrier) arr index n))))
+
+(defn read-into!
+  "Copy elements out of foreign memory into an EXISTING jolt array; answers the
+  element count. write-array in the other direction.
+
+      (read-into! p t arr)                      ; fill all of arr with elements of type t
+      (read-into! p t arr offset)               ; the same, starting `offset` bytes into p
+      (read-into! p t arr offset index count)   ; count elements into arr[index, index+count)
+
+  The typed forms fill the array read-array answers for t — an int-array for
+  :int32 — so a loop that reads the same buffer every frame refills one array
+  rather than allocating one per read. :float and :double each fill a
+  float-array or a double-array: a :float widens exactly into a double-array,
+  and a :double rounds to single into a float-array, as aset rounds it. offset
+  is always a byte offset into p, as in babashka.ffi; a one-byte type fills a
+  byte-array, so (read-into! p :byte arr 0 index count) reads a slice into one.
+  A range outside the array, or an array that cannot hold the type's elements,
+  throws before anything is written."
+  ([p t arr]
+   (if (keyword? t)
+     (read-into-typed! p t arr 0 0 nil)
+     (throw (ex-info "jolt.ffi/read-into!: expected (read-into! p t arr)"
+                     {:second t}))))
+  ;; (read-into! p arr off n), with off an index into a byte-array, was removed
+  ;; for babashka.ffi's order, where position four is a byte offset into p. The
+  ;; old call raises, naming its replacement, rather than meaning something else.
+  ([p a b c]
+   (if (keyword? a)
+     (read-into-typed! p a b c 0 nil)
+     (throw (ex-info (str "jolt.ffi/read-into! takes a type before the array: "
+                          "(read-into! p :byte arr 0 index count) reads a slice into a byte-array")
+                     {:second a}))))
+  ([p t arr off index n]
+   ;; See write-array: the byte slice goes straight to the primitive.
+   (cond
+     (or (identical? t :byte) (byte-type? t))
+     (jolt.ffi/__read-into! (+ p off) arr index (if (nil? n) (count arr) n))
+
+     (keyword? t) (read-into-typed! p t arr off index n)
+     :else (throw (ex-info "jolt.ffi/read-into!: expected (read-into! p t arr offset index count)"
+                           {:second t})))))
+
+(defn read-bytes
+  "Decode n octets at pointer p as a string; answers that string.
+
+      (read-bytes p n)             ; n octets -> a String
+
+  The decode is UTF-8, falling back to latin1 for a sequence that is not valid
+  UTF-8, so any n octets answer a string rather than raising. That fallback is
+  LOSSY for data that is not text. When the bytes are data, read-array answers a
+  byte-array and decodes nothing.
+
+  n frames the read in OCTETS, not characters, so a string whose encoding is
+  longer than its character count reads back with the count write-bytes
+  returned, not with (count s)."
+  [p n]
+  (jolt.ffi/__read-bytes p n))
+
+(defn write-bytes
+  "Copy a value's bytes into foreign memory; answers the octet count.
+
+      (write-bytes p \"hi\")                    ; a string's UTF-8 octets
+      (write-bytes p (byte-array [104 105]))  ; a byte-array's octets, exactly
+
+  A BYTE-ARRAY writes its own octets, byte for byte, the way write-array does:
+  0x00 and 0xff included, nothing decoded on the way, no interpretation of what
+  the bytes mean. read-array reads them back unchanged; read-bytes would have to
+  decode them, so it is the wrong half of the pair for data.
+
+  ANYTHING ELSE is rendered by `str` first and that text's UTF-8 octets written,
+  so a number or a keyword writes what you would print. nil is rejected rather
+  than rendered as \"\": the destination is the caller's own buffer, so absence
+  has no NULL to mean it with, and writing 0 octets is the answer \"\" already
+  has.
+
+  Neither path writes a NUL terminator. For a NUL-terminated copy in fresh
+  memory, use string->ptr, which answers both kinds of value the same way."
+  [p v]
+  (if (bytes? v)
+    (jolt.ffi/__write-array p v)
+    (jolt.ffi/__write-bytes p v)))
 
 (defn byte-buffer
   "A java.nio.ByteBuffer view of `len` bytes at pointer p — a byte count, a type
@@ -1272,6 +1626,13 @@
     `(let [~arena (jolt.ffi/confined-arena)]
        (try ~@body (finally (jolt.ffi/close-arena ~arena))))))
 
+(defmacro with-open
+  "clojure.core/with-open under the name babashka.ffi gives it, so
+  (ffi/with-open [a (ffi/confined-arena)] ...) reads the same against either
+  library: the arenas it binds are closed, last first, however body exits."
+  [bindings & body]
+  `(clojure.core/with-open ~bindings ~@body))
+
 (defmacro with-alloc
   "Allocate byte-count bytes for pointer, evaluate body, and free exactly once.
   The pointer is valid only within body and must not escape the lexical scope."
@@ -1293,7 +1654,8 @@
     `(jolt.ffi/with-alloc [~pointer (jolt.ffi/layout-size ~layout)] ~@body)))
 
 (defmacro with-c-string
-  "Copy value to a lexical NUL-terminated UTF-8 C string. A nil value binds NULL
+  "Copy value to a lexical NUL-terminated C string, by string->ptr's rules: a
+  byte-array's own octets, anything else as UTF-8. A nil value binds NULL
   rather than an empty string, which is how an optional C string argument is
   passed; freeing it is still a no-op."
   [binding & body]
@@ -1333,7 +1695,26 @@
 ;; special form (always fully-qualified, so an :as alias on jolt.ffi resolves):
 ;; the analyzer/back end turn it into a Chez foreign-procedure.
 ;; An optional trailing :blocking marks a call that may block (accept/recv/...),
-;; so it's emitted collect-safe and won't pin the garbage collector.
+;; so it's emitted collect-safe and won't pin the garbage collector. It is not
+;; only about latency: a thread inside a call that is NOT :blocking stays ACTIVE
+;; for the whole call, and the stop-the-world collector waits for every active
+;; thread. So if anything else needs to collect while this call is parked in C,
+;; it waits until the call returns — including a :collect-safe callback arriving
+;; on one of the library's own threads, which is how a request/response pair
+;; through one native library wedges itself (see foreign-callable below, and
+;; issue #973).
+;; Two things that sentence takes for granted are worth saying out loud. It
+;; assumes the call RETURNS: one that does not, such as a UI run loop or an
+;; event pump entered through the FFI, holds every other thread off the
+;; collector for the rest of the process's life. And it assumes somebody
+;; notices: nothing crashes, the parked thread looks perfectly healthy, and what
+;; stops is work on other threads, arbitrarily far from the call responsible —
+;; which is what the runtime's stall report exists to point back at: two seconds
+;; into a collection that a thread has not reached a safe point for, stderr says
+;; so and names this option (see foreign-callable below). Mark anything that can
+;; block indefinitely.
+;; A :string ARGUMENT cannot combine with :blocking; pass a
+;; :pointer (string->ptr, or an arena-owned string) in that position.
 ;; A :& (or :varargs — the same marker, jolt's older spelling) inside the argtype
 ;; vector declares a VARIADIC libc function and marks the boundary: the types
 ;; before it are the fixed (named) parameters, the types after it are the
@@ -1380,7 +1761,20 @@
                            ":blocking or an options map; got " (vec args))
                       {:jolt/ffi-option args})))))
 
-(defmacro foreign-fn [csym argtypes rettype & args]
+(defmacro foreign-fn
+  "A jolt fn calling the C function named csym. csym is a literal string,
+  argtypes a literal vector of type keywords and descriptors, and rettype a
+  type, all fixed at compile time. A :& in argtypes declares a variadic
+  function: the types before it are the named parameters, the types after it
+  the variadic arguments every call passes, and a bare :& lets each call
+  supply its own.
+
+  The optional last argument is :blocking, for a call that may wait (C can't
+  then hold a :string argument, so pass a :pointer), or a map of literal
+  booleans, :blocking and :capture-native-error. Capture makes the fn answer
+  [result error-code] and needs a non-void scalar result. defcfn defs a
+  binding as a var, and cfn is babashka.ffi's name for this macro."
+  [csym argtypes rettype & args]
   (cfn-form csym argtypes rettype args "foreign-fn"))
 
 ;; The babashka.ffi name for the same thing. It is a MACRO here, not a function:
@@ -1389,14 +1783,21 @@
 ;; call and not an interpreter. The consequences are worth naming, because they
 ;; are what a shim in either direction runs into:
 ;;   - argtypes must be a literal vector; a computed signature has nowhere to go.
-;;   - the target must be a literal C symbol name, not a function pointer.
+;;   - the target must be a literal C symbol name. A C function reached only
+;;     through a pointer (a callback slot in a struct the library hands over)
+;;     is called with pointer-fn below, which takes the same signature.
 ;;   - the 4-argument library-scoped form raises. jolt already resolves a
 ;;     declared native's symbols through its OWN dlopen handle, ahead of the
 ;;     global namespace, which is the guarantee the library argument buys in
 ;;     babashka.ffi — see TWO LIBRARIES, ONE COPY in the namespace docstring.
 ;;     Silently searching everything instead would answer the wrong library's
 ;;     symbol on exactly the setup the argument exists to protect.
-(defmacro cfn [& args]
+(defmacro cfn
+  "babashka.ffi's name for foreign-fn: (cfn \"c_symbol\" argtypes rettype),
+  with the same optional :blocking or options map last. The library-scoped
+  (cfn lib sym argtypes rettype) raises, since a declared :jolt/native
+  already resolves its own symbols through its own handle."
+  [& args]
   (let [args (vec args)
         n (count args)]
     (when (< n 3)
@@ -1407,64 +1808,108 @@
                       {:args args})))
     (cfn-form (nth args 0) (nth args 1) (nth args 2) (vec (drop 3 args)) "cfn")))
 
-;; (defcfn name docstring? attr-map? "c_symbol" [argtypes] rettype
-;;         [:blocking | {opts}]? [raw-name & fn-tail]?)
-;;
-;; The plain form defs `name` as the binding. The docstring and attribute map are
-;; babashka.ffi's, and both land on the var, so a namespace of bindings documents
-;; itself and ^:private still works. :library in the attribute map raises, for the
-;; reason cfn's fourth argument does.
-;;
-;; The WRAPPER form binds the raw C function to a local name and defines `name`
-;; as a jolt function over it — the shape for an out-parameter or an error code
-;; that callers should never see:
-;;
-;;   (defcfn open-db
-;;     "sqlite3_open_v2" [:string :pointer :int :string] :int
-;;     open-native
-;;     [filename flags]
-;;     (with-open [arena (ffi/confined-arena)]
-;;       (let [pdb (ffi/alloc arena :pointer)
-;;             code (open-native filename pdb flags nil)]
-;;         (if (zero? code)
-;;           (ffi/read pdb :pointer)
-;;           (throw (ex-info "open failed" {:code code}))))))
-;;
-;; The raw name is local to the wrapper body and does not enter the namespace.
-;; The wrapper may have several arities and its own argument lists.
-(defn- def-cfn-form [name docstring attrs args]
-  (do
-    (when (< (count args) 3)
-      (throw (ex-info "jolt.ffi/defcfn: expected a C symbol, an argtype vector and a return type"
-                      {:name name})))
-    (when (and attrs (contains? attrs :library))
-      (throw (ex-info "jolt.ffi/defcfn: :library has no jolt equivalent — a declared :jolt/native resolves its own symbols through its own handle, ahead of the global namespace"
-                      {:name name})))
-    (let [tail (vec (drop 3 args))
-          option? (and (pos? (count tail))
-                       (or (= :blocking (nth tail 0)) (map? (nth tail 0))))
-          option (if option? [(nth tail 0)] [])
-          tail (if option? (vec (rest tail)) tail)
-          binding (cfn-form (nth args 0) (nth args 1) (nth args 2) option "defcfn")
-          named (if attrs (with-meta name (merge (or (meta name) {}) attrs)) name)
-          value (if (zero? (count tail))
-                  binding
-                  (let [raw (nth tail 0)]
-                    (when-not (symbol? raw)
-                      (throw (ex-info "jolt.ffi/defcfn: the wrapper form names the raw binding with a symbol after the return type"
-                                      {:name name :got raw})))
-                    (list 'let (vector raw binding)
-                          (cons 'fn (cons name (vec (rest tail)))))))]
-      (if docstring
-        (list 'def named docstring value)
-        (list 'def named value)))))
+;; Nothing is cached between calls: the foreign procedure is built against each
+;; call's pointer, so one binding serves every pointer of that C type.
+(defmacro pointer-fn
+  "A jolt fn that calls a C function through a pointer. It takes the C
+  function pointer first and then the signature's arguments, marshalled as
+  cfn marshals them:
 
-;;
+    ;; typedef void (*reply_fn)(const Read*, const Reply*);
+    (def call-reply (ffi/pointer-fn [:pointer :pointer] :void))
+    (call-reply (ffi/read read-ptr :pointer reply-offset) read-ptr reply-ptr)
+
+  This reaches a function a library hands over only as a pointer, such as a
+  callback slot in a struct. The signature is a compile-time literal, as
+  cfn's is, and the pointer is any runtime jolt.ffi pointer. A NULL pointer,
+  or nil, raises NullPointerException instead of calling address zero.
+
+  The trailing :blocking or options map, :bool, the float widths and
+  [:by-value [:struct ...]] arguments and results mean what they mean for
+  cfn. A by-value result takes its destination pointer second, after the
+  function pointer. A declared variadic tail (:& followed by types) works,
+  and a bare :& is refused."
+  [argtypes rettype & args]
+  (let [n (count args)]
+    (cond
+      (zero? n)
+      (list 'jolt.ffi/__cfn-pointer argtypes rettype)
+
+      (and (= n 1) (or (= (first args) :blocking) (map? (first args))))
+      (list 'jolt.ffi/__cfn-pointer argtypes rettype (first args))
+
+      :else
+      (throw (ex-info (str "jolt.ffi/pointer-fn: trailing option must be "
+                           ":blocking or an options map; got " (vec args))
+                      {:jolt/ffi-option args})))))
+
+(defn- def-cfn-form [name docstring attrs args]
+  (when (< (count args) 3)
+    (throw (ex-info "jolt.ffi/defcfn: expected a C symbol, an argtype vector and a return type"
+                    {:name name})))
+  (when (and attrs (contains? attrs :library))
+    (throw (ex-info "jolt.ffi/defcfn: :library has no jolt equivalent — a declared :jolt/native resolves its own symbols through its own handle, ahead of the global namespace"
+                    {:name name})))
+  (let [tail (vec (drop 3 args))
+        option? (and (pos? (count tail))
+                     (or (= :blocking (nth tail 0)) (map? (nth tail 0))))
+        option (if option? [(nth tail 0)] [])
+        tail (if option? (vec (rest tail)) tail)
+        binding (cfn-form (nth args 0) (nth args 1) (nth args 2) option "defcfn")
+        ;; A bare binding of a :float or :double result always answers that
+        ;; kind, so the var declares it (:jolt/num-ret) and arithmetic over a
+        ;; call unboxes it. A wrapper fn answers whatever it returns, and a
+        ;; :capture-native-error binding answers a [result errno] vector.
+        ret (nth args 2)
+        num-ret (when (and (contains? #{:float :double} ret)
+                           (zero? (count tail))
+                           (not (and option? (map? (nth option 0))
+                                     (get (nth option 0) :capture-native-error))))
+                  ret)
+        attrs (if num-ret (assoc (or attrs {}) :jolt/num-ret num-ret) attrs)
+        named (if attrs (with-meta name (merge (or (meta name) {}) attrs)) name)
+        value (if (zero? (count tail))
+                binding
+                (let [raw (nth tail 0)]
+                  (when-not (symbol? raw)
+                    (throw (ex-info "jolt.ffi/defcfn: the wrapper form names the raw binding with a symbol after the return type"
+                                    {:name name :got raw})))
+                  (list 'clojure.core/let (vector raw binding)
+                        (cons 'clojure.core/fn (cons name (vec (rest tail)))))))]
+    (if docstring
+      (list 'def named docstring value)
+      (list 'def named value))))
+
 ;; A docstring and a C symbol are both strings, so the C symbol is found by the
 ;; shape around it rather than by counting from either end: it is the first
 ;; string FOLLOWED BY THE ARGTYPE VECTOR. Everything before it is the optional
 ;; docstring and attribute map, in that order.
-(defmacro defcfn [name & args]
+(defmacro defcfn
+  "(defcfn name docstring? attr-map? \"c_symbol\" [argtypes] rettype
+           [:blocking | {opts}]? [raw-name & fn-tail]?)
+
+  Def name as a binding of the C function c_symbol, with foreign-fn's
+  signature and trailing option. The docstring and attribute map are
+  babashka.ffi's and land on the var, so ^:private works. :library in the
+  attribute map raises, for the reason cfn's library argument does.
+
+  The wrapper form binds the raw C function to the local raw-name and defs
+  name as a jolt fn over it, for an out-parameter or an error code callers
+  shouldn't see:
+
+    (defcfn open-db
+      \"sqlite3_open_v2\" [:string :pointer :int :string] :int
+      open-native
+      [filename flags]
+      (with-open [arena (ffi/confined-arena)]
+        (let [pdb (ffi/alloc arena :pointer)
+              code (open-native filename pdb flags nil)]
+          (if (zero? code)
+            (ffi/read pdb :pointer)
+            (throw (ex-info \"open failed\" {:code code}))))))
+
+  raw-name doesn't enter the namespace. The wrapper may have several arities."
+  [name & args]
   (let [args (vec args)
         csym-index (first (keep-indexed
                            (fn [i x]
@@ -1486,31 +1931,124 @@
                         {:name name :before prefix})))
       (def-cfn-form name docstring attrs (vec (drop csym-index args))))))
 
-;; foreign-callable wraps a jolt fn `f` as a C-callable function pointer — the
-;; inverse of foreign-fn, so C can call back INTO jolt (GTK signal handlers, a
-;; qsort comparator, any C API that takes a callback). Returns the pointer; pass
-;; it where C expects a function pointer. argtypes/rettype use the same keywords
-;; as foreign-fn; the args C passes arrive as jolt values and the jolt return is
-;; marshaled back. The callback stays live until free-callable is called on the
-;; pointer — or, with `callback` below, until its arena closes.
+;; :collect-safe gets the callback IN. What it cannot do is collect on its
+;; behalf: the reactivated thread allocates like any other, and an allocation
+;; that reaches a trip point has to stop the world. If the thread that called
+;; into C is parked in a foreign call that is NOT :blocking, it never reaches a
+;; safe point, so that collection — and the callback with it — waits for the
+;; call to return. When the call is waiting for the callback's answer (a client
+;; read served by the same library's dispatch thread) the two wait for each
+;; other, and what surfaces is the call's own timeout, on the FIRST request and
+;; the more reliably the more the callback allocates. Mark the outbound call
+;; :blocking and the deadlock cannot form. This is issue #973, and
+;; test/chez/ffi-foreign-thread-test.sh is the shape.
 ;;
-;; Pass a trailing :collect-safe when the callback can arrive on a thread that is
-;; not an ACTIVE jolt thread at that moment. Two ways that happens: C invokes it
-;; on a thread the runtime never started (a dispatch queue, a pthread the library
-;; spawned), or on a jolt thread currently parked in a :blocking foreign call
-;; (e.g. a GTK main loop). Either way the entry has to reactivate the thread
-;; first; without :collect-safe it runs jolt code on a thread the collector does
-;; not know is running, and the process dies with a nonrecoverable memory fault
-;; that no handler can catch. It costs an activation per call, so leave it off
-;; for a callback C only ever invokes on the thread that called into C (a qsort
-;; comparator).
+;; That timeout is the C API's rather than jolt's. A library whose call carries
+;; a deadline reports one, and that is what the gate above observes;
+;; pthread_join, pthread_cond_wait, dispatch_semaphore_wait under
+;; DISPATCH_TIME_FOREVER, WaitForSingleObject under INFINITE and every other
+;; "wait until it is done" entry point have none, and with one of those left
+;; unmarked the process would simply stop. What can surface instead is the
+;; runtime's own report (issue #1046), opt-in since #1292: with JOLT_GC_STALL=1
+;; set (or JOLT_GC_STALL=<seconds> for another threshold), two seconds into a
+;; collection that is waiting for a thread to reach a safe point, stderr says so — how many
+;; threads it waits for, whether a :collect-safe callback is in progress (the
+;; thread waiting for the collection is then the one the parked call is waiting
+;; for), and to mark the outbound call :blocking. The wait then goes on, so a
+;; call that does return completes the collection as before; a call that never
+;; returns leaves the process where it was, with the cause on stderr.
+;; test/chez/ffi-gc-stall-test.sh pins the report. A stack sample shows the
+;; same picture: the calling thread in the C wait, the callback's thread in
+;; S_condition_wait.
+;;
+;; A :collect-safe callback cannot RETURN :string (it hands C an address as it
+;; deactivates); return a :pointer. A :string ARGUMENT is fine — C owns those
+;; bytes. The restriction is the mirror of :blocking's, which is on arguments.
+;;
+;; STRUCTS BY VALUE. An argument or the result may be [:by-value [:struct ...]],
+;; the descriptor foreign-fn takes. For a by-value ARGUMENT the fn receives a
+;; pointer to the bytes C passed. That memory is C's: it is valid only until
+;; the callback returns, so read what you need (read-field, read with the
+;; layout) before returning, and copy it if it must outlive the call. Nothing is
+;; copied for you. A by-value RESULT works like foreign-fn's with the roles
+;; swapped: the fn receives a pointer to C's destination as its FIRST argument,
+;; ahead of the arguments C passed, writes the struct there, and whatever it
+;; returns is ignored. It is valid for the same duration. This holds for
+;; :collect-safe, callback and export! too. A union is not passed by value, alone
+;; or inside a struct, in a callback any more than in foreign-fn. On the gambit
+;; target, which has no ffi tier, making a by-value callback raises
+;; UnsupportedOperationException.
+;;
+;; libghostty-vt's paste reader takes two structs by value,
+;; bool read_clipboard(void *userdata, GhosttyString mime, GhosttyWriter writer):
+;;   (def string-layout (ffi/layout [:struct [[:ptr :pointer] [:len :size_t]]]))
+;;   (ffi/foreign-callable
+;;     (fn [userdata mime writer]
+;;       (let [text (ffi/read-bytes (ffi/read-field mime string-layout :ptr)
+;;                                  (ffi/read-field mime string-layout :len))]
+;;         (boolean (seq text))))
+;;     [:pointer
+;;      [:by-value [:struct [[:ptr :pointer] [:len :size_t]]]]
+;;      [:by-value [:struct [[:write :pointer] [:userdata :pointer]]]]]
+;;     :bool)
+;; and a callback returning a struct writes it through the first argument:
+;;   (ffi/foreign-callable
+;;     (fn [dest year] (ffi/write-field dest date-layout :year year))
+;;     [:int32]
+;;     [:by-value [:struct [[:year :int32] [:month :uint8] [:day :uint8]]]])
 ;;   (g-signal-connect button "clicked"
 ;;                     (ffi/foreign-callable on-click [:pointer :pointer] :void :collect-safe)
-;;                     (ffi/null))
-(defmacro foreign-callable [f argtypes rettype & [opt]]
+;;                     ffi/null)
+(defmacro foreign-callable
+  "Wrap the jolt fn f as a C function pointer, so C can call back into jolt
+  (a signal handler, a qsort comparator). Answers the pointer. argtypes and
+  rettype take foreign-fn's type keywords: what C passes arrives as jolt
+  values, and f's answer goes back to C. The pointer stays valid until
+  free-callable releases it. `callback` makes one its arena releases.
+
+  Pass :collect-safe last when C can call it on a thread that isn't an active
+  jolt thread at that moment: one the runtime never started (a dispatch
+  queue, a library's own pthread), or a jolt thread parked in a :blocking
+  call such as a GTK main loop. Without it the process dies with a memory
+  fault no handler can catch. It costs an activation per call, so leave it
+  off for a callback C only calls on the thread that called into C. A
+  :collect-safe callback can't return :string, so return a :pointer.
+
+  An argument may be [:by-value [:struct ...]]: f gets a pointer to C's
+  bytes, valid until it returns. A by-value result comes to f as a
+  destination pointer, ahead of C's arguments, for f to write the struct to."
+  [f argtypes rettype & [opt]]
   (if (= opt :collect-safe)
     (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
     (list 'jolt.ffi/__ccallable f argtypes rettype)))
+
+(defn on-gc-stall
+  "Take the stalled-collection report (see the :collect-safe notes above)
+  instead of stderr. f receives a map:
+
+    {:seconds   the threshold that was passed
+     :threads   how many threads have not reached a safe point
+     :callbacks how many :collect-safe callbacks are in progress
+     :message   the report the runtime would have written}
+
+  once per stalled collection. Installing f is opt-in on its own: it runs
+  whether JOLT_GC_STALL is set or not. :seconds sets its threshold (a positive
+  number; default JOLT_GC_STALL's, else 2). (on-gc-stall nil) restores the
+  default: written to stderr when JOLT_GC_STALL is set, otherwise nothing.
+
+  f runs on a thread that is waiting for the collection, while every other
+  thread is stopped or parked: it may allocate and write to a file or port,
+  but it must not wait on another thread, a lock, a promise or a future.
+  Anything it throws is dropped. Answers false on a target without the watch
+  (where no report is ever made), true otherwise."
+  ([f] (on-gc-stall f nil))
+  ([f {:keys [seconds]}]
+   (when-not (or (nil? f) (ifn? f))
+     (throw (IllegalArgumentException. "on-gc-stall: f must be a function or nil")))
+   (when-not (or (nil? seconds) (and (number? seconds) (pos? seconds) (< seconds 86400)))
+     (throw (IllegalArgumentException.
+             (str "on-gc-stall: :seconds must be a positive number of seconds, got " (pr-str seconds)))))
+   (boolean (jolt.ffi/__gc-stall-reporter! f seconds))))
 
 (defn __arena-callback
   "Internal. Record an already-built callable entry point as arena-owned, so the
@@ -1519,33 +2057,37 @@
   (let [arena (arena-usable! arena "callback")]
     (arena-add! arena :callables addr (fn [] (jolt.ffi/free-callable addr)))))
 
-;; The arena-owned foreign-callable: same pointer, released when the arena
-;; closes, with no free-callable to remember. A macro for the same reason cfn is.
-;;
-;; Choose the arena for the thread that calls back. A shared arena lets C invoke
-;; the callback from any thread, including one jolt never started — an event-loop
-;; notification. A confined arena is the one for a callback C only invokes during
-;; a call you make, such as a comparison function. An automatic arena releases
-;; the pointer once the ARENA is unreachable, and the collector cannot see the
-;; copy C holds, so use it only when your own reference outlives every call C can
-;; make.
-;;
-;; CAUTION: C can call the pointer until its arena releases it and not one
-;; instruction longer. Unregister the callback with the C library first.
-(defmacro callback [arena f argtypes rettype & [opt]]
+;; A macro for the same reason cfn is.
+(defmacro callback
+  "foreign-callable's pointer, owned by arena and released when it closes,
+  so there's no free-callable to remember. The other arguments are
+  foreign-callable's.
+
+  Choose the arena for the thread that calls back. A shared arena lets C call
+  it from any thread, including one jolt never started. A confined arena
+  suits a callback C only calls during a call you make, such as a comparison
+  function. An automatic arena releases the pointer once the arena is
+  unreachable, and the collector can't see the copy C holds, so use one only
+  when your own reference outlives every call C can make.
+
+  CAUTION: C can call the pointer until its arena releases it and not one
+  instruction longer. Unregister the callback with the C library first."
+  [arena f argtypes rettype & [opt]]
   (list 'jolt.ffi/__arena-callback arena
         (if (= opt :collect-safe)
           (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
           (list 'jolt.ffi/__ccallable f argtypes rettype))))
 
-;; (export! name f [argtypes] rettype [:collect-safe]) — publish `f` as a
-;; C-callable entry point under `name`, for `jolt build --library`. An embedder
-;; resolves it via jolt_lookup("name") after jolt_library_init. Expands to a
-;; register-export of a foreign-callable (the __ccallable special form), so the
-;; callable is built with compile-time-typed argtypes and registered by name:
-;;   (export! "add" (fn [x y] (+ x y)) [:int :int] :int)
-;; The argtypes/rettype keywords are the same as foreign-fn/foreign-callable.
-(defmacro export! [name f argtypes rettype & [opt]]
+;; Expands to a register-export of a __ccallable, so the callable is built with
+;; compile-time-typed argtypes and registered by name.
+(defmacro export!
+  "Publish the jolt fn f as a C entry point under the string name, for
+  `jolt build --library`. An embedder finds it with jolt_lookup(\"name\")
+  after jolt_library_init. argtypes, rettype and :collect-safe are
+  foreign-callable's:
+
+    (export! \"add\" (fn [x y] (+ x y)) [:int :int] :int)"
+  [name f argtypes rettype & [opt]]
   (let [addr (if (= opt :collect-safe)
                (list 'jolt.ffi/__ccallable f argtypes rettype :collect-safe)
                (list 'jolt.ffi/__ccallable f argtypes rettype))]
@@ -1569,11 +2111,25 @@
 ;; Read it IMMEDIATELY after the failing call: anything that can enter the
 ;; runtime between the call and the read — an allocation, a park, another FFI
 ;; call — may make a syscall of its own and overwrite the slot.
-(defcfn c-errno-location "__errno_location" [] :pointer)
-(defcfn c-error-location "__error" [] :pointer)
-(defcfn c-errno-msvc "_errno" [] :pointer)
-(defcfn c-errno-bionic "__errno" [] :pointer)
-(defcfn c-strerror "strerror" [:int] :string)
+(defcfn c-errno-location
+  "glibc and musl's errno accessor, answering the calling thread's &errno.
+  errno picks the platform's accessor, so call that instead."
+  "__errno_location" [] :pointer)
+(defcfn c-error-location
+  "macOS's errno accessor, answering the calling thread's &errno. errno
+  picks the platform's accessor, so call that instead."
+  "__error" [] :pointer)
+(defcfn c-errno-msvc
+  "Windows's errno accessor, answering the calling thread's &errno. errno
+  picks the platform's accessor, so call that instead."
+  "_errno" [] :pointer)
+(defcfn c-errno-bionic
+  "Android's errno accessor, answering the calling thread's &errno. errno
+  picks the platform's accessor, so call that instead."
+  "__errno" [] :pointer)
+(defcfn c-strerror
+  "libc's strerror: the description of error code e. errno-message calls it."
+  "strerror" [:int] :string)
 
 (def ^:private errno-loc
   ;; What is cached is the ACCESSOR, never its result. Each call answers the

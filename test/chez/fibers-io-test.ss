@@ -59,7 +59,7 @@
 ;; image.
 (load "host/chez/loader.ss")
 (hashtable-delete! loaded-ns "jolt.ffi")
-(set-source-roots!* '("jolt-core" "stdlib" "vendor/fs/src" "vendor/process/src" "vendor/grenadine/src"
+(set-source-roots!* '("jolt-core" "stdlib" "compatibility" "vendor/fs/src" "vendor/process/src" "vendor/cli/src" "vendor/grenadine/src"
                       "vendor/grenadine-generated"))
 (load "host/chez/java/ffi.ss")
 
@@ -112,9 +112,13 @@
 
 (printf "== fibers-io: transparent socket parking on a fiber ==\n")
 
+;; Every listener here binds the loopback address its clients dial. A wildcard
+;; listener on port P does not own 127.0.0.1:P, and another process listening
+;; there (a long-running nREPL server) took the connections: the accept waited
+;; forever, about one run in 600 on a machine with one.
 ;; --- 1. THE whole round: a read with no data parks; a sibling progresses ------
 (printf "\n== 1. a fiber read with no data parks; a sibling on the same carrier runs ==\n")
-(ev "(def r8-ss (java.net.ServerSocket. 0))")
+(ev "(def r8-ss (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress)))")
 (ev "(def r8-port (.getLocalPort r8-ss))")
 (ev "(def r8-client (java.net.Socket. \"127.0.0.1\" r8-port))")
 (ev "(def r8-srv (.accept r8-ss))")
@@ -141,27 +145,31 @@
 
 ;; --- 2. the same code path on a plain OS thread blocks and works --------------
 (printf "\n== 2. the thread path still blocks and still works ==\n")
-(ev "(def r8-ss2 (java.net.ServerSocket. 0))")
+(ev "(def r8-ss2 (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress)))")
 (ev "(def r8-port2 (.getLocalPort r8-ss2))")
 (ev "(def r8-client2 (java.net.Socket. \"127.0.0.1\" r8-port2))")
 (ev "(def r8-srv2 (.accept r8-ss2))")
-;; a real OS thread delivers the data 300 ms late
-(ev "(def r8-w (future (Thread/sleep 300) (.write (.getOutputStream r8-srv2) (.getBytes \"threaded\" \"UTF-8\") 0 8)))")
+;; a real OS thread delivers the data 300 ms late. The clock starts BEFORE the
+;; writer exists, so the data cannot be there until 300 ms after t2 and a read
+;; that waited for it takes at least that long, however loaded the machine (load
+;; only stretches it). Started after the future, as it was, the floor had to
+;; leave room for the main thread being descheduled between the two, and was
+;; half the delay.
 (define t2 (mono-nanos))
+(ev "(def r8-w (future (Thread/sleep 300) (.write (.getOutputStream r8-srv2) (.getBytes \"threaded\" \"UTF-8\") 0 8)))")
 (define r2
   (ev "(let [b (byte-array 64) n (.read (.getInputStream r8-client2) b 0 64)] (String. b 0 n \"UTF-8\"))"))
 (define el2 (/ (exact->inexact (- (mono-nanos) t2)) 1000000.0))
 (ok "2. the thread-mode read returned the delayed data" (string=? r2 "threaded"))
-;; floor, relative to the in-run writer delay: a read that returned without
-;; waiting for the data would clock in well under this (a spin, or a wrong
-;; EAGAIN-as-EOF); a slow machine only makes the wait longer
-(ok "2. it actually waited for the writer (>= half the 300 ms delay)"
-    (> el2 150.0))
+;; a read that returned without waiting for the data (a spin, or a wrong
+;; EAGAIN-as-EOF) clocks in under the writer's delay
+(ok "2. it actually waited for the writer (>= the 300 ms delay)"
+    (>= el2 300.0))
 (printf "   thread-path read took ~,1f ms for a 300 ms delayed write\n" el2)
 
 ;; --- 3. a full collect succeeds while the poller is blocked -------------------
 (printf "\n== 3. a full collect succeeds while the poller is blocked in kevent/epoll_wait ==\n")
-(ev "(def r8-ss3 (java.net.ServerSocket. 0))")
+(ev "(def r8-ss3 (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress)))")
 (ev "(def r8-port3 (.getLocalPort r8-ss3))")
 (ev "(def r8-client3 (java.net.Socket. \"127.0.0.1\" r8-port3))")
 (ev "(def r8-srv3 (.accept r8-ss3))")
@@ -178,10 +186,21 @@
   (wait-until (lambda () (> (ev "@jolt.io-poller/waits") 0)) 15.0 "3. the poller entered its wait"))
 (ok "3. the poller entered its blocking wait" w3)
 (sleep (make-time 'time-duration 50000000 0))  ; let it settle into the wait
+;; An explicit collect also refuses while ANY other thread is briefly active, and
+;; one can be: test 2's future leaves an idle pool worker that spins on yields
+;; before it parks, which on a loaded runner can outlast the settle above. So the
+;; collect is retried for a while. A poller whose wait is not collect-safe stays
+;; in that wait for the whole window (nothing is written until after this check),
+;; so it fails every attempt; only a bystander that goes quiet lets one through.
 (define collect-ok
-  (guard (e (#t (printf "  FAIL detail: collect raised ~a\n" (condition-message e)) #f))
-    (collect (collect-maximum-generation))
-    #t))
+  (let retry ((n 0))
+    (guard (e (#t (if (fx<? n 40)
+                      (begin (sleep (make-time 'time-duration 50000000 0)) (retry (fx+ n 1)))
+                      (begin (printf "  FAIL detail: collect raised ~a (~a attempts)\n"
+                                     (condition-message e) (fx+ n 1))
+                             #f))))
+      (collect (collect-maximum-generation))
+      #t)))
 (ok "3. a full collect succeeded while the poller was blocked (wait is collect-safe)"
     collect-ok)
 (ok "3. the parked fiber survived the collection" (eq? (jolt-fiber-state fc) 'parked))
@@ -194,7 +213,7 @@
 ;; --- 4. 8 fibers, one carrier: all park at once, all round-trip ---------------
 (printf "\n== 4. 8 fibers, one carrier, all parked simultaneously, all round-trip ==\n")
 (define r8-n 8)
-(ev "(def r8-ss4 (java.net.ServerSocket. 0))")
+(ev "(def r8-ss4 (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress)))")
 (ev "(def r8-port4 (.getLocalPort r8-ss4))")
 (ev "(def r8-clients (atom []))")
 (ev "(dotimes [i 8] (swap! r8-clients conj (java.net.Socket. \"127.0.0.1\" r8-port4)))")
@@ -230,7 +249,7 @@
 
 ;; --- 5. accept parks too -------------------------------------------------------
 (printf "\n== 5. a fiber blocked in accept parks and resumes on a connection ==\n")
-(ev "(def r8-ss5 (java.net.ServerSocket. 0))")
+(ev "(def r8-ss5 (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress)))")
 (ev "(def r8-port5 (.getLocalPort r8-ss5))")
 (define accept-thunk
   (ev "(fn [] (let [s (.accept r8-ss5)] (if (.isConnected s) :accepted :no)))"))
@@ -247,7 +266,7 @@
 ;; --- 6. jolt.socket off a fiber is unchanged ----------------------------------
 (printf "\n== 6. existing socket behaviour off a fiber is untouched ==\n")
 (define r6 (ev "
-(let [ss (java.net.ServerSocket. 0)
+(let [ss (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress))
       port (.getLocalPort ss)
       c (java.net.Socket. \"127.0.0.1\" port)
       s (.accept ss)
@@ -268,6 +287,129 @@
 (ok "6. both sides connected" (and (eq? (jv-nth r6 2) #t) (eq? (jv-nth r6 3) #t)))
 (ok "6. close marks the sockets closed"
     (jolt=2 (jv-nth r6 4) (jolt-vector #t #t #t)))
+
+;; --- 7. a timed wait that ends early drops its deadline -------------------------
+;; A fiber's timed wait arms the shared timer; one that ends before the deadline
+;; must take that entry back out. Left behind, it pins the fiber (through the
+;; timer's thunk) until the deadline, so a server with a long SO_TIMEOUT held
+;; one dead fiber per parked read for the whole timeout (jolt-lang/jolt#1191
+;; follow-up). Counted directly on the heap: every wait below parks for real
+;; and is answered long before its hour-long deadline.
+(printf "\n== 7. timed fiber waits answered early leave no timer behind ==\n")
+(define (pending-timers) (jolt-with-mutex timeout-mu (timeout-pending-count)))
+(define base-timers (pending-timers))
+(ev "(def t7-ss (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress)))")
+(ev "(def t7-client (java.net.Socket. \"127.0.0.1\" (.getLocalPort t7-ss)))")
+(ev "(def t7-srv (.accept t7-ss))")
+(ev "(.setSoTimeout t7-client 3600000)")
+(define t7-read (ev "(fn [] (.read (.getInputStream t7-client)))"))
+(define t7-write (ev "(fn [] (.write (.getOutputStream t7-srv) 7))"))
+(define t7-reads
+  (let loop ((i 0) (acc '()))
+    (if (= i 20)
+        (reverse acc)
+        (let ((f (sa-fiber-spawn t7-read)))
+          (wait-until (lambda () (eq? (jolt-fiber-state f) 'parked)) 15.0 "7. timed read parked")
+          (t7-write)
+          (wait-until (lambda () (eq? (jolt-fiber-state f) 'done)) 15.0 "7. timed read resumed")
+          (loop (+ i 1) (cons (jolt-fiber-result f) acc))))))
+(ok "7a. every timed read got its byte" (for-all (lambda (r) (eqv? r 7)) t7-reads))
+(ok "7b. and no read left its deadline pending" (= base-timers (pending-timers)))
+(ev "(do (.close t7-client) (.close t7-srv) (.close t7-ss))")
+;; the same seam under a timed deref, which parks through jolt-cv-wait
+(ev "(def t7-p (promise))")
+(define t7-deref (sa-fiber-spawn (ev "(fn [] (deref t7-p 3600000 :timed-out))")))
+(wait-until (lambda () (eq? (jolt-fiber-state t7-deref) 'parked)) 15.0 "7. timed deref parked")
+(ev "(deliver t7-p :delivered)")
+(wait-until (lambda () (eq? (jolt-fiber-state t7-deref) 'done)) 15.0 "7. timed deref resumed")
+(ok "7c. the timed deref got the value"
+    (eq? (jolt-fiber-result t7-deref) (keyword #f "delivered")))
+(ok "7d. and left no deadline pending" (= base-timers (pending-timers)))
+
+;; --- 8. a raise the wait survives keeps its deadline -----------------------------
+;; The timed wait drops its deadline when a raise passes through it. A raise
+;; that a handler further out RESUMES does not end the wait, so the deadline has
+;; to come back, or the fiber parks with nothing left to wake it at the deadline.
+(printf "\n== 8. a resumed raise inside a timed fiber wait keeps its deadline ==\n")
+(define t8-mu (make-mutex))
+(define t8-cv (jolt-make-cv))
+(define t8-raised? #f)
+(define t8
+  (sa-fiber-spawn
+    (lambda ()
+      (with-exception-handler
+        (lambda (c) 'resumed)
+        (lambda ()
+          (jolt-cv-wait t8-mu t8-cv (+ (mono-millis) 200)
+            (lambda (timed-out?)
+              (unless t8-raised?
+                (set! t8-raised? #t)
+                (raise-continuable 'passing-through))
+              (if timed-out? 'timed-out jolt-cv-again))))))))
+(wait-until (lambda () (eq? (jolt-fiber-state t8) 'done)) 15.0 "8. resumed wait still timed out")
+(ok "8a. the wait answered at its deadline" (eq? (jolt-fiber-result t8) 'timed-out))
+(ok "8b. and left no deadline pending" (= base-timers (pending-timers)))
+
+;; --- 9. a condition keeps its own waiters (#1311) -------------------------------
+;; A jolt-cv holds the fibers parked on it and a count of the threads blocked on
+;; it, so a wake takes no lock but the waiters' mu and skips the broadcast when no
+;; thread waits. Neither kind of waiter may be lost to that, a wake must leave
+;; another condition's fibers where they are, and both records must drain.
+(printf "\n== 9. a condition keeps its own waiters ==\n")
+(define t9-mu (make-mutex))
+(define t9-cv (jolt-make-cv))
+(define t9-other (jolt-make-cv))
+(define t9-ready? #f)
+(define t9
+  (sa-fiber-spawn
+    (lambda ()
+      (jolt-cv-wait t9-mu t9-cv #f
+        (lambda (_) (if t9-ready? 'woken jolt-cv-again))))))
+(wait-until (lambda () (eq? (jolt-fiber-state t9) 'parked)) 15.0 "9. fiber parked on the condition")
+(ok "9a. the parked fiber is listed on its condition"
+    (jolt-with-mutex t9-mu (equal? (jolt-cv-fibers t9-cv) (list t9))))
+(jolt-with-mutex t9-mu (jolt-cv-wake! t9-other))
+(ok "9b. a wake on another condition leaves it parked"
+    (and (eq? (jolt-fiber-state t9) 'parked)
+         (jolt-with-mutex t9-mu (equal? (jolt-cv-fibers t9-cv) (list t9)))))
+(jolt-with-mutex t9-mu (set! t9-ready? #t) (jolt-cv-wake! t9-cv))
+(wait-until (lambda () (eq? (jolt-fiber-state t9) 'done)) 15.0 "9. parked fiber resumed")
+(ok "9c. the wake reached the parked fiber" (eq? (jolt-fiber-result t9) 'woken))
+(ok "9d. and drained the list" (jolt-with-mutex t9-mu (null? (jolt-cv-fibers t9-cv))))
+(define t9-thread-ready? #f)
+(define t9-thread-result #f)
+(fork-thread
+  (lambda ()
+    (set! t9-thread-result
+      (jolt-cv-wait t9-mu t9-cv #f
+        (lambda (_) (if t9-thread-ready? 'thread-woken jolt-cv-again))))))
+(wait-until (lambda () (jolt-with-mutex t9-mu (fx=? 1 (jolt-cv-threads t9-cv)))) 15.0
+            "9. thread blocked on the condition")
+(jolt-with-mutex t9-mu (set! t9-thread-ready? #t) (jolt-cv-wake! t9-cv))
+(wait-until (lambda () t9-thread-result) 15.0 "9. blocked thread woken")
+(ok "9e. the wake reached the blocked thread" (eq? t9-thread-result 'thread-woken))
+(ok "9f. and its count came back to zero" (jolt-with-mutex t9-mu (fx=? 0 (jolt-cv-threads t9-cv))))
+;; jolt-pause-ms parks a fiber on a private condition of its own; that one has to
+;; be a jolt-cv too, or every fiber pause (Process.waitFor's poll) raised.
+(define t9-pause (sa-fiber-spawn (lambda () (jolt-pause-ms 5) 'paused)))
+(wait-until (lambda () (eq? (jolt-fiber-state t9-pause) 'done)) 15.0 "9. pausing fiber finished")
+(ok "9g. a fiber pause parks and comes back" (eq? (jolt-fiber-result t9-pause) 'paused))
+
+;; An interrupt ends a fiber's park without a wake, so the wake that would have
+;; drained the fiber from its condition never comes: the wait has to take itself
+;; off, or the condition holds the dead wait's continuation until its next wake.
+(define t9-never (jolt-make-cv))
+(define t9-int
+  (sa-fiber-spawn
+    (lambda ()
+      (guard (e (#t 'interrupted))
+        (jolt-cv-wait t9-mu t9-never #f (lambda (_) jolt-cv-again))))))
+(wait-until (lambda () (eq? (jolt-fiber-state t9-int) 'parked)) 15.0 "9. fiber parked to be interrupted")
+(jolt-fiber-interrupt! t9-int 'stop)
+(wait-until (lambda () (eq? (jolt-fiber-state t9-int) 'done)) 15.0 "9. interrupted fiber finished")
+(ok "9h. the interrupt ended the wait" (eq? (jolt-fiber-result t9-int) 'interrupted))
+(ok "9i. and took the fiber off its condition"
+    (jolt-with-mutex t9-mu (null? (jolt-cv-fibers t9-never))))
 
 (printf "\nfibers-io: ~a checks, ~a failures\n" total fails)
 (exit (if (zero? fails) 0 1))

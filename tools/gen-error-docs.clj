@@ -19,7 +19,8 @@
   {"read"    "Reader"
    "analyze" "Analysis"
    "runtime" "Runtime"
-   "ffi"     "Foreign interface"})
+   "ffi"     "Foreign interface"
+   "native"  "Native regions"})
 
 (def ^:private phase-blurbs
   {"read"    "Raised while reading source text into forms, before anything is compiled."
@@ -27,7 +28,10 @@
    "runtime" "Raised while a program runs."
    "ffi"     "Raised while checking a jolt.ffi layout, type or signature. These are
 compile-time like the analysis errors, but concern a foreign type description
-rather than Clojure itself."})
+rather than Clojure itself."
+   "native"  "Raised while compiling a jolt.native region, defnative helper or defextern
+to C. These are compile-time too, and are reported in the REPL as soon as the form
+is evaluated."})
 
 (defn render []
   (let [kinds (read-string (slurp registry-path))
@@ -49,6 +53,21 @@ rather than Clojure itself."})
     (println "— kind, position, the offending token and the surrounding source —")
     (println "for editors and other tooling.")
     (println)
+    (println "The diagnostic's `ex-data` also carries the reference's spelling of its")
+    (println "phase and position — `:clojure.error/phase` (`:read-source`,")
+    (println "`:compile-syntax-check`, or for what a macro's own run raised")
+    (println "`:macro-syntax-check` / `:macroexpansion` with `:clojure.error/symbol`")
+    (println "naming the macro), `:clojure.error/line`, `:clojure.error/column` and")
+    (println "`:clojure.error/source` (the file, when there is one) — and `Throwable->map`")
+    (println "lifts the phase to a top-level `:phase`, so `clojure.main/ex-triage` and")
+    (println "everything built on it (REPL `:caught` hooks, test runners, editor")
+    (println "middleware) reads a Jolt error the way it reads a JVM one. What a macro's")
+    (println "own run threw is the diagnostic's `ex-cause`, so its class survives to the")
+    (println "triage. The `:read-source` phase belongs to whoever read the source: the")
+    (println "loader, `load-string`, `-e` and `clojure.main/repl` file a read error under")
+    (println "it; a program's own `read-string` raises the same positioned diagnostic")
+    (println "with no phase, an execution error of that program, as on the JVM.")
+    (println)
     (println "This page is generated from")
     (println "[`test/conformance/error-kinds.edn`](https://github.com/jolt-lang/jolt/blob/main/test/conformance/error-kinds.edn),")
     (println "which the build gates against the compiler's actual raise sites.")
@@ -57,7 +76,7 @@ rather than Clojure itself."})
     ;; how six ffi/ kinds were silently dropped from this page — the same way a
     ;; hardcoded namespace list once made `make errorkinds` blind to them. Known
     ;; phases lead, in pipeline order; anything else follows rather than vanishes.
-    (doseq [phase (let [known ["read" "analyze" "ffi" "runtime"]
+    (doseq [phase (let [known ["read" "analyze" "ffi" "native" "runtime"]
                         present (set (keys by-phase))]
                     (concat (filter present known)
                             (sort (remove (set known) present))))

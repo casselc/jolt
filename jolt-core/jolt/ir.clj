@@ -26,8 +26,8 @@
 
 ;; A qualified static reference to a host class member, `Class/member` (e.g.
 ;; Math/sqrt, Long/MAX_VALUE, System/getenv). A leaf node carrying the class and
-;; member names. The Chez back end lowers a value ref to host-static-ref and a
-;; call head to host-static-call (host-static.ss).
+;; member names. The Chez back end lowers them to host-static-ref / -call, or to
+;; a cached site (host-static-ref-site / -proc-site) under a const pool.
 (defn host-static [class member] {:op :host-static :class class :member member})
 
 ;; A host constructor, `(Class. args*)` / `(new Class args*)`. Carries the class
@@ -62,6 +62,37 @@
 (defn vector-node [items] {:op :vector :items items})
 (defn map-node [pairs] {:op :map :pairs pairs})
 (defn set-node [items] {:op :set :items items})
+
+(defn distinct-const-keys?
+  "Can these literal keys (or set elements) skip the runtime duplicate check?
+  Even an all-constant list can have duplicates after constant folding."
+  [ks]
+  (or (empty? (rest ks))
+      (and (every? (fn [k] (= :const (:op k))) ks)
+           (apply distinct? (map :val ks)))))
+
+(defn const-coll-node?
+  "Is the entire literal constant? For eager construction every nested map
+  and set must also be able to skip its duplicate check."
+  ([n] (const-coll-node? n false))
+  ([n eager?]
+   (and (map? n)
+        (case (:op n)
+          (:const :quote :regex) true
+          (:vector :set)
+          (and (or (not eager?) (= :vector (:op n)) (distinct-const-keys? (:items n)))
+               (every? #(const-coll-node? % eager?) (:items n)))
+          :map
+          (and (or (not eager?) (distinct-const-keys? (map first (:pairs n))))
+               (every? #(and (const-coll-node? (first %) eager?)
+                             (const-coll-node? (second %) eager?)) (:pairs n)))
+          false))))
+
+(defn eager-const-coll-node?
+  "Can the entire literal be built once, ahead of its call site? Unlike
+  const-coll-node?, no nested map or set may need a runtime duplicate check."
+  [n]
+  (const-coll-node? n true))
 
 (defn quote-node [form] {:op :quote :form form})
 (defn throw-node [expr] {:op :throw :expr expr})
@@ -134,6 +165,7 @@
 ;; :invoke       :fn :args                        :fn :args
 ;; :def          :ns :name                        :init? :meta-expr?   (init absent = declare)
 ;; :let          :bindings :body                  binding inits, :body
+;; :let-values   :names :init :body               multiple-value :init, :body
 ;; :loop         :bindings :body                  binding inits, :body
 ;; :recur        :args                            :args
 ;; :fn           :arities                          each arity :body
@@ -149,13 +181,27 @@
 ;; :set-field    :obj :field :val                 :obj :val
 ;; :defmacro     :ns :name :fn                     :fn
 ;; :ffi-layout   :layout                           —
-;; :ffi-fn       :csym :argtypes :rettype         —
+;; :ffi-fn       :csym :argtypes :rettype         —   (:pointer-call: csym nil,
+;;                                                     the C fn pointer is arg 0)
 ;; :ffi-callable :fn :argtypes :rettype           :fn
+;; :native-region :sym :src :kinds :result :mode  :args :raise
+;;                (a jolt.native region call site)
 ;; :regex        :source                          —
 ;; :inst         :source                          —
 ;; :uuid         :source                          —
 ;; :bigdec       :source                          —
 ;; :the-ns       :name                            —
+;; :load-time-value :expr                          —  (:expr is evaluated once at
+;;                                                     load, outside any pass)
+;; :inline-guard :fn :ns :name :token             :fn  (a guarded splice's test:
+;;                                                     the fn read off the var is
+;;                                                     the root :token stamped)
+;; :proto-guard  :fn :recv :ns :name :proto :method :desc :k
+;;                                                :fn :recv  (a specialized
+;;                                                     protocol site's test, #1861:
+;;                                                     the var holds the protocol
+;;                                                     fn, :recv's type is :desc and
+;;                                                     its impl is :k)
 ;;
 ;;  * the positions map-ir-children / reduce-ir-children recurse. A `?` marks an
 ;;    optional position recursed only when present.
@@ -175,10 +221,13 @@
 ;;   :num-kind :num-read     numeric pass (jolt.passes.numeric) — an :invoke's
 ;;                           proven :double/:long arithmetic kind, and a field
 ;;                           read's numeric kind.
+;;   :boxed-map-read         scalarized map read with the source lookup's boxed
+;;                           arithmetic semantics (inline -> numeric).
 ;;   :fl-aget :fl-aset       an aget/aset over a ^doubles array, lowered to the
 ;;   :v-aget :v-aset         unboxed flvector path / to the direct backing path for
-;;   :b-aset                 the other array kinds / to the byte store, which owns
-;;                           the signed-8-bit narrowing (jolt.passes.numeric).
+;;   :b-aset :v-alength      the other array kinds / to the byte store, which owns
+;;   :v-aclone               the signed-8-bit narrowing / a hinted alength / a
+;;                           hinted aclone (jolt.passes.numeric).
 ;;   :prim-op                a clojure.core call lowered to a Chez primitive over
 ;;                           operands the collection lattice proved
 ;;                           (jolt.passes.types str-prim-op).
@@ -189,9 +238,29 @@
 ;;                           hint (analyzer) or by inference (jolt.passes.types).
 ;;                           Drives the direct interop emit, and is what the
 ;;                           call's own answer type is read off.
+;;   :target-class           a :host-call receiver's class as the JVM compiler
+;;                           would know it (analyzer, hints.clj node-jclass): the
+;;                           back end casts the arguments of such a resolved call
+;;                           the way the JVM's checkcast does.
+;;   :arg-casts              the parameter classes of the one method such a call
+;;                           resolves to (the runtime's signature table), which
+;;                           the back end casts or unboxes each argument to.
 ;;   :devirt-type :devirt-*  a monomorphic protocol call's resolved impl (backend).
-;;   :num-ret                a ^double/^long declared return, on a :var node.
+;;   :num-ret                a ^double/^long declared return, on a :var node
+;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM
+;;                           types a call primitive (jolt.passes.numeric)
+;;                           (:float for a jolt.ffi :float result).
+;;   :div-prim               per-step flags on a (/ ...) :invoke: a true step has a
+;;                           primitive double/float operand (jolt-div2-prim).
+;;   :num-ret-guard          :double/:float on an :invoke typed from its var's
+;;                           :num-ret: the back end checks what the call answered.
 ;;   :phints :nhints         per-arity ^Record / ^double param hints (analyzer).
+;;                           :phints are PROVEN record types (defrecord's `this`).
+;;   :uphints                per-arity ^Record hints the program wrote: declared,
+;;                           not proven. guard-declared-records (jolt.passes.types)
+;;                           replaces them with a type test around the body.
+;;   :rec-guard              on that test's :invoke: [[local ctor-key] ...], what
+;;                           its then-branch proves (if-narrow).
 ;;   :dead-hints             per-arity params carrying a primitive tag jolt acts
 ;;                           on nowhere. Read ONLY by the JOLT_CHECK lint
 ;;                           (jolt.passes.types report-dead-hints!); nothing in
@@ -219,11 +288,14 @@
 ;;                           generated quoted join-point literal; recomputed
 ;;                           effect evidence uses it to prove optimization did
 ;;                           not erase instrumentation.
+;;   :dcast                  :double or :long on a :local that reads a
+;;                           ^double/^long-hinted let/loop binding (analyzer);
+;;                           the numeric pass casts its arithmetic uses.
 (def node-ops
   #{:const :local :var :the-var :host :host-static :host-new :if :do :invoke :def
-    :let :loop :recur :fn :vector :map :set :quote :throw :coerce :try :host-call
+    :let :let-values :loop :recur :fn :vector :map :set :quote :throw :coerce :try :host-call
     :set-var :set-field :defmacro :ffi-layout :ffi-fn :ffi-callable :regex :inst :uuid :bigdec
-    :the-ns})
+    :the-ns :load-time-value :inline-guard :proto-guard :native-region})
 
 ;; op -> the keys a node of that op must carry. Optional keys (:init, annotations)
 ;; are not listed. Kept conservative for the leaf/host ops so a shape change
@@ -232,7 +304,8 @@
   {:const [:val] :local [:name] :var [:ns :name] :the-var [:ns :name]
    :host [:name] :host-static [:class :member] :host-new [:class :args]
    :if [:test :then :else] :do [:statements :ret] :invoke [:fn :args]
-   :def [:ns :name] :let [:bindings :body] :loop [:bindings :body] :recur [:args]
+   :def [:ns :name] :let [:bindings :body] :let-values [:names :init :body]
+   :loop [:bindings :body] :recur [:args]
    :fn [:arities] :vector [:items] :map [:pairs] :set [:items] :quote [:form]
    :throw [:expr] :coerce [:kind :expr] :try [:body]
    :host-call [:target :method :args] :set-var [:the-var :val]
@@ -240,7 +313,9 @@
    :ffi-layout [:layout]
    :ffi-fn [:csym :argtypes :rettype] :ffi-callable [:fn :argtypes :rettype]
    :regex [:source] :inst [:source] :uuid [:source] :bigdec [:source]
-   :the-ns [:name]})
+   :the-ns [:name] :load-time-value [:expr] :inline-guard [:fn :ns :name :token]
+   :proto-guard [:fn :recv :ns :name :proto :method :desc :k]
+   :native-region [:sym :src :kinds :result :mode :args :raise]})
 
 ;; Problems with THIS node's shape (not its children): an unknown or missing :op,
 ;; or a missing required key. Returns a seq of message strings (empty when valid).
@@ -269,55 +344,106 @@
 ;; child nodes pass through unchanged, so walks built on this are TOTAL over the
 ;; op set (an unknown op recurses nowhere rather than being silently dropped).
 ;;
+;; A child f hands back unchanged (identical?) is kept, and a node whose every
+;; child is kept is returned AS IS instead of freshly assoc'd — so a pass that
+;; rewrites one call site leaves the rest of the tree shared with its input. That
+;; is what turns the per-form walks (const-fold, inline, flatten-lets,
+;; scalar-replace, numeric annotate) from a full-tree copy each into work
+;; proportional to the subtree they actually change: on kmet's build they are
+;; ~10s of `emit: run-passes`, nearly all of it allocation of rebuilt nodes.
+;; Sharing is sound because IR values are immutable and every consumer compares
+;; by value; the identity-keyed backend caches (hoisted literals, quote sharing)
+;; key on the user's literal OBJECTS, which sharing does not clone or merge.
+;;
 ;; Uses cond/=/get only — same constructs as the passes that consume it, so it
 ;; loads at the same compiler tier with no new macro dependency.
+(defn- assoc-ir [node kvs]
+  (let [n (count kvs)]
+    (loop [i 0 out nil]
+      (if (>= i n)
+        (if (nil? out) node out)
+        (let [k (nth kvs i) v (nth kvs (+ i 1))]
+          (if (nil? out)
+            (if (identical? (get node k) v)
+              (recur (+ i 2) nil)
+              (recur (+ i 2) (assoc node k v)))
+            (recur (+ i 2) (assoc out k v))))))))
+
+(defn- mapv-ir [f coll]
+  (let [n (count coll)]
+    (loop [i 0 out nil]
+      (if (>= i n)
+        (if (nil? out) coll out)
+        (let [c (f (nth coll i))]
+          (cond
+            (some? out) (recur (inc i) (conj out c))
+            (identical? c (nth coll i)) (recur (inc i) nil)
+            ;; first changed element: rebuild the resulting vector with the
+            ;; prefix already walked (f is still called once per element).
+            :else (recur (inc i)
+                         (loop [j 0 v []]
+                           (if (= j i) (conj v c) (recur (inc j) (conj v (nth coll j))))))))))))
+
+;; Each op's child NODE positions, in traversal order, as [key shape] pairs. The
+;; order is the order f sees the children, which a side-effecting walk observes.
+;;   :node      one child node
+;;   :opt       one child node, visited only when PRESENT: :init and :meta-expr
+;;              on a :def, :catch-body and :finally on a :try. Assoc'ing them
+;;              nil-when-absent would turn the node into a phm (jolt's
+;;              nil-valued-key representation) and force backend densification —
+;;              so we preserve the node's shape and never introduce a nil key.
+;;   :nodes     a vector of child nodes (:args/:items/:statements)
+;;   :pairs     a :map node's [k v] pairs, both halves nodes
+;;   :bindings  [name init] pairs; only the init is a node
+;;   :arities   a :fn's arities; each arity's :body is the node
+;; :const :local :var :host :host-static :the-var :quote — no child nodes, so no
+;; entry.
+(def ^:private ir-child-layout
+  {:if [[:test :node] [:then :node] [:else :node]]
+   :do [[:statements :nodes] [:ret :node]]
+   :throw [[:expr :node]]
+   :coerce [[:expr :node]]
+   :set-var [[:val :node]]
+   :set-field [[:obj :node] [:val :node]]
+   :defmacro [[:fn :node]]
+   :ffi-callable [[:fn :node]]
+   :native-region [[:args :nodes] [:raise :node]]
+   :inline-guard [[:fn :node]]
+   :proto-guard [[:fn :node] [:recv :node]]
+   :invoke [[:fn :node] [:args :nodes]]
+   :vector [[:items :nodes]]
+   :set [[:items :nodes]]
+   :map [[:pairs :pairs]]
+   :let [[:bindings :bindings] [:body :node]]
+   :let-values [[:init :node] [:body :node]]
+   :loop [[:bindings :bindings] [:body :node]]
+   :recur [[:args :nodes]]
+   :fn [[:arities :arities]]
+   :def [[:init :opt] [:meta-expr :opt]]
+   :host-call [[:target :node] [:args :nodes]]
+   :host-new [[:args :nodes]]
+   :try [[:body :node] [:catch-body :opt] [:finally :opt]]})
+
+;; f over one child position of the given shape (see ir-child-layout).
+(defn- map-ir-child [f shape v]
+  (cond
+    (= shape :nodes) (mapv-ir f v)
+    (= shape :pairs) (mapv-ir (fn [pr] [(f (nth pr 0)) (f (nth pr 1))]) v)
+    (= shape :bindings) (mapv-ir (fn [b] [(nth b 0) (f (nth b 1))]) v)
+    (= shape :arities) (mapv-ir (fn [a] (assoc-ir a [:body (f (get a :body))])) v)
+    :else (f v)))
+
 (defn map-ir-children [f node]
-  (let [op (get node :op)]
-    (cond
-      (= op :if)     (assoc node :test (f (get node :test))
-                                 :then (f (get node :then))
-                                 :else (f (get node :else)))
-      (= op :do)     (assoc node :statements (mapv f (get node :statements))
-                                 :ret (f (get node :ret)))
-      (= op :throw)  (assoc node :expr (f (get node :expr)))
-      (= op :coerce) (assoc node :expr (f (get node :expr)))
-      (= op :set-var) (assoc node :val (f (get node :val)))
-      (= op :set-field) (assoc node :obj (f (get node :obj)) :val (f (get node :val)))
-      (= op :defmacro) (assoc node :fn (f (get node :fn)))
-      (= op :ffi-callable) (assoc node :fn (f (get node :fn)))
-      (= op :invoke) (assoc node :fn (f (get node :fn))
-                                 :args (mapv f (get node :args)))
-      (= op :vector) (assoc node :items (mapv f (get node :items)))
-      (= op :set)    (assoc node :items (mapv f (get node :items)))
-      (= op :map)    (assoc node :pairs (mapv (fn [pr] [(f (nth pr 0)) (f (nth pr 1))])
-                                              (get node :pairs)))
-      (= op :let)    (assoc node :bindings (mapv (fn [b] [(nth b 0) (f (nth b 1))])
-                                                 (get node :bindings))
-                                 :body (f (get node :body)))
-      (= op :loop)   (assoc node :bindings (mapv (fn [b] [(nth b 0) (f (nth b 1))])
-                                                 (get node :bindings))
-                                 :body (f (get node :body)))
-      (= op :recur)  (assoc node :args (mapv f (get node :args)))
-      (= op :fn)     (assoc node :arities (mapv (fn [a] (assoc a :body (f (get a :body))))
-                                                (get node :arities)))
-      (= op :def)    (let [n (if (get node :init) (assoc node :init (f (get node :init))) node)]
-                       (if (get node :meta-expr)
-                         (assoc n :meta-expr (f (get node :meta-expr)))
-                         n))
-      (= op :host-call) (assoc node :target (f (get node :target))
-                                    :args (mapv f (get node :args)))
-      (= op :host-new) (assoc node :args (mapv f (get node :args)))
-      ;; :catch-body / :finally are optional; recurse them only when PRESENT.
-      ;; Assoc'ing them nil-when-absent would turn the node into a phm (jolt's
-      ;; nil-valued-key representation) and force backend densification — so we
-      ;; preserve the node's shape and never introduce a nil key.
-      (= op :try)
-      (let [n (assoc node :body (f (get node :body)))
-            n (if (get node :catch-body) (assoc n :catch-body (f (get node :catch-body))) n)
-            n (if (get node :finally) (assoc n :finally (f (get node :finally))) n)]
-        n)
-      ;; :const :local :var :host :host-static :the-var :quote — no child nodes
-      :else node)))
+  (let [layout (get ir-child-layout (get node :op))]
+    (if (nil? layout)
+      node
+      (loop [i 0 kvs []]
+        (if (>= i (count layout))
+          (assoc-ir node kvs)
+          (let [slot (nth layout i) k (nth slot 0) shape (nth slot 1) v (get node k)]
+            (if (and (= shape :opt) (not v))
+              (recur (inc i) kvs)
+              (recur (inc i) (conj kvs k (map-ir-child f shape v))))))))))
 
 ;; The read-only companion to map-ir-children: fold f over node's child IR nodes,
 ;; left to right, threading acc — same single-sourced child layout, so a read-only
@@ -325,36 +451,84 @@
 ;; unknown op, or a leaf, folds over no children and returns acc unchanged). Skips
 ;; the same non-node positions map-ir-children does (binding NAMES, fn :params/
 ;; :rest, :op/:ns/:name/:val). f is (acc child) -> acc.
+(defn- reduce-ir-child [f acc shape v]
+  (cond
+    (= shape :nodes) (reduce f acc v)
+    (= shape :pairs) (reduce (fn [a pr] (f (f a (nth pr 0)) (nth pr 1))) acc v)
+    (= shape :bindings) (reduce (fn [a b] (f a (nth b 1))) acc v)
+    (= shape :arities) (reduce (fn [a ar] (f a (get ar :body))) acc v)
+    :else (f acc v)))
+
+;; leaves and any op with no child nodes have no layout and fold to acc
 (defn reduce-ir-children [f acc node]
-  (let [op (get node :op)]
-    (cond
-      (= op :if) (f (f (f acc (get node :test)) (get node :then)) (get node :else))
-      (= op :do) (f (reduce f acc (get node :statements)) (get node :ret))
-      (= op :throw) (f acc (get node :expr))
-      (= op :coerce) (f acc (get node :expr))
-      (= op :set-var) (f acc (get node :val))
-      (= op :set-field) (f (f acc (get node :obj)) (get node :val))
-      (= op :defmacro) (f acc (get node :fn))
-      (= op :ffi-callable) (f acc (get node :fn))
-      (= op :invoke) (reduce f (f acc (get node :fn)) (get node :args))
-      (= op :vector) (reduce f acc (get node :items))
-      (= op :set) (reduce f acc (get node :items))
-      (= op :map) (reduce (fn [a pr] (f (f a (nth pr 0)) (nth pr 1))) acc (get node :pairs))
-      (= op :let) (f (reduce (fn [a b] (f a (nth b 1))) acc (get node :bindings)) (get node :body))
-      (= op :loop) (f (reduce (fn [a b] (f a (nth b 1))) acc (get node :bindings)) (get node :body))
-      (= op :recur) (reduce f acc (get node :args))
-      (= op :fn) (reduce (fn [a ar] (f a (get ar :body))) acc (get node :arities))
-      (= op :def) (let [a (if (get node :init) (f acc (get node :init)) acc)]
-                    (if (get node :meta-expr) (f a (get node :meta-expr)) a))
-      (= op :host-call) (reduce f (f acc (get node :target)) (get node :args))
-      (= op :host-new) (reduce f acc (get node :args))
-      (= op :try)
-      (let [a (f acc (get node :body))
-            a (if (get node :catch-body) (f a (get node :catch-body)) a)
-            a (if (get node :finally) (f a (get node :finally)) a)]
-        a)
-      ;; leaves and any op with no child nodes
-      :else acc)))
+  (let [layout (get ir-child-layout (get node :op))]
+    (loop [i 0 acc acc]
+      (if (>= i (count layout))
+        acc
+        (let [slot (nth layout i) shape (nth slot 1) v (get node (nth slot 0))]
+          (recur (inc i)
+                 (if (and (= shape :opt) (not v))
+                   acc
+                   (reduce-ir-child f acc shape v))))))))
+
+(defn reduce-ir-children-with-path
+  "Fold f (acc child path) over the same children as reduce-ir-children.
+  A path consists of map keys and vector indices relative to the walk root."
+  [f acc node path]
+  (reduce
+    (fn [a [k shape]]
+      (let [v (get node k)
+            p (conj path k)]
+        (case shape
+          :opt (if v (f a v p) a)
+          :nodes (reduce-kv (fn [a i child] (f a child (conj p i))) a v)
+          :pairs (reduce-kv (fn [a i [left right]]
+                              (f (f a left (conj p i 0)) right (conj p i 1)))
+                            a v)
+          :bindings (reduce-kv (fn [a i b] (f a (nth b 1) (conj p i 1))) a v)
+          :arities (reduce-kv (fn [a i ar] (f a (:body ar) (conj p i :body))) a v)
+          (f a v p))))
+    acc (get ir-child-layout (:op node))))
+
+;; The scope rule of a binding form, in one place. let* and loop bind in
+;; sequence: an init sees only the binders before it. A :letrec let (letfn) does
+;; not: every init sees every binder, so a sibling's name inside an init is the
+;; sibling, never an outer binding of the same name. A pass that threads a scope
+;; through a let's bindings goes through here, so none of them can read a letfn
+;; sibling as what an outer local of its name held (or rename it as that local).
+;;
+;; rename: (fn [name] name'), the name the binder has from now on.
+;; bind:   (fn [scope name name' fact] scope'), brings it into scope; fact is
+;;         what visit learned about its value, nil when not known yet.
+;; visit:  (fn [scope init] [init' fact]), one init in the scope it sees.
+;;
+;; A :letrec let binds every name with no fact before the first init, then
+;; re-binds each with its fact once visited. Answers [scope' bindings' facts].
+(defn letrec? [node] (boolean (get node :letrec)))
+
+(defn thread-bindings [node scope rename bind visit]
+  (let [binds (get node :bindings)
+        n (count binds)
+        names (mapv (fn [b] (rename (nth b 0))) binds)
+        scope0 (if (letrec? node)
+                 (loop [i 0 s scope]
+                   (if (< i n) (recur (inc i) (bind s (nth (nth binds i) 0) (nth names i) nil)) s))
+                 scope)]
+    (loop [i 0 s scope0 out [] facts []]
+      (if (< i n)
+        (let [b (nth binds i)
+              r (visit s (nth b 1))]
+          (recur (inc i)
+                 (bind s (nth b 0) (nth names i) (nth r 1))
+                 (conj out [(nth names i) (nth r 0)])
+                 (conj facts (nth r 1))))
+        [s out facts]))))
+
+;; Hoisting a let init's bindings into the enclosing let (flatten-lets) is only
+;; sound for a plain let: a :letrec one's fns read each other, and in the
+;; enclosing let* the first would read its sibling before it was bound (#1808).
+(defn hoistable-let? [init]
+  (and (= :let (get init :op)) (not (letrec? init))))
 
 ;; All schema problems in the tree rooted at node, via reduce-ir-children (so an
 ;; unknown op — which recurses over no children — is still reported for itself).

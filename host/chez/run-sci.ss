@@ -1,7 +1,7 @@
 ;; run-sci.ss — SCI conformance: load borkdude/sci's own source (vendor/sci) through
 ;; jolt and require its forms to compile+eval. A real-world Clojure-compatibility
 ;; stress test. Floor-gated like the corpus: a regression below the floor (or the
-;; count today, 412/424) fails. Raise the floor as host gaps close.
+;; count today, 411/434) fails. Raise the floor as host gaps close.
 ;;
 ;; The tail is this gate's own load-order, not a host gap. load-order below is a
 ;; CURATED SUBSET in a fixed sequence, so a reference across it can land before its
@@ -18,8 +18,39 @@
 ;; four forms moved from silently-latent to counted. Nothing about SCI or jolt
 ;; changed with them — the same four could never have run.
 ;;
+;; 412 -> 399 (jolt-d1ip) is the same move for an ALIAS: `types/foo` in
+;; protocols.cljc, `i/foo` and `opts/foo` in core.cljc name an :as from an ns form
+;; whose require failed under this order, so the alias was never registered. The
+;; compiler's require pre-scan used to register it anyway, before the ns form
+;; ran, and the reference compiled to the same dead class static; without the
+;; pre-scan an unregistered lowercase alias is "No such namespace" at compile
+;; time, as on the JVM, and thirteen such forms are counted.
+;;
+;; 399/424 -> 417/434 (#1095): sci.impl.cljs and sci.impl.copy-vars joined the
+;; list, ahead of namespaces.cljc. `:refer` of a name that does not exist now
+;; throws `x does not exist`, as the JVM's refer does, so namespaces.cljc's ns
+;; form — which refers copy-core-var and friends — failed outright once they
+;; were missing, and every alias it registers went with it. Loading their
+;; namespace first is the order SCI's own requires give; the four copy-core-var
+;; forms counted above load with it.
+;;
+;; 417 -> 412 is the same move once more, for a LOADED namespace missing the var:
+;; sci.impl.parser's ns form fails here (edamame and tools.reader are not on this
+;; gate's roots), so the namespace exists with nothing in it, and core.cljc's
+;; `parser/parse-string`, `parser/reader`, `parser/get-line-number`,
+;; `parser/get-column-number` and `parser/eof` compiled to class statics that
+;; could never run. A form that runs as soon as it compiles reports "No such var"
+;; now, as on the JVM, and the five are counted.
+;;
+;; 412 -> 411 is that alias move again, for a call with NO arguments: protocols.cljc's
+;; `(store/get-ctx)` names sci.ctx-store through an :as its failed ns form never
+;; registered. A no-arg qualified call took the static-member arm, which read the
+;; alias as a class and compiled; it now checks the namespace as every other
+;; reference does, and is "No such namespace: store" at compile time, as on the
+;; JVM. One form whose only unresolvable reference was such a call is counted.
+;;
 ;;   chez --script host/chez/run-sci.ss
-;;   JOLT_SCI_FLOOR=N    override the floor (default 412)
+;;   JOLT_SCI_FLOOR=N    override the floor (default 411)
 ;;   SCI_VERBOSE=1       print each failing form's error
 (import (chezscheme))
 
@@ -93,7 +124,7 @@
     "impl/vars.cljc" "lang.cljc" "impl/utils.cljc" "ctx_store.cljc" "impl/deftype.cljc"
     "impl/records.cljc" "impl/core_protocols.cljc" "impl/hierarchies.cljc"
     "impl/destructure.cljc" "impl/doseq_macro.cljc" "impl/for_macro.cljc" "impl/fns.cljc"
-    "impl/multimethods.cljc" "impl/namespaces.cljc" "core.cljc"))
+    "impl/multimethods.cljc" "impl/cljs.cljc" "impl/copy_vars.cljc" "impl/namespaces.cljc" "core.cljc"))
 
 (define total-ok 0) (define total-fail 0)
 (for-each
@@ -104,7 +135,7 @@
   load-order)
 
 (printf "\nSCI load: ~a/~a forms ok (~a fail)\n" total-ok (+ total-ok total-fail) total-fail)
-(define floor (let ((s (getenv "JOLT_SCI_FLOOR"))) (if s (string->number s) 412)))
+(define floor (let ((s (getenv "JOLT_SCI_FLOOR"))) (if s (string->number s) 411)))
 (when (< total-ok floor)
   (printf "REGRESSION: ~a forms loaded < floor ~a\n" total-ok floor))
 (flush-output-port)

@@ -24,13 +24,32 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # nixpkgs' Chez with jolt's kernel patches (host/chez/chez-patches, in
+      # name order, as ci/apply-chez-patches.sh applies them for the release
+      # builds). Without them a Nix-built jolt keeps stock Chez's placement of
+      # foreign-call arguments past the registers, which upstream has fixed
+      # but not released, and pays the stock price for collect-safe calls.
+      # The patches are cut against v10.4.1, the version nixpkgs packages.
+      patchedChez =
+        pkgs:
+        pkgs.chez.overrideAttrs (old: {
+          patches =
+            (old.patches or [ ])
+            ++ map (f: ./host/chez/chez-patches + "/${f}") (
+              builtins.sort builtins.lessThan (
+                builtins.filter (f: pkgs.lib.hasSuffix ".patch" f) (
+                  builtins.attrNames (builtins.readDir ./host/chez/chez-patches)
+                )
+              )
+            );
+        });
       mkJolt =
         pkgs:
         let
+          chez = patchedChez pkgs;
           version = self.shortRev or "dev";
           runtimePath = pkgs.lib.makeBinPath [
             pkgs.git
-            pkgs.unzip
           ];
           opensslLibraryPath = pkgs.lib.makeLibraryPath [ pkgs.openssl ];
           cacertFile = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
@@ -42,7 +61,7 @@
 
           strictDeps = true;
           nativeBuildInputs = [
-            pkgs.chez
+            chez
             pkgs.makeWrapper
             pkgs.pkg-config
             pkgs.xxd
@@ -72,13 +91,16 @@
             runHook preInstall
             mkdir -p "$out/bin"
             install -m755 target/release/jolt "$out/bin/jolt"
+            mkdir -p "$out/share/doc/jolt"
+            cp LICENSE NOTICE "$out/share/doc/jolt/"
+            cp -R licenses "$out/share/doc/jolt/licenses"
             runHook postInstall
           '';
 
-          # jolt.deps invokes git and unzip; jolt.mvn-http dlopens OpenSSL at
-          # fetch time through the JOLT_OPENSSL_LIBDIR seam (its macOS built-in
-          # candidates are Homebrew paths, so no loader-path variable could
-          # cover Darwin). Pin all of them to the Nix package closure.
+          # jolt.deps invokes git (jars extract in process); jolt.mvn-http
+          # dlopens OpenSSL at fetch time through the JOLT_OPENSSL_LIBDIR seam
+          # (its macOS built-in candidates are Homebrew paths, so no loader-path
+          # variable could cover Darwin). Pin both to the Nix package closure.
           postFixup = ''
             wrapProgram "$out/bin/jolt" \
               --prefix PATH : "${runtimePath}" \
@@ -89,7 +111,16 @@
           meta = {
             description = "Clojure implementation on Chez Scheme";
             homepage = "https://jolt-lang.net";
-            license = pkgs.lib.licenses.epl20;
+            # jolt itself, plus what NOTICE lists as embedded in the binary
+            license = with pkgs.lib.licenses; [
+              epl20
+              epl10
+              asl20
+              mit
+              bsd2
+              bsd3
+              zlib
+            ];
             mainProgram = "jolt";
           };
         };
@@ -114,44 +145,49 @@
         };
       });
 
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = [
-            # Required by makeplus/makes during Makefile initialization.
-            pkgs.bash
-            pkgs.which
-            pkgs.chez
-            pkgs.stdenv.cc
-            pkgs.gnumake
-            pkgs.pkg-config
-            pkgs.xxd
+      devShells = forAllSystems (
+        pkgs:
+        let
+          chez = patchedChez pkgs;
+        in
+        {
+          default = pkgs.mkShell {
+            packages = [
+              # Required by makeplus/makes during Makefile initialization.
+              pkgs.bash
+              pkgs.which
+              chez
+              pkgs.stdenv.cc
+              pkgs.gnumake
+              pkgs.pkg-config
+              pkgs.xxd
 
-            # Jolt deps.edn support
-            pkgs.git
-            pkgs.unzip
-            pkgs.openssl
+              # Jolt deps.edn support
+              pkgs.git
+              pkgs.openssl
 
-            # Chez/Jolt native-link dependencies
-            pkgs.lz4
-            pkgs.zlib
-            pkgs.ncurses
-          ]
-          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.libuuid ]
-          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];
+              # Chez/Jolt native-link dependencies
+              pkgs.lz4
+              pkgs.zlib
+              pkgs.ncurses
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.libuuid ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];
 
-          # Make uses this locked source-only input instead of cloning makes.
-          M = makes;
-          JOLT_CHEZ = "${pkgs.chez}/bin/scheme";
-          CHEZ = "${pkgs.chez}/bin/scheme";
-          JOLT_OPENSSL_LIBDIR = pkgs.lib.makeLibraryPath [ pkgs.openssl ];
+            # Make uses this locked source-only input instead of cloning makes.
+            M = makes;
+            JOLT_CHEZ = "${chez}/bin/scheme";
+            CHEZ = "${chez}/bin/scheme";
+            JOLT_OPENSSL_LIBDIR = pkgs.lib.makeLibraryPath [ pkgs.openssl ];
 
-          shellHook = ''
-            echo "Jolt development environment"
-            printf 'Chez: '
-            printf '(display (scheme-version)) (newline)\n' | scheme -q
-          '';
-        };
-      });
+            shellHook = ''
+              echo "Jolt development environment"
+              printf 'Chez: '
+              printf '(display (scheme-version)) (newline)\n' | scheme -q
+            '';
+          };
+        }
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };

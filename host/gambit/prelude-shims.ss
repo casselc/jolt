@@ -193,12 +193,13 @@
           #f))
     id))
 
-;; R6RS record runtime introspection over the shim registry. CENSUS (boot
-;; manifest, 2026-08-11): record-constructor + record-type-descriptor only, the
-;; make-pmap/make-pset raw-constructor fast paths in collections.ss. Under the
-;; shim a record type NAME is bound to its registered id (make-jolt-record-type
-;; returns it), so the descriptor is the registry rtd and the raw constructor
-;; is rebuilt from it.
+;; R6RS record runtime introspection over the shim registry: record-constructor
+;; + record-type-descriptor. No shared runtime file calls them any more
+;; (collections.ss names its raw constructors in the record definition, as
+;; pvec always did), so they serve a host file that reaches for the R6RS form.
+;; Under the shim a record type NAME is bound to its registered id
+;; (make-jolt-record-type returns it), so the descriptor is the registry rtd
+;; and the raw constructor is rebuilt from it.
 (define (record-type-descriptor name)
   (if (fixnum? name) (table-ref jolt-record-id-table name #f) #f))
 (define (record-constructor rtd)
@@ -221,7 +222,12 @@
     ((_ (f rest ...)) (cons (cons 'immutable 'f) (jolt-record-field-names (rest ...))))))
 
 (define-syntax define-record-type
-  (syntax-rules (fields mutable immutable nongenerative parent protocol)
+  (syntax-rules (fields mutable immutable nongenerative parent protocol sealed)
+    ;; (sealed #t) only lets Chez check the type faster; nothing to do here
+    ((_ (name ctor pred) (parent p) (fields spec ...) (nongenerative uid) (sealed s))
+     (define-record-type (name ctor pred) (parent p) (fields spec ...) (nongenerative uid)))
+    ((_ name (fields spec ...) (nongenerative uid) (sealed s))
+     (define-record-type name (fields spec ...) (nongenerative uid)))
     ((_ (name ctor pred) (parent p) (fields spec ...) (nongenerative uid))
      (define name (make-jolt-record-type 'name 'ctor 'pred 'p
                                          (jolt-record-field-names (spec ...)))))
@@ -276,6 +282,10 @@
 (define (make-eq-hashtable . rest) (make-table test: eq?))
 (define (make-eqv-hashtable . rest) (make-table test: eqv?))
 (define (make-weak-eq-hashtable) (make-table test: eq? weak-keys: #t))
+;; Chez's ephemeron table: a key-weak table whose values may hold their key.
+;; Gambit's weak-keys table is the closest it has; a value that refers back to
+;; its key may keep that entry alive here (jutil-colls.ss's view cache).
+(define (make-ephemeron-eq-hashtable) (make-table test: eq? weak-keys: #t))
 (define (make-hashtable hash-fn equiv) (make-table test: equiv))
 
 (define (hashtable-ref t k d) (table-ref t k d))
@@ -308,6 +318,11 @@
 
 (define (hashtable-cells t)
   (table->list t))
+
+;; R6RS (hashtable-copy t [mutable?]) over table-copy, which keeps the source's
+;; test and weakness — records.ss copies the weak deftype-ctor-tag table on
+;; every deftype and expects the copy to stay weak.
+(define (hashtable-copy t . mutable?) (table-copy t))
 
 ;; ============================================================================
 ;; fx spelling aliases.
@@ -404,6 +419,10 @@
   (syntax-rules () ((_ x n) (arithmetic-shift x n))))
 (define-syntax bitwise-arithmetic-shift-right
   (syntax-rules () ((_ x n) (arithmetic-shift x (- n)))))
+;; R6RS bitwise-bit-field (n start end): bits start..end-1 of n, shifted down.
+;; Gambit spells it extract-bit-field (size position n). number-print.ss's
+;; Schubfach reads its sticky bit with it.
+(define (bitwise-bit-field n start end) (extract-bit-field (- end start) start n))
 
 ;; ============================================================================
 ;; Chez condition accessors over Gambit error objects.
@@ -460,9 +479,7 @@
 (define (%trim-trailing-newline s)
   (let loop ((n (string-length s)))
     (cond ((= n 0) "")
-          ((memv (string-ref s (- n 1)) '(#
-ewline #
-eturn)) (loop (- n 1)))
+          ((memv (string-ref s (- n 1)) '(#\newline #\return)) (loop (- n 1)))
           (else (substring s 0 n)))))
 
 (define (condition? x)
@@ -474,6 +491,27 @@ eturn)) (loop (- n 1)))
         (else #f)))
 (define (condition-irritants c)
   (if (error-object? c) (error-object-irritants c) '()))
+;; The R6RS condition-type predicates records-dispatch.ss's message rendering
+;; asks (condition->message-string): only an error object carries irritants,
+;; and no Gambit exception has a who slot (the error shim above folds a Chez
+;; `who` into the message text), so who-condition? is #f and condition-who is
+;; never reached. display-condition is display-exception's job here.
+(define (irritants-condition? c) (error-object? c))
+(define (who-condition? c) #f)
+;; The R6RS condition-kind predicates the reader's error handlers ask. Every
+;; condition here is an error: nothing raises a warning, and Gambit has no
+;; violation kind distinct from an error.
+(define (error? x) (condition? x))
+;; ...and so every one is serious (compile-eval.ss's load wrap asks).
+(define (serious-condition? x) (condition? x))
+(define (violation? x) #f)
+(define (warning? x) #f)
+;; Every raise that reaches a handler here is non-continuable, so passing one on
+;; is a plain raise to the enclosing handler.
+(define (raise-continuable x) (raise x))
+(define (condition-who c) #f)
+(define (display-condition c . port)
+  (display-exception c (if (pair? port) (car port) (current-output-port))))
 
 ;; ============================================================================
 ;; thread-name mappings (G0 verdicts: the PIN holds — parameters fork-inherit
@@ -667,8 +705,56 @@ eturn)) (loop (- n 1)))
         (if (null? (car ls)) init
             (apply f (append (map car ls) (list (loop (map cdr ls)))))))))
 
-;; R6RS get-line over Gambit's read-line.
+;; R6RS (rnrs lists) for-all / exists — Gambit has SRFI-1's every / any under
+;; different names and the same contract (the last application's value is the
+;; result; the empty list answers #t / #f). seq.ss, vars.ss, dyn-binding.ss and
+;; predicates.ss use them: (range 5) died on for-all and every gate was green.
+(define (for-all pred . lists) (apply every pred lists))
+(define (exists pred . lists) (apply any pred lists))
+
+;; R6RS (remp pred list) / (remv obj list): SRFI-1's remove is the same as remp;
+;; remv keeps the elements that are not eqv? to obj (atoms.ss's remove-watch,
+;; regex-translate.ss).
+(define (remp pred lst) (remove pred lst))
+(define (remv obj lst) (remove (lambda (x) (eqv? x obj)) lst))
+
+;; R6RS real->flonum: seq.ss's numeric macros widen an exact operand with it
+;; before every mixed fl* / fl+, so (* 2 1.5) reached an unbound global.
+(define (real->flonum x) (exact->inexact x))
+;; Chez flsingle: the nearest single-precision value, as a flonum
+;; (converters.ss's (float x)). An f32vector store rounds the same way, C's
+;; double-to-float conversion (round half even, a tiny double flushes to 0.0).
+(define (flsingle x)
+  (let ((v (make-f32vector 1)))
+    (f32vector-set! v 0 x)
+    (f32vector-ref v 0)))
+
+;; Chez bignum?: an exact integer outside the fixnum range (natives-format.ss).
+(define (bignum? x) (and (exact-integer? x) (not (fixnum? x))))
+
+;; Chez flonum->fixnum: a flonum truncated toward zero, as a fixnum
+;; (converters.ss's jolt-flonum->integer). Gambit's ##flonum->fixnum truncates
+;; the same way (gsc/tests/08-flprim/flconv.scm: 5.6 -> 5, -3.6 -> -3) but
+;; does NOT check its range: 2^60 comes back as -2^60 where Chez raises, so
+;; the caller's bounds test is the only guard. The limits come from
+;; ##fixnum-width (61 on a 64-bit host), since Gambit has no most-*-fixnum
+;; and no ##max-fixnum; the lane's bounds then follow the target's width.
+(define (flonum->fixnum x) (##flonum->fixnum x))
+(define (most-positive-fixnum) (- (expt 2 (- (##fixnum-width) 1)) 1))
+(define (most-negative-fixnum) (- (expt 2 (- (##fixnum-width) 1))))
+
+;; R6RS char-general-category backs the \p{L}-style classes in
+;; regex-translate.ss. Gambit exposes no Unicode general categories, so such a
+;; pattern is refused as a syntax error (regex.ss's guard turns this raise into
+;; the PatternSyntaxException) rather than matched wrongly or left to die on an
+;; unbound global.
+(define (char-general-category c)
+  (error 'char-general-category
+         "\\p{...} character classes are unsupported on the gambit target"))
+
+;; R6RS get-line / put-string over Gambit's read-line / write-string.
 (define (get-line port) (read-line port))
+(define (put-string port s) (write-string s port))
 
 ;; Chez's format accepts a #f port meaning "to a string" — records.ss calls
 ;; (format #f "f~a" i). The plain SRFI-28 spelling (format "~a" x) is the
@@ -706,16 +792,88 @@ eturn)) (loop (- n 1)))
     (if (vector? v)
         v
         (let ((v (make-vector 16 0))) (thread-specific-set! t v) v))))
+;; rt.ss's site-slot restore around a callback (seq.ss jolt-invoke0..4). This
+;; target records no frames, so there is no slot to keep: the call alone.
+(define-syntax jolt-site-kept
+  (syntax-rules () ((_ call) call)))
+;; rt.ss's kernel 64-bit wraparound ops (chez-patches/0008). This host has no
+;; such entry, so seq.ss's unchecked ops take the exact op and jolt-wrap64.
+(define jolt-s64-add-wrap #f)
+(define jolt-s64-sub-wrap #f)
+(define jolt-s64-mul-wrap #f)
 (define (virtual-register n) (vector-ref (%vreg-slots) n))
 (define (set-virtual-register! n v) (vector-set! (%vreg-slots) n v))
 (define (virtual-register-count) 16)
 
-;; locks.ss's lock count, which seq.ss's force-claimed! keeps while a tail
-;; thunk runs. On Chez the scheduler reads it to refuse preempting a fiber that
-;; holds a lock; this host has no fibers, so the count is kept and nothing
-;; consults it.
+;; locks.ss's lock count. On Chez the scheduler reads it to refuse preempting a
+;; fiber that holds a lock; this host has no fibers, so the count is kept and
+;; nothing consults it.
+;; jolt-current-fiber: dyn-binding.ss tags each binding frame with its owner,
+;; the fiber running now or else the thread (dyn-owner). This host has no
+;; fibers, so the owner is always the thread.
+(define (jolt-current-fiber) #f)
 (define (jolt-locks-enter!) (set-virtual-register! 7 (+ 1 (virtual-register 7))))
 (define (jolt-locks-exit!) (set-virtual-register! 7 (- (virtual-register 7) 1)))
+;; locks.ss's masked winds. Nothing escapes asynchronously here, but shared files
+;; raise and drop the count by hand around these, so they keep it balanced the
+;; same way Chez's do.
+(define-syntax jolt-locks-held (syntax-rules () ((_) (virtual-register 7))))
+(define-syntax jolt-masked-body
+  (syntax-rules ()
+    ((_ thunk) (lambda () (jolt-locks-exit!) (let ((r (thunk))) (jolt-locks-enter!) r)))))
+(define-syntax jolt-masked-after
+  (syntax-rules ()
+    ((_ lv e ...) (lambda () e ... (when (fx>? (jolt-locks-held) lv) (jolt-locks-exit!))))))
+(define-syntax jolt-masked-cleanup
+  (syntax-rules ()
+    ((_ lv e ...)
+     (lambda ()
+       (if (fx>? (jolt-locks-held) lv)
+           (dynamic-wind (lambda () #f) (lambda () e ...) (lambda () (jolt-locks-exit!)))
+           (begin e ...))))))
+(define-syntax jolt-wind*
+  (syntax-rules ()
+    ((_ before setup body after)
+     (let ((lv (jolt-locks-held)))
+       (jolt-locks-enter!)
+       setup
+       (dynamic-wind before (jolt-masked-body body) (jolt-masked-cleanup lv after))))))
+;; seq.ss force-claimed!'s waiting, for a cell another fiber is forcing. No fiber
+;; exists here, so a waiter never has a carrier to give away (wait-turn answers
+;; #f and it waits as a thread) and none can leave the CPU holding a lock.
+(define (jolt-fiber-wait-turn! n) #f)
+(define (jolt-locks-assert-none! who) (void))
+(define (jolt-fiber-carrier f) #f)
+;; A throwable's own frames (source-registry.ss on Chez, which this boot does not
+;; load): the degraded introspection mode -- no frames, and printStackTrace
+;; prints the throwable line alone.
+(define (jolt-throwable-stack-trace v) (jolt-vector))
+(define (jolt-throwable-backtrace-string v) #f)
+
+;; locks.ss's explicit acquire/release pair, for the paths that hold a mutex
+;; by hand across a dynamic-wind (regex.ss's pattern cache). Same shape as
+;; Chez's: (jolt-lock! mu) blocks, (jolt-lock! mu #f) tries and answers #f, and
+;; the lock count above moves with the mutex. Recursive like Chez's mutexes and
+;; jwm-call above: a re-lock by the holder counts up instead of deadlocking on
+;; SRFI-18's non-recursive mutex, and only the matching unlock releases it.
+(define %jolt-lock-depth (make-table test: eq? weak-keys: #t))
+(define jolt-lock!
+  (case-lambda
+    ((mu) (jolt-lock! mu #t))
+    ((mu block?)
+     (if (eq? (mutex-state mu) (current-thread))
+         (begin (table-set! %jolt-lock-depth mu (+ 1 (table-ref %jolt-lock-depth mu 1)))
+                (jolt-locks-enter!)
+                #t)
+         (let ((got (if block? (mutex-lock! mu) (mutex-lock! mu 0))))
+           (when got (table-set! %jolt-lock-depth mu 1) (jolt-locks-enter!))
+           got)))))
+(define (jolt-unlock! mu)
+  (let ((d (table-ref %jolt-lock-depth mu 1)))
+    (if (> d 1)
+        (table-set! %jolt-lock-depth mu (- d 1))
+        (begin (table-set! %jolt-lock-depth mu) (mutex-unlock! mu)))
+    (jolt-locks-exit!)))
 
 ;; str-trim — String.trim (java/natives-str.ss, which G2 excludes): chars at or
 ;; below space. rt-core.ss binds clojure.core/trim to it.
@@ -736,6 +894,8 @@ eturn)) (loop (- n 1)))
 ;; them. bigint is the unbounded parse, so there is no width to name and only the
 ;; ordinary "For input string:" message can come out.
 (define (parse-int-or-throw s radix type)
+  (when (jolt-nil-t? s)
+    (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException" "Cannot parse null string")))
   (let* ((str (if (string? s) s (jolt-str-render-one s)))
          (v (java-int-parse str radix #f #f)))
     (if (symbol? v)
@@ -774,6 +934,16 @@ eturn)) (loop (- n 1)))
 ;; boot has no provider registry to ask — records-dispatch.ss's defrecord
 ;; `create` takes the merge, so the name has to exist.
 (define (class-statics-merge! name members) (register-class-statics! name members))
+;; Chez gives a checked member wrapper the arities of the procedure it wraps
+;; (make-arity-wrapper-procedure), so a reflective arity probe sees the JVM's.
+;; Gambit has no arity masks and its static sites do not probe one: the
+;; wrapper is the member, and a wrong-count call fails inside it.
+(define (host-arity-like f wrapper) wrapper)
+;; class-model.ss promotes Long/TYPE and its siblings in place. On Chez that is a
+;; locked write that also moves the epoch the static-site caches validate
+;; against; Gambit's sites do not cache (host-statics.ss) and its boot is one
+;; thread, so it is the merge.
+(define (class-statics-replace! name members) (register-class-statics! name members))
 
 ;; Chez gensym accepts a STRING prefix; Gambit only a symbol. Normalize.
 (define %gambit-gensym gensym)
@@ -784,6 +954,16 @@ eturn)) (loop (- n 1)))
 
 (define-syntax fl=?
   (syntax-rules () ((_ a ...) (fl= a ...))))
+;; The other R6RS flonum compares, for the cast fast path the back end emits
+;; on a proven double (fl>=? / fl<=? against the cast's window) and for the
+;; op registry's :dbl compares; Gambit spells them without the ?. These are
+;; PROCEDURES, not syntax like fl=? above: the emitted code reaches them
+;; through jolt-compile-eval's runtime eval, which cannot see a macro the
+;; compiled boot defined.
+(define (fl<? a b) (fl< a b))
+(define (fl>? a b) (fl> a b))
+(define (fl<=? a b) (fl<= a b))
+(define (fl>=? a b) (fl>= a b))
 (define-syntax fx<=?
   (syntax-rules () ((_ a ...) (<= a ...))))
 (define-syntax fx>=?

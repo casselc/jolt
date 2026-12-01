@@ -9,15 +9,15 @@ reproducible dependency version.
 
 ## Current provenance epoch
 
-The aspect root was replayed onto Jolt v0.8.3. Published v0.8.6 is merged into
+The aspect root was replayed onto Jolt v0.8.3. Published v0.8.32 is merged into
 that append-only line, preserving both histories:
 
 | Fact | Revision |
 | --- | --- |
 | Published v0.8.3 release commit | `343f730922cf16fafe673b466cedcdcfe0596854` |
 | Published v0.8.3 tree | `39ba588512ec3c970db3a708393426199bd88520` |
-| Current published v0.8.6 release commit | `c2a494272cf82785ec8803426b495366000de572` |
-| Published v0.8.6 tree | `21490693b24ad8fc86f4e37ec01489d876dc4994` |
+| Current published v0.8.32 release commit | `220082caa0b27c021ee35857fdaf09226e38a54e` |
+| Published v0.8.32 tree | `c0c8204a04582fd65dcf9a6ac5b823b3512c6a91` |
 | First replayed aspect compiler commit | `eaf4ae8588feaf88bfba7a727d50d08d7ee5945a` |
 | Initial replayed verified ancestor | `efeeeb0580bfed731d977b405a796af2d479595c` |
 
@@ -46,8 +46,10 @@ CI skip a revision outside the aspect lineage; the dedicated canonical workflow
 sets it to `1` and fails closed instead.
 
 The current immutable record is
-[`docs/aspect-compiler-epochs/v0.8.6-retag-2026-09.md`](aspect-compiler-epochs/v0.8.6-retag-2026-09.md).
-The original v0.8.6 publication record remains in
+[`docs/aspect-compiler-epochs/v0.8.32-2026-12.md`](aspect-compiler-epochs/v0.8.32-2026-12.md).
+The v0.8.6 retag and original v0.8.6 publication records remain in
+[`docs/aspect-compiler-epochs/v0.8.6-retag-2026-09.md`](aspect-compiler-epochs/v0.8.6-retag-2026-09.md)
+and
 [`docs/aspect-compiler-epochs/v0.8.6-2026-09.md`](aspect-compiler-epochs/v0.8.6-2026-09.md).
 The preceding v0.8.3 replay and v0.8.1 rewritten-tag history remain in
 [`docs/aspect-compiler-epochs/v0.8.3-2026-09.md`](aspect-compiler-epochs/v0.8.3-2026-09.md)

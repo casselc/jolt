@@ -15,6 +15,11 @@ jolt="${JOLT_BIN:-bin/jolt}"
 # cases that the make gate never saw, because the gate always sets JOLT_BIN.
 jolt_bin="${JOLT_BIN:-bin/jolt}"
 
+# Temp root for the cases that write real files. TMPDIR is the POSIX spelling and
+# the only one set on Termux, where /tmp does not exist; /tmp is the fallback
+# when it is unset.
+tmp="${TMPDIR:-/tmp}"
+
 # Every case here is a sub-second jolt invocation, so a case that does not finish
 # has hung — and a hung case is invisible: `make -Oline` shows nothing for a target
 # until it completes, so a CI gate sits silent until the 6-hour job limit with no
@@ -35,16 +40,18 @@ jolt_bin="${JOLT_BIN:-bin/jolt}"
 smoke_timeout="${JOLT_SMOKE_TIMEOUT:-120}"
 if [ "$smoke_timeout" = "0" ]; then
   jolt_timeout=""
+  cap_cmd=""
 else
   for t in timeout gtimeout; do
     if command -v "$t" >/dev/null 2>&1 && "$t" --foreground 1 true >/dev/null 2>&1; then
-      jolt_timeout="$t --foreground $smoke_timeout"
+      cap_cmd="$t --foreground"
       break
     fi
   done
-  if [ -z "${jolt_timeout:-}" ]; then
-    jolt_timeout="sh $root/host/chez/cap.sh $smoke_timeout"
+  if [ -z "${cap_cmd:-}" ]; then
+    cap_cmd="sh $root/host/chez/cap.sh"
   fi
+  jolt_timeout="$cap_cmd $smoke_timeout"
 fi
 jolt="$jolt_timeout $jolt"
 
@@ -197,6 +204,17 @@ check '(let [c java.time.LocalDate] (str (. c MIN)))' '"-999999999-01-01"'
 # them with the zoned/offset types added). Certified on OpenJDK 20.
 check '(let [ldt (java.time.LocalDateTime/parse "2020-01-02T03:04")] [(str (java.time.LocalDate/from ldt)) (str (java.time.LocalTime/from ldt)) (str (java.time.LocalDateTime/from ldt))])' '["2020-01-02" "03:04" "2020-01-02T03:04"]'
 check '(try (java.time.LocalDate/from (java.time.Instant/parse "2020-01-01T00:00:00Z")) (catch java.time.DateTimeException e :dte))' ':dte'
+# java.lang.Object is the root of the hierarchy, and NO registered instance?
+# arm can answer it — not the java.time value-semantics seam's, not one a
+# library installs through __register-instance-check!. An arm answers a
+# definitive false for every class its own value does not list, so before this
+# the root rule (registered first, hence asked last) never spoke: a java.time
+# value was not an Object and (.cast Object v) threw, which is what killed every
+# SCI-interpreted interop call passing one — box-arg casts each argument to its
+# reflected parameter type, and jolt reports every parameter as Object (#985).
+# Each check is its own process, so the deliberately-wrong arm below cannot leak.
+check '(let [d (java.time.LocalDate/of 2020 3 5)] [(instance? java.lang.Object d) (instance? Object d) (identical? d (.cast Object d))])' '[true true true]'
+check '(do (clojure.core/__register-instance-check! (fn [c v] false)) [(instance? java.lang.Object "x") (instance? Object 1) (instance? java.lang.Object nil)])' '[true true false]'
 # The source a binary serves for a namespace is jolt's own, not a same-named one
 # from a later install root — the vendored Grenadine ships a jolt.deps facade for
 # embedders. Roots are first-wins and the bake matches, but only for source: the
@@ -209,10 +227,14 @@ check '(require [clojure.java.io :as io] [clojure.string :as s])
 # is asserted in deps-alias-smoke.sh, which has fixture projects with real roots.
 # Here jolt-core/stdlib are baked into the binary, so this takes the embedded-
 # resource branch instead and never builds a file: URL at all.)
+# With nothing embedded there is no archive, so the empty resource name is never
+# a jar: URL -- the archive's root is not an entry a lookup can find.
+check '(let [u (clojure.java.io/resource "")] (or (nil? u) (= "file" (.getProtocol u))))' 'true'
+check '(every? #(= "file" (.getProtocol %)) (enumeration-seq (.getResources (clojure.lang.RT/baseLoader) "")))' 'true'
 check '(eval (quote (+ 1 2)))' '3'
 check '(load-string "(def y 5) (* y y)")' '25'
 check '(defmacro add1 [x] (list (quote +) x 1)) (add1 10)' '11'
-check '(deref (future (+ 1 2)))' '3'
+check '(let [r (deref (future (+ 1 2)))] (shutdown-agents) r)' '3'
 check '(/ 1 2)' '1/2'
 check '(= 3 3.0)' 'false'
 check '(== 3 3.0)' 'true'
@@ -265,6 +287,36 @@ else
   fails=$((fails + 1))
 fi
 
+# A diagnostic also carries the reference's :clojure.error/* keys (phase and
+# position, for clojure.main/ex-triage). They are machinery like the
+# :jolt.error/* keys and stay out of the report the same way.
+check_no "$nested_unresolved" 'clojure.error'
+check_no '(read-string "(")' 'clojure.error'
+
+# A form load-string reads is not the file that called load-string. The loader
+# binds the reader's file around a whole file load, and load-string used to read
+# under it: a diagnostic in the string named the SCRIPT's path with a snippet of
+# the script's line 2 (the position is the string's), and *file* inside the
+# string was the script where the JVM binds nil. read-string had this fix
+# already (reader.ss jolt-read-form-raw); load-string is source, so it keeps the
+# :read-source phase and only drops the file.
+ls_dir="$(mktemp -d)"; ls_prog="$ls_dir/outer.clj"
+printf '%s\n' \
+  '(println "F" (pr-str (load-string "*file*")) (pr-str (load-string "*source-path*")))' \
+  '(load-string "(defn f []\n  (let [a 1]\n    zzz))")' > "$ls_prog"
+ls_err="$($jolt run "$ls_prog" 2>&1 >/dev/null)"
+ls_out="$($jolt run "$ls_prog" 2>/dev/null)"
+if printf '%s' "$ls_err" | grep -q -- '--> 2:3' && ! printf '%s' "$ls_err" | grep -q 'outer.clj' \
+   && ! printf '%s' "$ls_err" | grep -q 'println' && [ "$ls_out" = 'F nil "NO_SOURCE_FILE"' ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: load-string positions are the string's, not the calling file's"
+  echo "    stdout: $ls_out"
+  printf '%s\n' "$ls_err" | head -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+rm -rf "$ls_dir"
+
 # ...and it does not dump the analyzer's own recursion as a "stack trace". Those
 # frames are jolt compiling the form, never the user's program: the error is raised
 # while ANALYZING, so there is no user call stack to show.
@@ -291,22 +343,42 @@ else
 fi
 rm -rf "$diag_dir"
 
-# JOLT_CHECK surfaces the success-type checker as located warnings; off by
-# default it must stay silent.
-chk_on="$(JOLT_CHECK=1 $jolt -e '(first 42)' 2>&1 >/dev/null)"
-if printf '%s' "$chk_on" | grep -q 'warning:' && printf '%s' "$chk_on" | grep -q 'first'; then
+# The success-type check: a call that can never succeed fails the compile with a
+# located :analyze/type-error, and JOLT_CHECK=0 turns the check off.
+chk_err="$($jolt -e '(first 42)' 2>&1 >/dev/null)"; chk_rc=$?
+if [ "$chk_rc" != 0 ] && printf '%s' "$chk_err" | grep -q 'always throws' \
+   && printf '%s' "$chk_err" | grep -q 'first'; then
   pass=$((pass + 1))
 else
-  echo "  FAIL: JOLT_CHECK success-type warning"
-  echo "    got \`$chk_on\`"
+  echo "  FAIL: a provably-wrong call is a compile error"
+  echo "    got rc=$chk_rc \`$chk_err\`"
   fails=$((fails + 1))
 fi
-chk_off="$($jolt -e '(first 42)' 2>&1 >/dev/null)"
-if printf '%s' "$chk_off" | grep -q 'warning:'; then
-  echo "  FAIL: success-type warning leaked with JOLT_CHECK unset"
-  fails=$((fails + 1))
-else
+# A warning (a likely mistake that could still be meant) is jolt build's to
+# print; at -e, the REPL and jolt run it would be noise, so only JOLT_CHECK shows it.
+chk_warn="$($jolt -e '(fn [^String s] (+ s 1))' 2>&1 >/dev/null)"; chk_rc=$?
+if [ "$chk_rc" = 0 ] && ! printf '%s' "$chk_warn" | grep -q 'warning:'; then
   pass=$((pass + 1))
+else
+  echo "  FAIL: a warning stays quiet outside jolt build"
+  echo "    got rc=$chk_rc \`$chk_warn\`"
+  fails=$((fails + 1))
+fi
+chk_warn="$(JOLT_CHECK=1 $jolt -e '(fn [^String s] (+ s 1))' 2>&1 >/dev/null)"; chk_rc=$?
+if [ "$chk_rc" = 0 ] && printf '%s' "$chk_warn" | grep -q 'warning:.*hinted as a string'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: JOLT_CHECK=1 shows a hinted-only type mismatch as a warning"
+  echo "    got rc=$chk_rc \`$chk_warn\`"
+  fails=$((fails + 1))
+fi
+chk_off="$(JOLT_CHECK=0 $jolt -e '(fn [] (first 42))' 2>&1 >/dev/null)"; chk_rc=$?
+if [ "$chk_rc" = 0 ] && ! printf '%s' "$chk_off" | grep -q 'always throws'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: JOLT_CHECK=0 skips the success-type check"
+  echo "    got rc=$chk_rc \`$chk_off\`"
+  fails=$((fails + 1))
 fi
 
 # A missing dependency required in an ns form is blamed on the requiring file,
@@ -334,12 +406,15 @@ check_trace "$trace_prog" 'outer'
 trace_src_prog='(do (require (quote [jolt.fs :as fs])) (def r (str (fs/create-temp-dir))) (spit (str r "/tracesrc.clj") "(ns tracesrc)\n(declare mx)\n(defn deepest [x] (+ x mx))\n(defn middle [x] (inc (deepest x)))\n(defn outer [x] (inc (middle x)))\n") (jolt.host/set-source-roots! (vec (distinct (concat [r] (jolt.host/source-roots))))) (require (quote tracesrc)) (tracesrc/outer 1))'
 check_trace_src "$trace_src_prog" 'tracesrc/middle \(.*tracesrc\.clj:4\)' 'tracesrc/outer \(.*tracesrc\.clj:5\)'
 
+# The trace fixtures below throw through (+ x (identity :boom)): a literal
+# operand would be a compile-time :analyze/type-error, and these test the trace
+# a RUNTIME throw leaves.
 # Two namespaces defining the same short fn name used to key the source registry
 # to 'ambiguous, so the colliding frame printed a bare name instead of a location.
 # Every project hit this on -main, since jolt.main has one too. Each def now
 # registers under a per-var key, so collideb/middle resolves to its OWN file:line
 # and never to collidea/middle.
-collide_prog='(do (require (quote [jolt.fs :as fs])) (def r (str (fs/create-temp-dir))) (spit (str r "/collidea.clj") "(ns collidea)\n(defn middle [x] (inc x))\n") (spit (str r "/collideb.clj") "(ns collideb)\n(defn deepest [x] (+ x :boom))\n(defn middle [x] (inc (deepest x)))\n(defn outer [x] (inc (middle x)))\n") (jolt.host/set-source-roots! (vec (distinct (concat [r] (jolt.host/source-roots))))) (require (quote collidea)) (require (quote collideb)) (collideb/outer 1))'
+collide_prog='(do (require (quote [jolt.fs :as fs])) (def r (str (fs/create-temp-dir))) (spit (str r "/collidea.clj") "(ns collidea)\n(defn middle [x] (inc x))\n") (spit (str r "/collideb.clj") "(ns collideb)\n(defn deepest [x] (+ x (identity :boom)))\n(defn middle [x] (inc (deepest x)))\n(defn outer [x] (inc (middle x)))\n") (jolt.host/set-source-roots! (vec (distinct (concat [r] (jolt.host/source-roots))))) (require (quote collidea)) (require (quote collideb)) (collideb/outer 1))'
 check_trace_src "$collide_prog" 'collideb/middle \(.*collideb\.clj:3\)' 'collideb/outer \(.*collideb\.clj:4\)'
 # The same collision with the tail-frame history on. (Whether the TCO-erased
 # `deepest` shows depends on ring-vs-continuation, which the ring tests below
@@ -351,7 +426,7 @@ check_trace_on "$collide_prog" 'collideb/middle'
 # than a guessed location. Both fns wrap their call in (inc ...) so the frames
 # survive TCO. The ns differs by host (user under bin/jolt, jolt.main under a
 # built binary), so match the frame SHAPE: a bare line with no " (file:line)".
-ambig_prog='(do (defn amb [x] (inc (+ x :boom))) (defn wrap [x] (inc (amb x))) (def k (str (ns-name *ns*) "/amb")) (jolt.host/register-source! k "ns1" "amb" "a.clj" 10) (jolt.host/register-source! k "ns2" "amb" "b.clj" 20) (inc (wrap 1)))'
+ambig_prog='(do (defn amb [x] (inc (+ x (identity :boom)))) (defn wrap [x] (inc (amb x))) (def k (str (ns-name *ns*) "/amb")) (jolt.host/register-source! k "ns1" "amb" "a.clj" 10) (jolt.host/register-source! k "ns2" "amb" "b.clj" 20) (inc (wrap 1)))'
 ambig_err="$($jolt -e "$ambig_prog" 2>&1 >/dev/null)"
 if printf '%s' "$ambig_err" | grep -Eq '^    [A-Za-z0-9._-]+/amb$' && ! printf '%s' "$ambig_err" | grep -q 'a[.]clj' && ! printf '%s' "$ambig_err" | grep -q 'b[.]clj'; then
   pass=$((pass + 1))
@@ -368,16 +443,16 @@ check_trace_on '(defn deepest [x] (+ x 1)) (defn middle [x] (deepest x)) (defn o
 # A tail loop (a<->b) under a NON-tail caller: the loop is confined to one rib's
 # bounded inner ring, so the caller context (`driver`, `top`) is NOT flushed out —
 # the point of the ring of rings.
-check_trace_on '(declare b) (defn a [n] (if (zero? n) (+ :x 1) (b (dec n)))) (defn b [n] (a n)) (defn driver [] (inc (a 6))) (defn top [] (inc (driver))) (top)' \
+check_trace_on '(declare b) (defn a [n] (if (zero? n) (+ (identity :x) 1) (b (dec n)))) (defn b [n] (a n)) (defn driver [] (inc (a 6))) (defn top [] (inc (driver))) (top)' \
   'driver' 'top'
 # A ^long/^double return hint wraps the body in a coercion, so the hinted fn's call
 # is NOT a tail call — its own frame is still live and must appear (not be elided).
-check_trace_on '(defn g [n] (+ :x n)) (defn ^long f [n] (g n)) (f 3)' 'f' 'g'
+check_trace_on '(defn g [n] (+ (identity :x) n)) (defn ^long f [n] (g n)) (f 3)' 'f' 'g'
 # History is per top-level form: a later form's error trace shows its own frames
 # (h2/u2), not frames from an earlier, already-returned form (h1/u1).
-check_trace_on '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ :x x)) (defn u2 [] (inc (h2 5))) (u2)' \
+check_trace_on '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ (identity :x) x)) (defn u2 [] (inc (h2 5))) (u2)' \
   'h2' 'u2'
-err_stale="$(JOLT_TRACE=1 $jolt -e '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ :x x)) (defn u2 [] (inc (h2 5))) (u2)' 2>&1 >/dev/null)"
+err_stale="$(JOLT_TRACE=1 $jolt -e '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ (identity :x) x)) (defn u2 [] (inc (h2 5))) (u2)' 2>&1 >/dev/null)"
 if printf '%s' "$err_stale" | grep -q 'h1'; then
   echo "  FAIL (trace-on): stale frame h1 from an earlier form leaked into the trace"
   fails=$((fails + 1))
@@ -477,14 +552,14 @@ rm -rf "$rc_dir"
 # runtime used to come back with forms tagged :file "<that file>", and a read
 # error then carried a position into the STRING rendered against that file — a
 # framed snippet of a line that had nothing to do with it. Only reachable from
-# inside a real load, which is the one place the parameter is set; :line stays,
-# and describes the string that was read (known-divergences: the JVM records no
-# position for read-string at all).
+# inside a real load, which is the one place the parameter is set. Nor any
+# :line: the JVM's read-string records no position at all, and neither does this
+# one; a LineNumberingPushbackReader read does, and still names no file.
 rs_dir="$(mktemp -d)"
 printf '%s\n' '(ns p)' \
-  '(prn [(:file (meta (read-string "(foo)"))) (:line (meta (read-string "(foo)")))])' \
+  '(prn [(:file (meta (read-string "(foo)"))) (:line (meta (read-string "(foo)"))) (meta (read (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. "(foo)"))))])' \
   > "$rs_dir/p.clj"
-cla_check "$jolt run \"$rs_dir/p.clj\"" '[nil 1]'
+cla_check "$jolt run \"$rs_dir/p.clj\"" '[nil nil {:line 1, :column 1}]'
 rm -rf "$rs_dir"
 # -m NS -- ... : same end-of-options rule for a namespace -main.
 mp="$(mktemp -d)"; mkdir -p "$mp/src"
@@ -538,6 +613,108 @@ else
   echo "  FAIL: --help should print the same usage as help"
   fails=$((fails + 1))
 fi
+# CMD -h / --help prints that command's usage and runs nothing: each command
+# parsed its own args and none knew the flag, so nrepl-server --help started a
+# server on the default port and repl --help a REPL (#1152).
+help_dir="$(mktemp -d)"
+help_jolt="$jolt_timeout $(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")"
+for c in run repl nrepl-server path tasks completions build; do
+  out="$(cd "$help_dir" && JOLT_PWD="$help_dir" JOLT_NREPL_PORT=45991 $help_jolt $c --help </dev/null 2>&1)"; rc=$?
+  if [ $rc -eq 0 ] && printf '%s' "$out" | grep -q "^  $c " && [ ! -e "$help_dir/.nrepl-port" ]; then
+    pass=$((pass + 1))
+  else
+    echo "  FAIL: $c --help should print its usage and run nothing (exit $rc): $(printf '%s' "$out" | head -2)"
+    fails=$((fails + 1))
+  fi
+done
+rm -rf "$help_dir"
+# nrepl-server --no-port-file writes no .nrepl-port, and --port-file PATH writes
+# the bound port there (relative to the caller's directory) and deletes it on
+# the way out. The PATH is not read as the port: `--port-file p.txt 0` binds 0.
+nr_dir="$(mktemp -d)"
+mkdir -p "$nr_dir/sub"
+nr_jolt="$(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")"
+# nr_start waits for the banner while the server is alive, and stops waiting
+# the moment it dies, keeping its exit status. A row that fails says which of
+# the three it was — the server exited (with what), it was still running with
+# no banner, or the banner came — and shows the server's whole output, which
+# is stdout and stderr together. CI once saw an empty output with nothing else
+# to go on (jolt-qr7o5).
+nr_start() {
+  rm -f "$nr_dir/out"
+  (cd "$nr_dir" && JOLT_PWD="$nr_dir" exec "$nr_jolt" nrepl-server "$@" </dev/null >"$nr_dir/out" 2>&1) &
+  nr_pid=$!
+  nr_status=""
+  nr_i=0
+  while [ $nr_i -lt 240 ] && ! grep -q 'started on port' "$nr_dir/out" 2>/dev/null; do
+    if ! kill -0 "$nr_pid" 2>/dev/null; then
+      wait "$nr_pid" 2>/dev/null; nr_status=$?
+      break
+    fi
+    sleep 0.5; nr_i=$((nr_i + 1))
+  done
+}
+nr_why() {
+  if [ -n "$nr_status" ]; then
+    printf 'server exited %s after %s polls' "$nr_status" "$nr_i"
+  elif kill -0 "$nr_pid" 2>/dev/null; then
+    printf 'server still running after %s polls' "$nr_i"
+  else
+    printf 'server gone after %s polls' "$nr_i"
+  fi
+  printf '; output: [%s]' "$(cat "$nr_dir/out" 2>/dev/null)"
+}
+# a server that hung before its banner may not answer TERM either; KILL it
+# rather than let the wait wedge the gate
+nr_stop() {
+  kill "$nr_pid" 2>/dev/null
+  nr_j=0
+  while [ $nr_j -lt 40 ] && kill -0 "$nr_pid" 2>/dev/null; do sleep 0.5; nr_j=$((nr_j + 1)); done
+  kill -9 "$nr_pid" 2>/dev/null
+  wait "$nr_pid" 2>/dev/null
+}
+nr_start 0 --no-port-file
+if grep -q 'started on port' "$nr_dir/out" && [ ! -e "$nr_dir/.nrepl-port" ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: nrepl-server --no-port-file should start and write no .nrepl-port: $(nr_why)"
+  fails=$((fails + 1))
+fi
+nr_stop
+nr_start --port-file sub/p.txt 0
+nr_port="$(sed -n 's/.*started on port \([0-9]*\).*/\1/p' "$nr_dir/out")"
+if [ -n "$nr_port" ] && [ "$nr_port" != 0 ] && [ "$(cat "$nr_dir/sub/p.txt" 2>/dev/null)" = "$nr_port" ] \
+   && [ ! -e "$nr_dir/.nrepl-port" ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: nrepl-server --port-file sub/p.txt 0 should write the bound port there: $(nr_why); sub/p.txt: [$(cat "$nr_dir/sub/p.txt" 2>/dev/null)]"
+  fails=$((fails + 1))
+fi
+nr_stop
+if [ ! -e "$nr_dir/sub/p.txt" ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: nrepl-server should delete its --port-file on the way out"
+  fails=$((fails + 1))
+fi
+# a port file that cannot be written (its directory is missing) still starts
+# the server, and says so instead of starting as if nothing were wrong
+nr_start --port-file nodir/p.txt 0
+if grep -q 'started on port' "$nr_dir/out" && grep -q 'could not write nodir/p.txt' "$nr_dir/out" \
+   && ! grep -q 'p.txt written' "$nr_dir/out"; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: nrepl-server --port-file into a missing directory should warn: $(nr_why)"
+  fails=$((fails + 1))
+fi
+nr_stop
+if (cd "$nr_dir" && JOLT_PWD="$nr_dir" $jolt_timeout "$nr_jolt" nrepl-server --port-file </dev/null 2>&1) | grep -q -- '--port-file needs a path'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: nrepl-server --port-file with no PATH should say so"
+  fails=$((fails + 1))
+fi
+rm -rf "$nr_dir"
 # version / --version are synonyms and name the version.
 if $jolt version 2>/dev/null | grep -q '^jolt ' \
    && [ "$($jolt version 2>/dev/null)" = "$($jolt --version 2>/dev/null)" ]; then
@@ -573,6 +750,55 @@ else
   echo "  FAIL: the REPL prompt should name the current namespace (got \`$repl_ns\`)"
   fails=$((fails + 1))
 fi
+# load-string binds *ns* for its load (Compiler.load), so the REPL and nREPL no
+# longer get their namespace switch from it leaking: an (ns …) entry still has
+# to switch the session, and -e still evaluates its forms in one namespace.
+repl_nsf="$(printf '(ns foo)\n(str *ns*)\n(load-string "(ns bar)")\n(str *ns*)\n' | $jolt repl 2>/dev/null)"
+if printf '%s' "$repl_nsf" | grep -q '^foo=> "foo"' && ! printf '%s' "$repl_nsf" | grep -q '^bar=>'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: an (ns foo) REPL entry should switch the session, a load-string should not (got \`$repl_nsf\`)"
+  fails=$((fails + 1))
+fi
+# A throw while a require loads a namespace leaves the load's CompilerException
+# ("Syntax error macroexpanding at ..."), with the throw as its cause. The REPL
+# reports the cause's class and message under the form's position, as
+# clojure.main's REPL does, instead of the wrapper's message alone (#1627).
+rle="$(mktemp -d)"; mkdir -p "$rle/src/rle"
+printf '{:paths ["src"]}\n' > "$rle/deps.edn"
+printf '(ns rle.boom)\n(throw (ex-info "the real reason" {:k 1}))\n' > "$rle/src/rle/boom.clj"
+repl_le="$(printf "(require 'rle.boom)\n(load-string \"(/ 1 0)\")\n(throw (ex-info \"plain\" {}))\n" \
+  | JOLT_PWD="$rle" JOLT_TRACE=0 $jolt repl 2>/dev/null)"
+if printf '%s\n' "$repl_le" | grep -qx 'user=> error: Execution error (ExceptionInfo) at (rle/boom.clj:2:1).' \
+   && printf '%s\n' "$repl_le" | grep -qx 'the real reason' \
+   && printf '%s\n' "$repl_le" | grep -qx 'user=> error: Execution error (ArithmeticException) at (1:1).' \
+   && printf '%s\n' "$repl_le" | grep -qx 'Divide by zero' \
+   && printf '%s\n' "$repl_le" | grep -qx 'user=> error: plain'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: a load error at the REPL should report its cause (got \`$repl_le\`)"
+  fails=$((fails + 1))
+fi
+rm -rf "$rle"
+e_nsf="$($jolt -e '(ns foo) (println *ns*)' 2>/dev/null | tail -1)"
+# println writes a namespace as the JVM does, Object's #object form with the
+# name unquoted
+case "$e_nsf" in
+  "#object[clojure.lang.Namespace 0x"*" foo]") e_nsf_ok=1 ;;
+  *) e_nsf_ok= ;;
+esac
+if [ -n "$e_nsf_ok" ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: -e \"(ns foo) (println *ns*)\" should print foo's #object form (got \`$e_nsf\`)"
+  fails=$((fails + 1))
+fi
+check '(do (require (quote jolt.nrepl)) (let [r1 (jolt.nrepl/evaluate "(ns nr-sw.a)" "user") r2 (jolt.nrepl/evaluate "(str *ns*)" (:ns r1)) r3 (jolt.nrepl/evaluate "(in-ns (quote nr-sw.b))" (:ns r2)) r4 (jolt.nrepl/evaluate "(str *ns*)" (:ns r3))] [(:ns r1) (:value r2) (:ns r3) (:value r4) (str *ns*)]))' '["nr-sw.a" "\"nr-sw.a\"" "nr-sw.b" "\"nr-sw.b\"" "user"]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "load-file" "file" "(ns nr-lf.a) (def z 3)" "ns" "user" :reply #(swap! sent conj %)}) [(get (last @sent) "ns") @(resolve (quote nr-lf.a/z))]))' '["user" 3]'
+# completions decode prefix and ns from the wire's latin1 as UTF-8 when no
+# middleware has (jolt-lang/nrepl#27's wrap-utf8 marks a request it decoded,
+# and that one is taken as it is)
+check '(do (require (quote jolt.nrepl)) (create-ns (quote nr-ütf)) (intern (quote nr-ütf) (quote café-x) 1) (let [w (fn [s] (String. (.getBytes s "UTF-8") "ISO-8859-1")) c (fn [req] (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) (assoc req "op" "completions" :reply #(swap! sent conj %))) (mapv #(get % "candidate") (get (first @sent) "completions"))))] [(c {"prefix" (w "café") "ns" (w "nr-ütf")}) (c {"prefix" "café" "ns" "nr-ütf" :nrepl.middleware.utf8/decoded true})]))' '[["café-x"] ["café-x"]]'
 nsm="$(mktemp -d)"
 mkdir -p "$nsm/src/nsm"
 printf '{:paths ["src"]}\n' > "$nsm/deps.edn"
@@ -646,14 +872,19 @@ else
   echo "    got \`$(printf '%s' "$dm_out" | tr '\n' '|')\`"
   fails=$((fails + 1))
 fi
-printf '(doto (Thread. (fn [] (Thread/sleep 5000) (println "DAEMON STILL ALIVE"))) (.setDaemon true) (.start))\n(println "main done")\n' > "$dm_dir/d.clj"
-dm_t0=$(date +%s)
+# Timed in milliseconds (date +%s is whole seconds, so "< 4" meant anywhere from
+# 3 to 4 s) against a daemon that sleeps 20 s: a run that waited for it takes
+# 20 s, one that did not takes well under a second, so a 10 s cap sits far from
+# both and a loaded machine slowing jolt's startup cannot reach it.
+printf '(doto (Thread. (fn [] (Thread/sleep 20000) (println "DAEMON STILL ALIVE"))) (.setDaemon true) (.start))\n(println "main done")\n' > "$dm_dir/d.clj"
+dm_now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+dm_t0=$(dm_now_ms)
 dm_out="$($jolt run "$dm_dir/d.clj" 2>&1)"
-dm_dt=$(( $(date +%s) - dm_t0 ))
-if [ "$dm_out" = "main done" ] && [ "$dm_dt" -lt 4 ]; then
+dm_dt=$(( $(dm_now_ms) - dm_t0 ))
+if [ "$dm_out" = "main done" ] && [ "$dm_dt" -lt 10000 ]; then
   pass=$((pass + 1))
 else
-  echo "  FAIL: a daemon thread should not keep the process alive (took ${dm_dt}s, got \`$(printf '%s' "$dm_out" | tr '\n' '|')\`)"
+  echo "  FAIL: a daemon thread should not keep the process alive (took ${dm_dt}ms, got \`$(printf '%s' "$dm_out" | tr '\n' '|')\`)"
   fails=$((fails + 1))
 fi
 rm -rf "$dm_dir"
@@ -720,8 +951,8 @@ else
   # Print every POLLER line, not just the verdict. The case deliberately prints
   # POLLER-DEBUG — jolt.io-poller/debug-state captured BEFORE the round's closes
   # tear the evidence down — to say which stage dropped the wakeup: still :pending
-  # (never drained), waiters parked with no event (kernel set), or ready with no
-  # waiters (resume lost). `tail -1` kept only the verdict and discarded exactly
+  # (never drained), waiters parked with no event (kernel set), or fired with no
+  # waiters left (resume lost). `tail -1` kept only the verdict and discarded exactly
   # that, which is why the first occurrence on record could not be attributed to
   # a stage.
   #
@@ -765,6 +996,17 @@ fi
 # kevent returns as soon as a changelist entry errors and reports only the error, one
 # closed socket stopped every readiness report in the process; on epoll, which has no
 # per-direction delete, retiring one direction of an fd took the other one with it.
+# A park is one wait and one poller round, and a registration made directly with the
+# kernel wakes the direction it should and ends a wait the kernel refuses.
+pd_out="$($jolt run test/chez/poller-direct.clj 2>&1)"
+if printf '%s' "$pd_out" | grep -q 'POLLER-DIRECT OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: poller-direct"
+  printf '%s\n' "$pd_out" | grep "^POLLER" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
 pt_out="$($jolt run test/chez/poller-retirement.clj 2>&1)"
 if printf '%s' "$pt_out" | grep -q 'POLLER-RETIREMENT OK'; then
   pass=$((pass + 1))
@@ -797,14 +1039,15 @@ else
   fails=$((fails + 1))
 fi
 
-# A fiber must never block or occupy its carrier (jolt-x1no). Fourteen checks —
+# A fiber must never block or occupy its carrier (jolt-x1no). Sixteen checks —
 # promise and future deref, Thread.join, CountDownLatch.await, a task Future's get,
-# awaitTermination, a piped stream read, agent await, .waitFor on a subprocess and
-# read-line — each exercised by two fibers on ONE carrier: a waiter and, behind it in
-# the queue, the releaser or sibling that only runs if the waiter gave the carrier
-# up. If the waiter keeps it, that second fiber never runs at all, so every case is a
-# hang rather than a stall. Three have no releaser and check the other half, that a
-# fiber parked with a DEADLINE is woken at it. Unfixed this reports 12 of 12.
+# awaitTermination, a piped stream read, agent await, .waitFor on a subprocess,
+# read-line and Object.wait — each exercised by two fibers on ONE carrier: a waiter
+# and, behind it in the queue, the releaser or sibling that only runs if the waiter
+# gave the carrier up. If the waiter keeps it, that second fiber never runs at all,
+# so every case is a hang rather than a stall. Four have no releaser and check the
+# other half, that a fiber parked with a DEADLINE is woken at it. Unfixed this
+# reports 12 of 12.
 fb_out="$($jolt run test/chez/fiber-blocking.clj 2>&1)"
 if printf '%s' "$fb_out" | grep -q 'FIBER-BLOCKING OK'; then
   pass=$((pass + 1))
@@ -829,6 +1072,63 @@ if printf '%s' "$rc_out" | grep -q 'REQUIRE-CONTENTION OK'; then
 else
   echo "  FAIL: a parked load contended by fibers on many carriers and a thread"
   echo "    $(printf '%s' "$rc_out" | tail -1)"
+  fails=$((fails + 1))
+fi
+
+# A require on another thread does not move this thread's *ns* (jolt-1gk): the
+# loader binds *ns* for the load, so a conveyed frame is never written. The
+# contention case above hit it on some runs; this one pins it every run.
+ni_out="$($jolt run test/chez/require-ns-isolation.clj 2>&1)"
+if printf '%s' "$ni_out" | grep -q 'REQUIRE-NS-ISOLATION OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: a require on another thread moved this thread's *ns*"
+  echo "    $(printf '%s' "$ni_out" | tail -1)"
+  fails=$((fails + 1))
+fi
+
+# Object.wait's release zeroes the monitor's count BEFORE it frees the word
+# (jolt-are): zeroed after, it could clobber a fast enter's count, and that
+# owner's exit left the monitor held for good. One-key ConcurrentHashMap.merge
+# from four threads hung within a few rounds before the fix.
+mw_out="$($jolt run test/chez/monitor-wait-count.clj 2>&1)"
+if printf '%s' "$mw_out" | grep -q 'MONITOR-WAIT-COUNT OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: a monitor wait clobbered the next owner's hold count"
+  echo "    $(printf '%s' "$mw_out" | tail -1)"
+  fails=$((fails + 1))
+fi
+
+# tryLock on a free lock never refuses: the claim retries a weak CAS that
+# failed spuriously (arm64) instead of answering false.
+tl_out="$($jolt run test/chez/trylock-free.clj 2>&1)"
+if printf '%s' "$tl_out" | grep -q 'TRYLOCK-FREE OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: tryLock refused a free lock"
+  echo "    $(printf '%s' "$tl_out" | tail -1)"
+  fails=$((fails + 1))
+fi
+
+# Monitor hand-off (jolt#1654): a release signals one thread, so a stranded waiter
+# shows as a deadline failure.
+mh_out="$($jolt run test/chez/monitor-handoff.clj 2>&1)"
+if printf '%s' "$mh_out" | grep -q 'MONITOR-HANDOFF OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: a monitor release stranded a waiting thread"
+  echo "    $(printf '%s' "$mh_out" | tail -1)"
+  fails=$((fails + 1))
+fi
+
+# The same hand-off with threads and fibers queued on one monitor together.
+mtf_out="$($jolt run test/chez/monitor-threads-fibers.clj 2>&1)"
+if printf '%s' "$mtf_out" | grep -q 'MONITOR-THREADS-FIBERS OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: a monitor shared by threads and fibers lost a waiter or an increment"
+  echo "    $(printf '%s' "$mtf_out" | tail -1)"
   fails=$((fails + 1))
 fi
 
@@ -911,6 +1211,19 @@ else
   fails=$((fails + 1))
 fi
 
+# Thread.getStackTrace / StackTraceElement: frames reconstructed the way an
+# uncaught error's backtrace is, named like the JVM's (ns$fn). test.check's
+# clojure-test reporter walks this stack for an assertion's file:line.
+st_out="$($jolt run test/chez/stack-trace-test.clj 2>/dev/null)"
+if printf '%s' "$st_out" | grep -q 'STACK-TRACE OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: Thread.getStackTrace"
+  echo "    $(printf '%s' "$st_out" | grep STACK-TRACE-RESULT | tail -1)"
+  printf '%s' "$st_out" | grep 'stack-trace FAIL' | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # clojure.zip + clojure.data: the surface data.zip and cider-nrepl drive, including
 # the SHAPE of a diff result (its map arm is a seq, its vector/set arms are
 # vectors). Both load on require, so they cannot be corpus rows.
@@ -935,6 +1248,17 @@ if printf '%s' "$df_out" | grep -q 'DATAFY OK'; then
 else
   echo "  FAIL: clojure.datafy"
   printf '%s' "$df_out" | grep 'datafy FAIL' | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# jsonista.core (compatibility/): a file rather than corpus rows, so the
+# functions it calls have a caller code readers can see.
+jsn_test_out="$($jolt run test/chez/jsonista-test.clj 2>/dev/null)"
+if printf '%s' "$jsn_test_out" | grep -q 'JSONISTA OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: jsonista.core"
+  printf '%s' "$jsn_test_out" | grep -A2 'jsonista FAIL' | sed 's/^/    /'
   fails=$((fails + 1))
 fi
 
@@ -1013,6 +1337,28 @@ else
   fails=$((fails + 1))
 fi
 
+# clojure.core.async is not in all-ns / find-ns until it is REQUIRED. Its
+# channel primitives are native and interned at boot, which used to be enough to
+# make the namespace exist -- with 34 of its 130 vars. A tool that snapshots
+# namespaces out of all-ns (an SCI context copying ns-interns, a completion
+# index) then captured that subset and stood in for the real namespace with it.
+# A fresh process is the only place this is visible, hence a smoke case.
+check "[(some? (find-ns 'clojure.core.async)) (boolean (some #(= 'clojure.core.async (ns-name %)) (all-ns)))]" \
+      "[false false]"
+check "(do (require 'clojure.core.async) [(some? (find-ns 'clojure.core.async)) (contains? (ns-interns 'clojure.core.async) 'alts!!) (boolean (some #(= 'clojure.core.async (ns-name %)) (all-ns)))])" \
+      "[true true true]"
+# …and the primitives still resolve fully qualified without a require, as they
+# have since they were native: hiding the namespace from the ENUMERATION is the
+# whole change.
+check "(let [c (clojure.core.async/chan 1)] (clojure.core.async/>!! c 42) (clojure.core.async/<!! c))" "42"
+# ...and DESCRIBING one of those vars does not publish the namespace either.
+# (.ns v) and a var's :ns metadata both materialize the jns object for the name,
+# and printing a var goes through them -- so (pr-str (resolve 'clojure.core.async/chan))
+# used to put the three-quarters-empty namespace into all-ns, which is the exact
+# snapshot the deferral exists to prevent. Only a load / in-ns / create-ns lifts it.
+check "(do (pr-str (resolve 'clojure.core.async/chan)) (.ns (resolve 'clojure.core.async/chan)) (:ns (meta (resolve 'clojure.core.async/chan))) [(some? (find-ns 'clojure.core.async)) (boolean (some #(= 'clojure.core.async (ns-name %)) (all-ns)))])" \
+      "[false false]"
+
 # A channel transducer's ex-handler receives the ORIGINAL throwable, so ex-data
 # and ex-message survive. It used to be handed the raw raised condition, which
 # reaches jolt code as an opaque #object[:object] with all three nil.
@@ -1027,17 +1373,17 @@ fi
 
 # A throwing go/thread body reports to stderr (the JVM's uncaught-exception
 # handler behavior) while the channel still just closes: <!! stays nil.
-thr_out="$($jolt -e "(do (require '[clojure.core.async :as a]) (pr (a/<!! (a/thread (/ 1 0)))))" 2>/tmp/jolt-smoke-thr-err)"
-if [ "$thr_out" = "nil" ] && grep -q "Exception in go/thread body" /tmp/jolt-smoke-thr-err; then
+thr_out="$($jolt -e "(do (require '[clojure.core.async :as a]) (pr (a/<!! (a/thread (/ 1 0)))))" 2>"$tmp/jolt-smoke-thr-err")"
+if [ "$thr_out" = "nil" ] && grep -q "Exception in go/thread body" "$tmp/jolt-smoke-thr-err"; then
   pass=$((pass + 1))
 else
   echo "  FAIL: throwing (thread ...) should print an uncaught report and <!! nil"
-  echo "    stdout \`$thr_out\`; stderr: $(head -1 /tmp/jolt-smoke-thr-err)"
+  echo "    stdout \`$thr_out\`; stderr: $(head -1 "$tmp/jolt-smoke-thr-err")"
   fails=$((fails + 1))
 fi
 # Same for a raw Thread body.
-$jolt -e '(do (.start (Thread. (fn [] (throw (ex-info "boom" {}))))) (Thread/sleep 200))' 2>/tmp/jolt-smoke-thr2-err >/dev/null
-if grep -q "Exception in Thread body" /tmp/jolt-smoke-thr2-err; then
+$jolt -e '(do (.start (Thread. (fn [] (throw (ex-info "boom" {}))))) (Thread/sleep 200))' 2>"$tmp/jolt-smoke-thr2-err" >/dev/null
+if grep -q "Exception in Thread body" "$tmp/jolt-smoke-thr2-err"; then
   pass=$((pass + 1))
 else
   echo "  FAIL: a throwing Thread body should print an uncaught report"
@@ -1077,6 +1423,18 @@ if printf '%s' "$gerr" | grep -q 'needs :git/sha'; then
 else
   echo "  FAIL: a git dep without :git/sha should say so"
   echo "    got: $(printf '%s' "$gerr" | head -1)"
+  fails=$((fails + 1))
+fi
+
+# *compiler-options* {:direct-linking true} on the runtime compile spine
+# (#1377): direct calls, inlining and inference for the forms compiled under
+# it, and every way a later def can invalidate what they assumed.
+dl_out="$($jolt run test/chez/repl-direct-link-test.clj 2>&1)"
+if printf '%s' "$dl_out" | grep -q 'REPL-DL OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: direct-linking on the runtime spine"
+  printf '%s\n' "$dl_out" | head -5 | sed 's/^/    /'
   fails=$((fails + 1))
 fi
 
@@ -1131,6 +1489,72 @@ else
   fails=$((fails + 1))
 fi
 
+# clojure.data.json is bundled the same way: jolt's copy escapes a character
+# above U+FFFF as its surrogate pair, which upstream's per-.charAt escaper cannot
+# do over code-point strings. A project pulling org.clojure/data.json in still
+# gets jolt's copy, so the JSON it writes stays valid.
+mkdir -p "$bbshadow/src/clojure/data"
+printf '(ns clojure.data.json)\n(def marker :decoy)\n' > "$bbshadow/src/clojure/data/json.clj"
+djs_out="$(cd "$bbshadow" && JOLT_NO_DEVCACHE=1 "$bbs_jolt" -e '(do (require (quote [clojure.data.json :as j])) [(nil? (resolve (quote clojure.data.json/marker))) (j/write-str (str "a" (char 128077) (char 233)))])' 2>&1 | tail -1)"
+if [ "$djs_out" = '[true "\"a\\ud83d\\udc4d\\u00e9\""]' ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: bundled clojure.data.json (shadowed, or an astral char not escaped as a pair)"
+  echo "    want \`[true \"\\\"a\\\\ud83d\\\\udc4d\\\\u00e9\\\"\"]\` got \`$djs_out\`"
+  fails=$((fails + 1))
+fi
+rm -f "$bbshadow/src/clojure/data/json.clj"; rmdir "$bbshadow/src/clojure/data" "$bbshadow/src/clojure" 2>/dev/null
+
+# cheshire.core is bundled too, over that data.json, for babashka scripts that
+# name it: real cheshire wraps Jackson, so a project's copy could never load.
+# Its writer keeps a keyword key's namespace, as cheshire does, where data.json
+# writes {:a/b 1} as {"b":1}.
+mkdir -p "$bbshadow/src/cheshire"
+printf '(ns cheshire.core)\n(def marker :decoy)\n' > "$bbshadow/src/cheshire/core.clj"
+chs_out="$(cd "$bbshadow" && JOLT_NO_DEVCACHE=1 "$bbs_jolt" -e '(do (require (quote [cheshire.core :as c])) [(nil? (resolve (quote cheshire.core/marker))) (c/generate-string {:a/b [1 1/2]}) (c/parse-string "{\"k\":[1]}" true)])' 2>&1 | tail -1)"
+if [ "$chs_out" = '[true "{\"a/b\":[1,0.5]}" {:k [1]}]' ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: bundled cheshire.core (shadowed, or not cheshire's output)"
+  echo "    want \`[true \"{\\\"a/b\\\":[1,0.5]}\" {:k [1]}]\` got \`$chs_out\`"
+  fails=$((fails + 1))
+fi
+rm -f "$bbshadow/src/cheshire/core.clj"; rmdir "$bbshadow/src/cheshire" 2>/dev/null
+
+# jsonista.core is bundled the same way, for muuntaja and other libraries
+# written against it (#1683). A project that depends on metosin/jsonista still
+# gets jolt's copy: the real one is Jackson and could never load. A mapper
+# answers instance? ObjectMapper, as muuntaja tests it.
+mkdir -p "$bbshadow/src/jsonista"
+printf '(ns jsonista.core)\n(def marker :decoy)\n' > "$bbshadow/src/jsonista/core.clj"
+jsn_out="$(cd "$bbshadow" && JOLT_NO_DEVCACHE=1 "$bbs_jolt" -e '(do (require (quote [jsonista.core :as j])) [(nil? (resolve (quote jsonista.core/marker))) (j/write-value-as-string {:a/b [1 1/2]}) (j/read-value "{\"k\":[1]}" j/keyword-keys-object-mapper) (instance? com.fasterxml.jackson.databind.ObjectMapper (j/object-mapper))])' 2>&1 | tail -1)"
+if [ "$jsn_out" = '[true "{\"a/b\":[1,0.5]}" {:k [1]} true]' ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: bundled jsonista.core (shadowed, or not jsonista's output)"
+  echo "    want \`[true \"{\\\"a/b\\\":[1,0.5]}\" {:k [1]} true]\` got \`$jsn_out\`"
+  fails=$((fails + 1))
+fi
+rm -f "$bbshadow/src/jsonista/core.clj"; rmdir "$bbshadow/src/jsonista" 2>/dev/null
+
+# bencode.core is bundled like babashka does. It's the library's own file, so a
+# project declaring nrepl/bencode keeps its own copy.
+bnc_dir="$(mktemp -d)"
+printf '%s\n' "(require '[bencode.core :as b])" \
+  '(let [o (java.io.ByteArrayOutputStream.)]' \
+  '  (b/write-bencode o {"op" "eval" :id 7})' \
+  '  (let [m (b/read-bencode (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.toByteArray o))))]' \
+  '    (println (String. (.toByteArray o) "UTF-8") (get m "id") (String. (get m "op") "UTF-8"))))' > "$bnc_dir/client.clj"
+bnc_out="$(cd "$bnc_dir" && JOLT_NO_DEVCACHE=1 "$bbs_jolt" client.clj 2>&1 | tail -1)"
+if [ "$bnc_out" = 'd2:idi7e2:op4:evale 7 eval' ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: a bare script requiring bencode.core"
+  echo "    want \`d2:idi7e2:op4:evale 7 eval\` got \`$bnc_out\`"
+  fails=$((fails + 1))
+fi
+rm -rf "$bnc_dir"
+
 # ...and the escape hatch: a project that DECLARES it supplies the namespace
 # itself gets its own copy, with no supplement interned over it. Without one,
 # "jolt always wins" would be a thing a project could not get out of.
@@ -1170,6 +1594,109 @@ else
 fi
 rm -rf "$bbshadow"
 
+# jolt.profile — execution counts from the compile-profile counters, mapped back
+# to the fixture's lines and fns. The file self-checks and prints one marker.
+profile_out="$($jolt run test/chez/profile-test.clj 2>/dev/null)"
+if printf '%s' "$profile_out" | grep -q 'PROFILE-TEST OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: jolt.profile"
+  printf '%s\n' "$profile_out" | grep FAIL | head -5 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# JOLT_PROFILE instruments the whole run and prints the report on stderr at exit:
+# fib(10) is 177 calls, so the fixture's fn row carries that count. The fixture
+# is required, and a first run without the profiler leaves its fasl in the AOT
+# cache (synchronously, so it is there): the profiled run has to compile it
+# again with counters instead of loading that.
+profile_cache="$(mktemp -d)"
+profile_roots='{:paths ["test/chez/fixtures"]}'
+JOLT_CACHE_DIR="$profile_cache" JOLT_AOT_ASYNC=0 \
+  $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj >/dev/null 2>&1
+profile_env_err="$(JOLT_CACHE_DIR="$profile_cache" JOLT_PROFILE=1 \
+  $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj 2>&1 >/dev/null)"
+rm -rf "$profile_cache"
+if printf '%s' "$profile_env_err" | grep 'profile-fixture/fib' | grep -q '177'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: JOLT_PROFILE report at exit"
+  printf '%s\n' "$profile_env_err" | head -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# jolt.debug — frames with their locals for a caught throwable, from code loaded
+# under jolt.profile's :debug mode, and the break hook. The file self-checks.
+debug_out="$($jolt run test/chez/debug-test.clj 2>/dev/null)"
+if printf '%s' "$debug_out" | grep -q 'DEBUG-TEST OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: jolt.debug"
+  printf '%s\n' "$debug_out" | grep FAIL | head -5 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# JOLT_PROFILE=debug compiles the whole run for jolt.debug. As with the counters,
+# a fasl of the fixture an earlier plain run left in the AOT cache must not stand
+# in for the debug compile, or the throwing frame has no locals.
+debug_cache="$(mktemp -d)"
+JOLT_CACHE_DIR="$debug_cache" JOLT_AOT_ASYNC=0 \
+  $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj >/dev/null 2>&1
+debug_env_out="$(JOLT_CACHE_DIR="$debug_cache" JOLT_PROFILE=debug \
+  $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj 2>&1)"
+rm -rf "$debug_cache"
+if [ "$debug_env_out" = '{x 21, y 42}' ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: JOLT_PROFILE=debug keeps locals"
+  printf '%s\n' "$debug_env_out" | head -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# jolt.profile's sampler — the sample client of the tick scheduler. hot spins three
+# times as long as cold, and the gate compares their shares with each other.
+sample_out="$($jolt run test/chez/sample-test.clj 2>/dev/null)"
+if printf '%s' "$sample_out" | grep -q 'SAMPLE-TEST OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: jolt.profile sampling"
+  printf '%s\n' "$sample_out" | grep FAIL | head -5 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# JOLT_PROFILE=sample samples the whole run and prints the report on stderr at
+# exit. Nothing is recompiled, so the AOT cache is left alone.
+sample_env_err="$(JOLT_PROFILE=sample $jolt -Sdeps '{:paths ["test/chez/fixtures"]}' \
+  run test/chez/fixtures/sample_env_main.clj 2>&1 >/dev/null)"
+if printf '%s' "$sample_env_err" | grep -q 'sample-fixture/spin'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: JOLT_PROFILE=sample report at exit"
+  printf '%s\n' "$sample_env_err" | head -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# Code from -e has no file to find its defs by; its fns are named from the
+# def forms themselves.
+profile_e_err="$(JOLT_PROFILE=1 $jolt -e '(defn f [n] (if (< n 2) n (+ (f (- n 1)) (f (- n 2))))) (f 10)' 2>&1 >/dev/null)"
+if printf '%s' "$profile_e_err" | grep -q 'user/f  '; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: JOLT_PROFILE names fns from -e"
+  printf '%s\n' "$profile_e_err" | head -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# Instrumenting turns trace frames on, which its counters resolve against;
+# turning it off puts JOLT_TRACE=0's setting back.
+profile_tf="$(JOLT_TRACE=0 $jolt -e "(require 'jolt.profile) (jolt.profile/instrument!) (jolt.profile/instrument! false) (prn (#'jolt.backend-scheme/trace-frames?))" 2>&1)"
+if [ "$profile_tf" = "false" ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: instrument! false restores trace frames (got $profile_tf)"
+  fails=$((fails + 1))
+fi
+
 # jolt.fs — the stdlib file-system API against a scratch temp dir (glob, copy-tree,
 # move, mtime round-trip, which). The file self-checks and prints one marker.
 fs_out="$($jolt run test/chez/fs-test.clj 2>/dev/null)"
@@ -1205,6 +1732,19 @@ else
   fails=$((fails + 1))
 fi
 
+# The FILE argument's path classification: relative paths belong to the project
+# directory, everything rooted is used as given. The Windows spellings (C:/x,
+# C:\x, //server/share, /x, C:x) are driven per platform — recognizing only a
+# leading "/" made `jolt C:/…/hello.clj` open "./C:/…/hello.clj" (#992).
+filearg_out="$($jolt run test/chez/file-arg-test.clj 2>&1)"
+if printf '%s' "$filearg_out" | grep -q 'FILE-ARG OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: FILE argument path classification"
+  printf '%s\n' "$filearg_out" | tail -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # java.net autoloads jolt.socket, in a FRESH process with no require: a program
 # reaching for InetAddress or NetworkInterface should not have to know which
 # namespace installs them, any more than it does on the JVM. Each of these is a
@@ -1214,6 +1754,49 @@ check '(pos? (count (enumeration-seq (java.net.NetworkInterface/getNetworkInterf
 check '(= "class java.net.Inet4Address" (str (class (java.net.InetAddress/getLoopbackAddress))))' 'true'
 # System properties read through the Properties API, not just as a map.
 check '(= (.getProperty (System/getProperties) "os.name") (System/getProperty "os.name"))' 'true'
+
+# user.home is the passwd entry's home directory, as on the JVM, so neither an
+# unset HOME nor one pointing elsewhere moves it. An unset HOME used to answer
+# "", and fs/expand-home then turned ~/.config into the relative path .config.
+# Android is skipped: bionic's passwd entry is made up, so HOME wins there.
+home_want=""
+if [ ! -e /system/bin/linker64 ] && [ ! -e /system/bin/linker ]; then
+  home_want="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+  if [ -z "$home_want" ] && command -v dscl >/dev/null 2>&1; then
+    home_want="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //')"
+  fi
+fi
+if [ "${#home_want}" -gt 1 ]; then
+  # Run from a scratch dir: with HOME unset, jolt's caches fall back to ./.jolt.
+  home_tmp="$(mktemp -d "$tmp/jolt-home.XXXXXX")"
+  home_jolt="$jolt_timeout $(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")"
+  home_prop='[(System/getProperty "user.home") (get (System/getProperties) "user.home")]'
+  for home_env in "env -u HOME" "env HOME=$home_tmp"; do
+    got="$(cd "$home_tmp" && $home_env JOLT_PWD="$home_tmp" $home_jolt -e "$home_prop" 2>/dev/null | tail -1)"
+    if [ "$got" = "[\"$home_want\" \"$home_want\"]" ]; then
+      pass=$((pass + 1))
+    else
+      echo "  FAIL: user.home under $home_env"
+      echo "    want \`$home_want\` twice got \`$got\`"
+      fails=$((fails + 1))
+    fi
+  done
+  # user.name is the same entry's pw_name: an unset or borrowed USER/LOGNAME
+  # does not change it (burinc/jolt#19)
+  name_want="$(id -un)"
+  name_prop='[(System/getProperty "user.name") (get (System/getProperties) "user.name")]'
+  for name_env in "env -u USER -u LOGNAME" "env USER=someoneelse LOGNAME=someoneelse"; do
+    got="$(cd "$home_tmp" && $name_env JOLT_PWD="$home_tmp" $home_jolt -e "$name_prop" 2>/dev/null | tail -1)"
+    if [ "$got" = "[\"$name_want\" \"$name_want\"]" ]; then
+      pass=$((pass + 1))
+    else
+      echo "  FAIL: user.name under $name_env"
+      echo "    want \`$name_want\` twice got \`$got\`"
+      fails=$((fails + 1))
+    fi
+  done
+  rm -rf "$home_tmp"
+fi
 
 # jolt.socket — the java.net.Socket/ServerSocket surface over real loopback TCP
 # (roundtrip, EOF, broken pipe, ephemeral ports, class model). Self-checks, one marker.
@@ -1261,6 +1844,21 @@ else
   elif [ -n "$props_out" ]; then
     echo "    (no verdict; last check reached was:)"
     printf '%s\n' "$props_out" | tail -3 | sed 's/^/    /'
+  fi
+  fails=$((fails + 1))
+fi
+
+# Class enumeration (#1663): jolt.host/class-names and all-classes.
+enum_out="$($jolt run test/chez/class-enum-test.clj 2>&1)"
+if printf '%s' "$enum_out" | grep -q 'CLASS-ENUM-TEST OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: class enumeration"
+  if printf '%s\n' "$enum_out" | grep -q '^FAIL'; then
+    printf '%s\n' "$enum_out" | grep '^FAIL' | head -5 | sed 's/^/    /'
+  elif [ -n "$enum_out" ]; then
+    echo "    (no verdict; last check reached was:)"
+    printf '%s\n' "$enum_out" | tail -3 | sed 's/^/    /'
   fi
   fails=$((fails + 1))
 fi
@@ -1322,14 +1920,45 @@ else
   fails=$((fails + 1))
 fi
 
-# Core reads no system file for its default zone: with TZ unset and no provider
-# registered it is UTC on every machine; a provider (jolt.time registers its
-# machine-zone lookup) is consulted before that; TZ wins over both.
-tzdefault_out="$(unset TZ; $jolt -e '[(.getID (java.util.TimeZone/getDefault)) (.format (java.text.SimpleDateFormat. "HH:mm zzz") (java.util.Date. 0)) (do (jolt.host/set-default-zone-provider! (fn [] "Asia/Tokyo")) (.getID (java.util.TimeZone/getDefault))) (.format (java.text.SimpleDateFormat. "HH:mm zzz") (java.util.Date. 0))]' 2>&1 | tail -1)"
-if [ "$tzdefault_out" = '["UTC" "00:00 UTC" "Asia/Tokyo" "09:00 JST"]' ]; then
+# The default zone is the machine's, as on the JVM: TimeZone/setDefault, else
+# TZ when set (empty TZ is UTC, as libc reads it), else the zone the system's
+# /etc/localtime link (or /etc/timezone) names, else a registered provider,
+# else UTC. It was UTC
+# here unless jolt.time happened to load first, so a zone-less
+# SimpleDateFormat parse moved by five hours depending on whether some
+# java.time class had been touched. The machine's zone is worked out the way
+# libc finds it, and a run with TZ unset must match one with TZ naming it.
+machine_zone_link="$(readlink /etc/localtime 2>/dev/null)"
+case "$machine_zone_link" in
+  (*/zoneinfo/*) machine_zone="${machine_zone_link##*/zoneinfo/}" ;;
+  (*) if [ -f /etc/timezone ]; then machine_zone="$(tr -d ' \n' < /etc/timezone)"; else machine_zone=; fi ;;
+esac
+# with no zone named by the system, core answers a provider's, else UTC
+machine_found="${machine_zone:+yes}"
+machine_zone="${machine_zone:-UTC}"
+tzmachine_expr='[(.getID (java.util.TimeZone/getDefault)) (.format (java.text.SimpleDateFormat. "yyyy-MM-dd HH:mm zzz Z") (java.util.Date. 1393632000000)) (.getHours (java.util.Date. 1393632000000)) (.get (doto (java.util.Calendar/getInstance) (.setTime (java.util.Date. 1393632000000))) java.util.Calendar/HOUR_OF_DAY) (.getTime (.parse (java.text.SimpleDateFormat. "dd-MM-yyyy HH:mm:ss") "24-03-2006 15:49:00")) (.getTimezoneOffset (java.util.Date. 0))]'
+tzmachine_out="$(unset TZ; $jolt -e "$tzmachine_expr" 2>&1 | tail -1)"
+tzmachine_ref="$(TZ="$machine_zone" $jolt -e "$tzmachine_expr" 2>&1 | tail -1)"
+case "$tzmachine_out" in
+  "[\"$machine_zone\" "*)
+    if [ "$tzmachine_out" = "$tzmachine_ref" ]; then pass=$((pass + 1))
+    else echo "  FAIL: default zone with TZ unset differs from TZ=$machine_zone: $tzmachine_out vs $tzmachine_ref"; fails=$((fails + 1)); fi ;;
+  *) echo "  FAIL: default zone with TZ unset is not the machine's ($machine_zone): $tzmachine_out"; fails=$((fails + 1)) ;;
+esac
+
+# A set but empty TZ is UTC (libc's reading), not the machine's zone. A
+# registered provider answers only where the system names no zone; TZ beats
+# it, and TimeZone/setDefault beats TZ.
+tzdefault_out="$(TZ= $jolt -e '[(.getID (java.util.TimeZone/getDefault)) (.format (java.text.SimpleDateFormat. "HH:mm zzz") (java.util.Date. 0))]' 2>&1 | tail -1)"
+tzprov_out="$(unset TZ; $jolt -e '(do (jolt.host/set-default-zone-provider! (fn [] "Asia/Tokyo")) (.getID (java.util.TimeZone/getDefault)))' 2>&1 | tail -1)"
+tzprovtz_out="$(TZ=UTC $jolt -e '(do (jolt.host/set-default-zone-provider! (fn [] "Asia/Tokyo")) (.getID (java.util.TimeZone/getDefault)))' 2>&1 | tail -1)"
+tzset_out="$(TZ=UTC $jolt -e '(do (java.util.TimeZone/setDefault (java.util.TimeZone/getTimeZone "Asia/Tokyo")) [(.getID (java.util.TimeZone/getDefault)) (.format (java.text.SimpleDateFormat. "HH:mm zzz") (java.util.Date. 0)) (do (java.util.TimeZone/setDefault nil) (.getID (java.util.TimeZone/getDefault)))])' 2>&1 | tail -1)"
+if [ -n "$machine_found" ]; then tzprov_want="\"$machine_zone\""; else tzprov_want='"Asia/Tokyo"'; fi
+if [ "$tzdefault_out" = '["UTC" "00:00 UTC"]' ] && [ "$tzprov_out" = "$tzprov_want" ] && [ "$tzprovtz_out" = '"UTC"' ] \
+   && [ "$tzset_out" = '["Asia/Tokyo" "09:00 JST" "UTC"]' ]; then
   pass=$((pass + 1))
 else
-  echo "  FAIL: default zone without TZ is UTC, then the provider's: $tzdefault_out"
+  echo "  FAIL: empty TZ is UTC, the machine over a provider, TZ over both, setDefault over TZ: $tzdefault_out / $tzprov_out (want $tzprov_want) / $tzprovtz_out / $tzset_out"
   fails=$((fails + 1))
 fi
 
@@ -1458,6 +2087,23 @@ else
   fails=$((fails + 1))
 fi
 
+# jolt.ffi typed array moves — read-array / write-array wider than a byte,
+# decoded straight into the array's flvector or fxvector backing, held to the
+# element loop they replaced. Self-checks, one marker; same capture rules.
+ffityped_out="$($jolt run test/chez/jolt-ffi-typed-array-test.clj 2>&1)"
+if printf '%s' "$ffityped_out" | grep -q 'JOLT-FFI-TYPED-ARRAY-TEST OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: jolt.ffi typed array moves"
+  if printf '%s\n' "$ffityped_out" | grep -q '^FAIL'; then
+    printf '%s\n' "$ffityped_out" | grep '^FAIL' | head -5 | sed 's/^/    /'
+  elif [ -n "$ffityped_out" ]; then
+    echo "    (no verdict; last check reached was:)"
+    printf '%s\n' "$ffityped_out" | tail -3 | sed 's/^/    /'
+  fi
+  fails=$((fails + 1))
+fi
+
 # jolt.fibers — the public lower-level fiber API (spawn/join/monitor!, states,
 # knobs) over the carrier pool. Self-checks, one marker; same capture rules as
 # the socket gate above.
@@ -1471,6 +2117,23 @@ else
   elif [ -n "$fib_out" ]; then
     echo "    (no verdict; last check reached was:)"
     printf '%s\n' "$fib_out" | tail -3 | sed 's/^/    /'
+  fi
+  fails=$((fails + 1))
+fi
+
+# jolt.fibers pools — carrier pools besides the default one: spawn into one,
+# shut it down, and a carrier pinned by a blocking foreign call holding up only
+# its own pool's fibers.
+pools_out="$($jolt run test/chez/jolt-fiber-pools-test.clj 2>&1)"
+if printf '%s' "$pools_out" | grep -q 'JOLT-FIBER-POOLS-TEST OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: jolt.fibers pools"
+  if printf '%s\n' "$pools_out" | grep -q '^FAIL'; then
+    printf '%s\n' "$pools_out" | grep '^FAIL' | head -5 | sed 's/^/    /'
+  elif [ -n "$pools_out" ]; then
+    echo "    (no verdict; last check reached was:)"
+    printf '%s\n' "$pools_out" | tail -3 | sed 's/^/    /'
   fi
   fails=$((fails + 1))
 fi
@@ -1491,8 +2154,22 @@ fi
 process_log="$(mktemp)"
 # JOLT_EXE names the jolt under test for the cases that spawn a child jolt, so a
 # built binary tests itself rather than whatever `jolt` is on PATH.
+#
+# The 120s cap above is sized for a sub-second invocation. This one is a file of
+# two hundred checks, most of them spawning a child jolt and many sleeping for a
+# signal to land: 31s on an idle Mac, ~50s on the Android runner inside its
+# shard. When the cap or anything else ended it mid-check, `|| true` threw the
+# exit status away and all the gate could say was "no verdict". It gets a cap of
+# its own, and the status of a run that ends without a verdict is reported.
+process_cap="${JOLT_SMOKE_PROCESS_TIMEOUT:-600}"
+if [ -n "$cap_cmd" ]; then
+  process_jolt="$cap_cmd $process_cap $jolt_bin"
+else
+  process_jolt="$jolt_bin"
+fi
 JOLT_EXE="$(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")" \
-  $jolt run test/chez/process-test.clj >"$process_log" 2>&1 || true
+  $process_jolt run test/chez/process-test.clj >"$process_log" 2>&1
+process_rc=$?
 process_out="$(cat "$process_log")"
 if printf '%s' "$process_out" | grep -q 'PROCESS-TEST OK'; then
   pass=$((pass + 1))
@@ -1503,11 +2180,14 @@ else
   # line then names the check that blocked. Never nothing.
   if printf '%s\n' "$process_out" | grep -q '^FAIL'; then
     printf '%s\n' "$process_out" | grep '^FAIL' | head -5 | sed 's/^/    /'
+  elif [ "$process_rc" = 124 ]; then
+    echo "    (timed out after ${process_cap}s; the check running then was the last below)"
+    printf '%s\n' "$process_out" | tail -6 | sed 's/^/    /'
   elif [ -n "$process_out" ]; then
-    echo "    (no verdict; last check reached was:)"
+    echo "    (no verdict, exit $process_rc; last check reached was:)"
     printf '%s\n' "$process_out" | tail -6 | sed 's/^/    /'
   else
-    echo "    (no output at all — died or was killed before its first check)"
+    echo "    (no output at all, exit $process_rc — died or was killed before its first check)"
   fi
   fails=$((fails + 1))
 fi
@@ -1549,7 +2229,7 @@ if [ -n "$cpu_want" ]; then
   check '(jolt.host/available-processors)' "$cpu_want"
   # pmap sizes its look-ahead window from it, so a broken count degrades pmap
   # rather than failing it — assert the seam is wired, not just present.
-  check '(count (pmap inc (range 100)))' '100'
+  check '(let [n (count (pmap inc (range 100)))] (shutdown-agents) n)' '100'
 fi
 
 # jolt.parser — the general parser-combinator core, running rm-hull/jasentaa's
@@ -1571,6 +2251,45 @@ if printf '%s' "$infix_out" | grep -q 'INFIX OK'; then
 else
   echo "  FAIL: infix"
   printf '%s\n' "$infix_out" | grep FAIL | head -5 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# jolt.parinfer — the parinfer.js port, replaying parinfer.js's own case suite
+# (indent, paren and smart mode). The file self-checks and prints one marker.
+parinfer_out="$($jolt run test/chez/parinfer-test.clj 2>/dev/null)"
+if printf '%s' "$parinfer_out" | grep -q 'PARINFER OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: parinfer"
+  printf '%s\n' "$parinfer_out" | grep -v OK | head -5 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# jolt.reload — the clj-reload port, running clj-reload's own parse, core and
+# keep suites. They rewrite fixture files and restore them, so they run from a
+# scratch copy of test/chez/reload with that copy as the working directory.
+reload_dir="$(mktemp -d)"
+cp -R test/chez/reload/. "$reload_dir"
+reload_jolt="$jolt_timeout $(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")"
+reload_out="$(cd "$reload_dir" && JOLT_PWD="$reload_dir" JOLT_RELOAD_AUTO_INIT=false $reload_jolt run run.clj 2>&1)"
+if printf '%s' "$reload_out" | grep -q 'RELOAD OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: jolt.reload"
+  printf '%s\n' "$reload_out" | grep -E 'FAIL|ERROR|expected|actual' | head -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+rm -rf "$reload_dir"
+
+# jolt.line-editor — the interactive REPL's editing model, driven without a
+# terminal: parinfer-balanced typing and deleting, the Enter rule, newline
+# indentation, key decoding and layout. The file self-checks.
+line_editor_out="$($jolt run test/chez/line-editor-test.clj 2>/dev/null)"
+if printf '%s' "$line_editor_out" | grep -q 'LINE-EDITOR OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: line-editor"
+  printf '%s\n' "$line_editor_out" | grep -v OK | head -5 | sed 's/^/    /'
   fails=$((fails + 1))
 fi
 
@@ -1632,6 +2351,18 @@ if printf '%s' "$loader_out" | grep -q 'LOADER OK'; then
 else
   echo "  FAIL: loader reload/rollback/reader-throw"
   printf '%s\n' "$loader_out" | grep FAIL | head -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# Static member sites (Class/member) cache their resolution; a member added or
+# replaced later, a mutable static set later, and the uncached path's errors must
+# all still come through a warm site.
+static_site_out="$($jolt run test/chez/static-site-test.clj 2>/dev/null)"
+if printf '%s' "$static_site_out" | grep -q 'STATIC SITES OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: static member site caching"
+  printf '%s\n' "$static_site_out" | grep FAIL | head -8 | sed 's/^/    /'
   fails=$((fails + 1))
 fi
 
@@ -1778,6 +2509,15 @@ else
   echo "  FAIL: bare-directory standalone build (embedded runtime sources)"
   fails=$((fails + 1))
 fi
+# JOLT_PROFILE=sample in a built binary: the launcher starts the sampler, and the
+# report prints at exit without jolt.profile, which this app does not require.
+if [ -x "$bare/app/app" ] \
+   && JOLT_PROFILE=sample "$bare/app/app" 2>&1 >/dev/null | grep -q '^jolt.profile: '; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: JOLT_PROFILE=sample in a built binary"
+  fails=$((fails + 1))
+fi
 rm -rf "$bare"
 
 # A stale PWD does not decide where relative paths resolve. PWD is a shell
@@ -1845,15 +2585,156 @@ check '(let [u (str (random-uuid))] [(count u) (nth u 14) (contains? #{\8 \9 \a 
 # checked it, and the failure surfaces much later as a port that outlived its
 # server, which nobody attributes to the right change.
 #
-# Asks the descriptor itself — fcntl(F_GETFD) & FD_CLOEXEC — on an ephemeral
-# port, so no subprocess and no fixed port number are involved. It asserts the
-# PROPERTY, not one mechanism: macOS reaches it through the fcntl in
-# close-on-exec! (verified: removing that call turns this red here), Linux
-# through SOCK_CLOEXEC on socket() as well, so each platform checks the path it
-# actually relies on. POSIX only — Windows has no FD_CLOEXEC (it controls
-# inheritance with HANDLE_FLAG_INHERIT), so there this asserts nothing rather
-# than asserting the wrong thing.
-check '(do (require (quote jolt.nrepl)) (if jolt.nrepl/windows? :close-on-exec (let [fd (jolt.nrepl/listen-socket 0) flags (jolt.nrepl/c-fcntl fd 1 0)] (jolt.nrepl/c-close fd) (if (pos? (bit-and flags 1)) :close-on-exec :inheritable))))' ':close-on-exec'
+# Asks the descriptor itself, on an ephemeral port, so no subprocess and no fixed
+# port number are involved: native/close-on-exec? reads FD_CLOEXEC on POSIX and
+# HANDLE_FLAG_INHERIT on Windows.
+# nREPL eval streams *out* as it is flushed (#1153): the eval itself sees the
+# chunk its first println sent before it returns, and the built-in op sends
+# each flush as its own `out` ahead of the value. A trailing print that never
+# flushed still goes out before `done`. The two-argument evaluate still
+# captures and returns :out whole, for middleware written against it.
+check '(do (require (quote jolt.nrepl)) (def seen (atom [])) (let [r (jolt.nrepl/evaluate "(println :a) (let [n (count @user/seen)] (println :b) n)" "user" {:out #(swap! seen conj %)})] [(:value r) (:out r) @seen]))' '["1" "" [":a\n" ":b\n"]]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(print \"a\") (println \"b\") (print \"c\") :v" :reply #(swap! sent conj %)}) (mapv #(or (get % "out") (get % "value")) @sent)))' '["ab\n" "c" ":v"]'
+check '(do (require (quote jolt.nrepl)) (:out (jolt.nrepl/evaluate "(println 1) 2" "user")))' '"1\n"'
+# A lazy result is realized while it is printed, and what it prints along the
+# way is the eval's output: it used to be printed after the *out* capture had
+# ended, so it went to the server's own stdout and the client never saw it. An
+# error while printing is the eval's error (JVM nREPL's :print-eval-result),
+# not a crash of the handler; *1 still holds the value, as on the JVM.
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(map (fn [x] (println \"side\" x) x) [1 2])" :reply #(swap! sent conj %)}) (mapv #(or (get % "out") (get % "value")) @sent)))' '["side 1\n" "side 2\n" "(1 2)"]'
+check '(do (require (quote jolt.nrepl)) ((juxt :value :out) (jolt.nrepl/evaluate "(map (fn [x] (println \"side\" x) x) [1 2])" "user")))' '["(1 2)" "side 1\nside 2\n"]'
+check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "(map (fn [x] (/ 1 x)) [0])" "user")] [(:value r) (first (clojure.string/split-lines (:err r))) (identical? (:ex r) *e) (class *e) (seq? *1) (:err-msg r)]))' '[nil "Divide by zero" true java.lang.ArithmeticException true "Error printing return value (ArithmeticException) at (REPL:1).\nDivide by zero\n"]'
+# The trace on an eval error is the error's own, cut where the eval began: a
+# reader error in the eval'd text has none (cli-core.ss omits it too), where it
+# used to show whatever the thread had last called (the chunk writer, or an
+# unrelated middleware fn). A runtime error keeps the user frames, without
+# jolt.nrepl's or the CLI's below them, and last-error-backtrace agrees.
+check '(do (require (quote jolt.nrepl)) (jolt.host/enable-trace!) (jolt.nrepl/evaluate "(defn bt-f [x] (/ x 0)) (defn bt-g [x] (inc (bt-f x)))" "user" {:out (fn [_])}) (let [r1 (jolt.nrepl/evaluate "(bt-g 1)" "user" {:out (fn [_])}) bt1 (jolt.nrepl/last-error-backtrace) r2 (jolt.nrepl/evaluate "(defn broken [x]" "user" {:out (fn [_])})] [(boolean (re-find #"user/bt-f" (:err r1))) (boolean (re-find #"user/bt-g" (:err r1))) (boolean (re-find #"jolt\.nrepl/|jolt\.main/" (:err r1))) (= (:err r1) (str "Divide by zero\n" bt1)) (:err r2) (jolt.nrepl/last-error-backtrace)]))' '[true true false true "EOF while reading" nil]'
+# A fn eval'd over the connection that fails in a tail call is named the way
+# clojure.main names it, from the frames the trace recovers.
+check '(do (require (quote jolt.nrepl)) (jolt.host/enable-trace!) (jolt.nrepl/evaluate "(defn nf [x] (/ x 0))" "user") (:err-msg (jolt.nrepl/evaluate "(nf 1)" "user")))' '"Execution error (ArithmeticException) at user/nf (REPL:1).\nDivide by zero\n"'
+# a frame with no line names its fn's definition line, as the JVM's frame does, not the call site's
+check '(do (require (quote jolt.nrepl)) (:err-msg (jolt.nrepl/evaluate "\n\n(defn nf3 [x] (/ x 0))\n\n(nf3 1)" "user")))' '"Execution error (ArithmeticException) at user/nf3 (REPL:3).\nDivide by zero\n"'
+# an error while printing the value: the trace stops at the server's pr-str
+check '(do (require (quote jolt.nrepl)) (boolean (some #(= "pr-str" (clojure.string/trim %)) (clojure.string/split-lines (:err (jolt.nrepl/evaluate "(map (fn [x] (/ 1 x)) [0])" "user"))))))' 'false'
+# An eval error goes out as JVM nREPL sends it: err in clojure.main/err->msg's
+# words, then ex / root-ex as the CLASS of the exception and of its root cause
+# with eval-error, then done on its own. A read error is wrapped in an
+# ExceptionInfo there, so that is what ex names.
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(throw (ex-info \"outer\" {} (ArithmeticException. \"inner\")))" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Execution error (ArithmeticException) at (REPL:1).\ninner\n"} {"ex" "class clojure.lang.ExceptionInfo", "root-ex" "class java.lang.ArithmeticException", "status" ["eval-error"]} {"status" ["done"]}]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(defn broken [x]" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Syntax error reading source at (REPL:1:17).\nEOF while reading\n"} {"ex" "class clojure.lang.ExceptionInfo", "root-ex" "class java.lang.RuntimeException", "status" ["eval-error"]} {"status" ["done"]}]'
+check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "1\n\n(/ 1 0)" "user")] [(:err r) (:err-msg r) (:ex-class r) (:root-ex-class r)]))' '["Divide by zero" "Execution error (ArithmeticException) at (REPL:3).\nDivide by zero\n" "class java.lang.ArithmeticException" "class java.lang.ArithmeticException"]'
+# Called from a fn that keeps its frame, as an nREPL server's session worker
+# does. evaluate's own frames don't always make it into the trace, so a cut at
+# them missed: the caller's frame then named the error's location.
+check '(do (require (quote jolt.nrepl)) (defn ev-caller [] (let [r (jolt.nrepl/evaluate "(/ 1 0)" "user")] r)) (let [r (ev-caller)] [(:err-msg r) (:err r)]))' '["Execution error (ArithmeticException) at (REPL:1).\nDivide by zero\n" "Divide by zero"]'
+check '(do (require (quote jolt.nrepl)) (defn ev-caller [] (let [r (jolt.nrepl/evaluate "(/ 1 0)" "user" {:out (fn [_])})] r)) (let [r (ev-caller)] [(:err-msg r) (:err r)]))' '["Execution error (ArithmeticException) at (REPL:1).\nDivide by zero\n" "Divide by zero"]'
+check '(do (require (quote jolt.nrepl)) (jolt.nrepl/evaluate "(defn nf [x] (/ x 0))" "user") (defn ev-caller [] (let [r (jolt.nrepl/evaluate "(nf 1)" "user" {:out (fn [_])})] r)) (:err-msg (ev-caller)))' '"Execution error (ArithmeticException) at user/nf (REPL:1).\nDivide by zero\n"'
+# A fn the caller's stack also holds is still the eval'd code's frame when the
+# code calls it: only the trace's outer end is the caller's.
+check '(do (require (quote jolt.nrepl)) (jolt.nrepl/evaluate "(defn nf [x] (let [r (/ x 0)] r))" "user") (defn g [f] (let [r (f)] r)) (defn ev-caller [] (let [r (jolt.nrepl/evaluate "(let [v (g (fn [] (let [q (nf 1)] q)))] v)" "user" {:out (fn [_])})] r)) (let [r (g ev-caller)] (vec (remove #(re-find #"\$" %) (map clojure.string/trim (rest (clojure.string/split-lines (:err r))))))))' '["trace:" "user/nf" "user/g"]'
+check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "(let [a] a)" "user")] [(:err-msg r) (:ex-class r)]))' '["Syntax error macroexpanding clojure.core/let at (REPL:1:1).\nBad binding form, expected matched symbol expression pairs\n" "class clojure.lang.Compiler$CompilerException"]'
+check '(do (require (quote jolt.nrepl)) (let [e (ex-info "boom" {:a 1})] [(jolt.nrepl/err->msg e) (jolt.nrepl/err->msg e {:line 4})]))' '["Execution error (ExceptionInfo).\nboom\n" "Execution error (ExceptionInfo) at (REPL:4).\nboom\n"]'
+# An undefined name is a compile error over nREPL as it is on the JVM and in
+# `jolt -e` / `jolt repl`. evaluate used to bind *allow-unresolved-vars* true,
+# so `x` interned an unbound var and returned it, and (defn f [] later) compiled
+# a reference to nothing. A forward reference across evals takes a declare.
+check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "(zqx-undefined 1)" "user") d (jolt.nrepl/evaluate "(defn zqx-f [] zqx-later)" "user") ok (jolt.nrepl/evaluate "(declare zqx-fwd) (defn zqx-g [] zqx-fwd)" "user")] [(:value r) (:err r) (:value d) (some? (:err d)) (:value ok) (:err ok) (some? (resolve (quote user/zqx-undefined)))]))' '[nil "Unable to resolve symbol: zqx-undefined in this context" nil true "#'"'"'user/zqx-g" nil false]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(zqx-undefined 1)" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Syntax error compiling at (REPL:1:1).\nUnable to resolve symbol: zqx-undefined in this context\n"} {"ex" "class clojure.lang.Compiler$CompilerException", "root-ex" "class clojure.lang.Compiler$CompilerException", "status" ["eval-error"]} {"status" ["done"]}]'
+# *eval-wrapper*: evaluate calls it with a thunk of the evaluation, for an eval
+# and a load, inside its *ns* binding and its own try, so a throw reaches the
+# wrapper before evaluate catches it (a break handler before the stack unwinds
+# sits there). Unbound, nil, it evaluates directly.
+check '(do (require (quote jolt.nrepl)) (def seen (atom [])) (binding [jolt.nrepl/*eval-wrapper* (fn [thunk] (swap! user/seen conj (str *ns*)) (thunk))] [(:value (jolt.nrepl/evaluate "(+ 1 2)" "user")) (:value (jolt.nrepl/evaluate "(+ 2 2)" "user" {:load true})) @user/seen]))' '["3" "4" ["user" "user"]]'
+check '(do (require (quote jolt.nrepl)) (def seen (atom nil)) (let [r (binding [jolt.nrepl/*eval-wrapper* (fn [thunk] (try (thunk) (catch Throwable t (reset! user/seen (ex-message t)) (throw t))))] (jolt.nrepl/evaluate "(/ 1 0)" "user"))] [@user/seen (:err r)]))' '["Divide by zero" "Divide by zero"]'
+check '(do (require (quote jolt.nrepl)) (nil? jolt.nrepl/*eval-wrapper*))' 'true'
+# eval-string / load-string with a source path, as Compiler.load takes one: the
+# forms carry it as :file and *file* / *source-path* are the path and its name;
+# without one nothing changes. clojure.core/load-string still takes the string
+# alone. evaluate's :file and the load-file op's file-path go the same way.
+check '(do (jolt.host/eval-string "(defn nes-f [] 1)" "/tmp/nes/a.clj") [(:file (meta (var user/nes-f))) (:line (meta (var user/nes-f))) (jolt.host/eval-string "*file*" "/tmp/nes/a.clj") (jolt.host/eval-string "*source-path*" "/tmp/nes/a.clj")])' '["/tmp/nes/a.clj" 1 "/tmp/nes/a.clj" "a.clj"]'
+check '(do (jolt.host/eval-string "(defn nes-g [] 1)") [(:file (meta (var user/nes-g))) (nil? (jolt.host/eval-string "*file*"))])' '["NO_SOURCE_FILE" true]'
+check '(do (jolt.host/load-string "(ns nes.b) (defn h [] 2)" "/tmp/nes/b.clj") [(:file (meta (resolve (quote nes.b/h)))) (str *ns*)])' '["/tmp/nes/b.clj" "user"]'
+check '(try (load-string "1" "/tmp/nes/c.clj") :no-throw (catch Throwable _ :arity))' ':arity'
+check '(do (require (quote jolt.nrepl)) (jolt.nrepl/evaluate "(ns nes.d) (defn k [] 3)" "user" {:load true :file "/tmp/nes/d.clj"}) (:file (meta (resolve (quote nes.d/k)))))' '"/tmp/nes/d.clj"'
+check '(do (require (quote jolt.nrepl)) ((var jolt.nrepl/built-in-handler) {"op" "load-file" "file" "(ns nes.e) (defn m [] 4)" "file-path" "/tmp/nes/e.clj" "file-name" "e.clj" :reply (fn [_])}) (:file (meta (resolve (quote nes.e/m)))))' '"/tmp/nes/e.clj"'
+# A third argument names the source, as Compiler.load's sourceName: *source-path*
+# is that name, nil included. The load-file op passes the request's file-name, as
+# JVM nREPL does, rather than a name cut from file-path.
+check '[(jolt.host/eval-string "*source-path*" "/tmp/nes/a.clj" "zz.clj") (jolt.host/eval-string "*source-path*" "/tmp/nes/a.clj" nil) (jolt.host/load-string "[*file* *source-path*]" "src/nes/b.clj" "b2.clj")]' '["zz.clj" nil ["src/nes/b.clj" "b2.clj"]]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "load-file" "file" "[*file* *source-path*]" "file-path" "src/nes/f.clj" "file-name" "zz.clj" :reply #(swap! sent conj %)}) ((var jolt.nrepl/built-in-handler) {"op" "load-file" "file" "[*file* *source-path*]" "file-path" "/tmp/nes/g.clj" :reply #(swap! sent conj %)}) (keep #(get % "value") @sent)))' '("[\"src/nes/f.clj\" \"zz.clj\"]" "[\"/tmp/nes/g.clj\" nil]")'
+# Compiler.load wraps what a form's RUN throws in a CompilerException under
+# :execution, at the reader's position before the form (whitespace and commas
+# skipped, comments not), with the throw as its cause: load-string, load-reader
+# and load-file do, eval and eval-string do not. A compile diagnostic and a
+# CompilerException a nested load raised go through as they are.
+check '(try (load-string "nil\n (let [x 0] (/ 1 x))") (catch Throwable e [(str (class e)) (ex-message e) (ex-data e) (str (class (ex-cause e))) (ex-message (ex-cause e))]))' '["class clojure.lang.Compiler$CompilerException" "Syntax error macroexpanding at (2:2)." #:clojure.error{:phase :execution, :line 2, :column 2} "class java.lang.ArithmeticException" "Divide by zero"]'
+check '[(try (load-string "(/ 1 0)") (catch ArithmeticException e :arith) (catch RuntimeException e :rte)) (try (load-string "(/ 1 0)") (catch clojure.lang.Compiler$CompilerException e :ce)) (try (load-string "(/ 1 0)") (catch clojure.lang.ExceptionInfo e :ei) (catch Exception e :ex)) (instance? clojure.lang.IExceptionInfo (try (load-string "(/ 1 0)") (catch Exception e e)))]' '[:rte :ce :ex true]'
+check '[(str (try (load-string "(throw (ex-info \"boom\" {}))") (catch Exception e e))) (str (try (load-string "(/ 1 0)") (catch Exception e e))) (ex-data (try (load-string "\r\n;; c\n,, (/ 1 0)") (catch Exception e e))) (ex-message (try (load-string "1 2 (/ 1 0)") (catch Exception e e)))]' '["Syntax error macroexpanding at (1:1).\nboom" "Syntax error macroexpanding at (1:1)." #:clojure.error{:phase :execution, :line 2, :column 1} "Syntax error macroexpanding at (1:5)."]'
+check '[(try (load-string "(zqx)") (catch Throwable e (:clojure.error/phase (ex-data e)))) (try (eval (quote (/ 1 0))) (catch ArithmeticException e :arith)) (try (jolt.host/eval-string "(/ 1 0)") (catch ArithmeticException e :arith)) (let [e (try (load-string "1\n(load-string \"\\n(/ 1 0)\")") (catch Exception e e))] [(ex-message e) (str (class (ex-cause e)))]) (try (load-string "(ns zz)\n(/ 1 0)") (catch Exception e (str *ns*))) (try (load-reader (java.io.StringReader. "\n(/ 1 0)")) (catch Exception e (ex-message e)))]' '[:compile-syntax-check :arith :arith ["Syntax error macroexpanding at (2:1)." "class java.lang.ArithmeticException"] "user" "Syntax error macroexpanding at (2:1)."]'
+check '(let [f (java.io.File/createTempFile "lfw" ".clj") p (.getAbsolutePath f)] (spit f "(ns lfw)\n(/ 1 0)") (let [e (try (load-file p) (catch Exception e e))] [(= (ex-message e) (str "Syntax error macroexpanding at (" p ":2:1).")) (= p (:clojure.error/source (ex-data e))) (:clojure.error/phase (ex-data e)) (str (class (ex-cause e)))]))' '[true true :execution "class java.lang.ArithmeticException"]'
+check '(do (require (quote clojure.main)) (let [e (try (load-string "nil\n(/ 1 0)") (catch Exception e e))] [(str (class (clojure.main/root-cause e))) (subs (clojure.main/err->msg e) 0 36)]))' '["class clojure.lang.Compiler$CompilerException" "Execution error (ArithmeticException"]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "load-file" "file" "(ns nrx.a)\n(defn f [] (/ 1 0))\n(f)" "file-path" "/tmp/nrx/a.clj" "file-name" "a.clj" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Execution error (ArithmeticException) at nrx.a/f (a.clj:2).\nDivide by zero\n"} {"ex" "class clojure.lang.Compiler$CompilerException", "root-ex" "class clojure.lang.Compiler$CompilerException", "status" ["eval-error"]} {"status" ["done"]}]'
+check '(do (require (quote jolt.nrepl)) (let [stop (with-out-str (def st (jolt.nrepl/start 0 nil {:port-file nil}))) port (:port (meta st)) s (java.net.Socket. "127.0.0.1" (int port)) out (.getOutputStream s) in (.getInputStream s) code "(zqx-undefined 1)" msg (str "d4:code" (count code) ":" code "2:op4:evale") buf (byte-array 4096)] (.write out (.getBytes msg "ISO-8859-1")) (Thread/sleep 500) (let [n (.read in buf) r (String. buf 0 (max 0 n) "ISO-8859-1")] (.close s) (st) [(boolean (re-find #"Syntax error compiling at \(REPL:1:1\)\.\nUnable to resolve symbol: zqx-undefined in this context\n" r)) (boolean (re-find #"2:ex45:class clojure\.lang\.Compiler\$CompilerException" r)) (boolean (re-find #"5:value" r))])))' '[true true false]'
+# A diagnostic in text evaluated under a source path shows that text in its
+# snippet, not what the file on disk holds (an editor's unsaved buffer).
+check_loc '(let [f (java.io.File/createTempFile "esnip" ".clj")] (spit f "(ns es)\n\n(defn old-content [] 1)\n") (jolt.host/eval-string "(ns es)\n\n(defn h [] (zqx-snip 1))" (.getPath f)))' ' 3 | (defn h \[\] (zqx-snip 1))'
+check_no '(let [f (java.io.File/createTempFile "esnip" ".clj")] (spit f "(ns es)\n\n(defn old-content [] 1)\n") (jolt.host/eval-string "(ns es)\n\n(defn h [] (zqx-snip 1))" (.getPath f)))' 'old-content'
+# require is RT.load, which wraps the same way, naming the classpath file; a
+# required ns's own failure reaches its requirer's requirer as it is.
+rq="$(mktemp -d)"; mkdir -p "$rq/src/rqa"
+printf '{:paths ["src"]}\n' > "$rq/deps.edn"
+printf '(ns rqa.b)\n\n(/ 1 0)\n' > "$rq/src/rqa/b.clj"
+printf '(ns rqa.c (:require [rqa.b]))\n' > "$rq/src/rqa/c.clj"
+printf '%s\n' '(ns rqa.main (:require [clojure.main]))' '(defn -main [& _]' '  (let [e (try (require (quote rqa.b)) (catch Throwable e e))]' '    (prn [(str (class e)) (ex-message e) (ex-data e) (str (class (ex-cause e))) (str (class (clojure.main/root-cause e)))]))' '  (prn (try (require (quote rqa.b) :reload) (catch ArithmeticException _ :arith) (catch Exception _ :ex))))' > "$rq/src/rqa/main.clj"
+printf '%s\n' '(ns rqa.nest)' '(defn -main [& _] (prn (ex-message (try (require (quote rqa.c)) (catch Throwable e e)))))' > "$rq/src/rqa/nest.clj"
+rq_want='["class clojure.lang.Compiler$CompilerException" "Syntax error macroexpanding at (rqa/b.clj:3:1)." #:clojure.error{:phase :execution, :line 3, :column 1, :source "rqa/b.clj"} "class java.lang.ArithmeticException" "class clojure.lang.Compiler$CompilerException"]
+:ex'
+jx_check "require wraps a form's runtime throw" "$rq_want" \
+         "$(JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.main 2>/dev/null)"
+jx_check "a nested require's wrapper passes through" '"Syntax error macroexpanding at (rqa/b.clj:3:1)."' \
+         "$(JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.nest 2>/dev/null | tail -1)"
+# A namespace the AOT cache holds from a clean load, failing on a later run: the
+# hit throws, the namespace recompiles from source, and that load wraps.
+printf '(ns rqa.env)\n\n(when (System/getenv "RQ_BOOM") (/ 1 0))\n' > "$rq/src/rqa/env.clj"
+printf '%s\n' '(ns rqa.envm)' '(defn -main [& _] (let [e (try (require (quote rqa.env)) :ok (catch Throwable e e))] (prn (if (keyword? e) e [(ex-message e) (str (class (ex-cause e)))]))))' > "$rq/src/rqa/envm.clj"
+jx_check "a clean load fills the cache" ':ok' \
+         "$(JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
+jx_check "a warm hit that throws still wraps" '["Syntax error macroexpanding at (rqa/env.clj:3:1)." "class java.lang.ArithmeticException"]' \
+         "$(RQ_BOOM=1 JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
+rm -rf "$rq"
+# nREPL's err for a load's failure with no frame of the user's names the failing
+# form in the loaded text, from the wrapper: (REPL:2) for line 2 of the string.
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(load-string \"nil\\n(/ 1 0)\")" :reply #(swap! sent conj %)}) (get (first @sent) "err")))' '"Execution error (ArithmeticException) at (REPL:2).\nDivide by zero\n"'
+# The err text is the JVM's: jolt's "(did you mean …?)" stays on :err and the
+# exception's message, and is left out of err->msg.
+check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "(mapp inc [1])" "user")] [(:err-msg r) (boolean (re-find #"did you mean map" (:err r)))]))' '["Syntax error compiling at (REPL:1:1).\nUnable to resolve symbol: mapp in this context\n" true]'
+# A stray closing delimiter after the forms is a read error, raised once the
+# forms before it have run, by load-string, -e and an nREPL eval alike. It was
+# silently dropped. read-string reads one form and stops, so it still answers.
+check '(do (def ls-stray (atom 0)) [(try (load-string "(swap! ls-stray inc))") (catch :default e (ex-message e))) @ls-stray])' '["Unmatched delimiter: )" 1]'
+check '(read-string "1)")' '1'
+check_loc '(+ 1 2))' 'Unmatched delimiter: )'
+check '(do (require (quote jolt.nrepl)) (def ev-stray (atom 0)) (let [r (jolt.nrepl/evaluate "(swap! user/ev-stray inc) ]" "user")] [(:err r) @ev-stray]))' '["Unmatched delimiter: ]" 1]'
+stray_out="$($jolt -e '(println :ran) (+ 1 2))' 2>/dev/null)"; stray_rc=$?
+if [ "$stray_rc" -ne 0 ] && [ "$stray_out" = ":ran" ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: -e with a stray ) runs the forms before it, then fails"
+  echo "    want exit != 0 and stdout \`:ran\`, got $stray_rc and \`$stray_out\`"
+  fails=$((fails + 1))
+fi
+# Over the socket: the lazy result's output reaches the client as `out`.
+check '(do (require (quote jolt.nrepl)) (let [stop (with-out-str (def st (jolt.nrepl/start 0 nil {:port-file nil}))) port (:port (meta st)) s (java.net.Socket. "127.0.0.1" (int port)) out (.getOutputStream s) in (.getInputStream s) code "(map (fn [x] (println :side x) x) [1 2])" msg (str "d4:code" (count code) ":" code "2:op4:evale") buf (byte-array 4096)] (.write out (.getBytes msg "ISO-8859-1")) (Thread/sleep 500) (let [n (.read in buf) r (String. buf 0 (max 0 n) "ISO-8859-1")] (.close s) (st) [(boolean (re-find #"3:out\d+::side 1" r)) (boolean (re-find #"5:value5:\(1 2\)" r))])))' '[true true]'
+check '(do (require (quote jolt.nrepl) (quote [jolt.socket.native :as n])) (let [fd ((var jolt.nrepl/listen-socket) 0) c (n/close-on-exec? fd)] (n/c-close fd) (if c :close-on-exec :inheritable)))' ':close-on-exec'
+# The server end to end: an eval over TCP, then stop, then a second server on the
+# SAME port. stop used to close the listen fd under a blocked accept(), which on
+# Linux leaves the thread in accept() on a freed number; now it waits for the
+# accept loop to leave, and the restart is what proves the port came back.
+check '(do (require (quote jolt.nrepl)) (let [port (let [ss (java.net.ServerSocket. 0)] (try (.getLocalPort ss) (finally (.close ss)))) round (fn [] (let [stop (with-out-str (def st (jolt.nrepl/start port))) s (java.net.Socket. "127.0.0.1" (int port)) out (.getOutputStream s) in (.getInputStream s) msg "d4:code7:(+ 1 2)2:op4:evale" buf (byte-array 4096)] (.write out (.getBytes msg "ISO-8859-1")) (Thread/sleep 300) (let [n (.read in buf) r (String. buf 0 (max 0 n) "ISO-8859-1")] (.close s) (st) (boolean (re-find #"5:value1:3" r)))))] [(round) (round)]))' '[true true]'
+# Port 0: the kernel picks the port, and the banner, .nrepl-port and the stop
+# fn's :port metadata all name the one it bound. They used to report 0.
+check '(do (require (quote jolt.nrepl)) (let [banner (with-out-str (def st (jolt.nrepl/start 0))) port (:port (meta st)) file (slurp ".nrepl-port") s (java.net.Socket. "127.0.0.1" (int port)) out (.getOutputStream s) in (.getInputStream s) buf (byte-array 4096)] (.write out (.getBytes "d4:code7:(+ 1 2)2:op4:evale" "ISO-8859-1")) (Thread/sleep 300) (let [n (.read in buf) r (String. buf 0 (max 0 n) "ISO-8859-1")] (.close s) (st) [(pos? port) (= file (str port)) (boolean (re-find (re-pattern (str "on port " port " ")) banner)) (boolean (re-find #"5:value1:3" r))])))' '[true true true true]'
 
 # jolt.ffi/load-library's per-OS map form — documented since the FFI docs
 # existed, implemented only in 0.7.10 (it rendered the map to a string and
@@ -1878,6 +2759,67 @@ check '(do (set! *assert* false) *assert*)' 'false'
 check '(do (load-string "(set! *unchecked-math* true) :x") *unchecked-math*)' 'false'
 check '(do (load-string "(set! *warn-on-reflection* true) :x") *warn-on-reflection*)' 'false'
 check '(do (load-string "(set! *assert* false) :x") *assert*)' 'true'
+
+# ...and the other direction, which is the one that was wrong: a nested load
+# INHERITS the enclosing frame's flags. Compiler.load pushes
+# WARN_ON_REFLECTION.deref(), not the var's root, so a file loaded from inside
+# another file sees the outer file's set! and stops seeing it only where that
+# outer frame ends. jolt bound the ROOT, which reset every nested load to the
+# defaults: an outer (set! *unchecked-math* true) was invisible to load-string,
+# load-file and require alike, so arithmetic under a require compiled
+# differently from the arithmetic above it (jolt-8sf).
+check '(do (set! *unchecked-math* true) (load-string "*unchecked-math*"))' 'true'
+check '(do (set! *warn-on-reflection* true) (load-string "*warn-on-reflection*"))' 'true'
+check '(do (set! *assert* false) (load-string "*assert*"))' 'false'
+# Both directions in one form: the inner set! is visible to the rest of the
+# inner load and gone once it returns, and the value it started from was the
+# enclosing frame's rather than the root.
+check '(do (set! *unchecked-math* true) [(load-string "(set! *unchecked-math* false) *unchecked-math*") *unchecked-math*])' '[false true]'
+# A real file, which is the other frame: load-string scopes through
+# compile-eval.ss, load-file and require through loader.ss ldr-with-file-vars,
+# and both read the value the same way now. The file PRINTS what it saw rather
+# than yielding it, because jolt's load-file answers nil where the reference
+# answers the last form's value (jolt-5gx) -- reading the value back through
+# the return would be testing that instead of this.
+inh_dir="$(mktemp -d)"
+printf '(println [*unchecked-math* *warn-on-reflection* *assert*])\n' > "$inh_dir/finner.clj"
+check "(do (set! *unchecked-math* true) (set! *warn-on-reflection* true) (set! *assert* false) (load-file \"$inh_dir/finner.clj\"))" '[true true false]'
+check "(load-file \"$inh_dir/finner.clj\")" '[false false true]'
+rm -rf "$inh_dir"
+
+# ...and -m/run -m carry the same frame: -main is code running AFTER the
+# require's load frame popped, so a -main that set! a flag used to throw where
+# the same form at the file's top level worked. The entry frame also reaches
+# what -main evaluates at runtime — a jolt.loader source dep opens with the
+# same idiom — and the loader brackets it per file, so the dep's set! does not
+# escape into the entry's frame (checked here as *assert* staying at its root).
+ef_dir="$(mktemp -d)"
+mkdir -p "$ef_dir/src"
+printf '(ns eflags) (defn -main [& _] (set! *warn-on-reflection* true) (println "ENTRY-FLAGS" *warn-on-reflection*))\n' \
+  > "$ef_dir/src/eflags.clj"
+printf '(ns fdep) (set! *assert* false) (def v :from-dep)\n' > "$ef_dir/src/fdep.clj"
+printf '(ns xeflags) (defn go [_] (set! *assert* false) (println "XF-FLAGS" *assert*))\n' \
+  > "$ef_dir/src/xeflags.clj"
+printf '{:paths ["src"] :tasks {flg {:task (do (set! *warn-on-reflection* true) (println "TASK-FLAGS" *warn-on-reflection*))}}}\n' \
+  > "$ef_dir/deps.edn"
+printf '(ns lflags (:require [jolt.loader :as jl]))\n(defn -main [& _]\n  (set! *unchecked-math* true)\n  (let [r (jl/load (jl/classpath ["%s/src"]) {:kind :ns :name "fdep"})]\n    (println "LOADER-FLAGS" *unchecked-math* *assert* (str (:handle r)))))\n' "$ef_dir" \
+  > "$ef_dir/src/lflags.clj"
+ef_check() { # label expected actual
+  if [ "$2" = "$3" ]; then pass=$((pass + 1))
+  else echo "  FAIL: $1"; echo "    want \`$2\` got \`$3\`"; fails=$((fails + 1)); fi
+}
+ef_check "-m: a set! in -main has a frame" "ENTRY-FLAGS true" \
+  "$(JOLT_PWD="$ef_dir" $jolt -m eflags 2>&1 | tail -1)"
+ef_check "run -m: the same" "ENTRY-FLAGS true" \
+  "$(JOLT_PWD="$ef_dir" $jolt run -m eflags 2>&1 | tail -1)"
+ef_check "-m + jolt.loader: the entry's set! holds and the loaded file's stays scoped" \
+  "LOADER-FLAGS true true fdep" \
+  "$(JOLT_PWD="$ef_dir" $jolt -m lflags 2>&1 | tail -1)"
+ef_check "a task body: an entry like any other" "TASK-FLAGS true" \
+  "$(JOLT_PWD="$ef_dir" $jolt flg 2>&1 | tail -1)"
+ef_check "-X exec fn: the same" "XF-FLAGS false" \
+  "$(JOLT_PWD="$ef_dir" $jolt -X xeflags/go 2>&1 | tail -1)"
+rm -rf "$ef_dir"
 
 # The runtime's own boot must not read as registry drift. A class registered
 # under BOTH its qualified and its simple name shares one member table, so a

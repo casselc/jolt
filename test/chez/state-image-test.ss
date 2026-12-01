@@ -35,8 +35,8 @@
 ;; random across PROCESSES — Chez seeds its generator the same way every start,
 ;; so every run of this file picked the identical name and two concurrent runs
 ;; deleted each other's image ("image: no such file", from whichever lost).
-(define tmp (string-append "/tmp/jolt-image-test-" (number->string (get-process-id)) ".jimg"))
-(define refstub-tmp (string-append "/tmp/jolt-image-refstub-" (number->string (get-process-id)) ".txt"))
+(define tmp (string-append (host-temp-dir) "/jolt-image-test-" (number->string (get-process-id)) ".jimg"))
+(define refstub-tmp (string-append (host-temp-dir) "/jolt-image-refstub-" (number->string (get-process-id)) ".txt"))
 (define (cleanup!) (when (file-exists? tmp) (delete-file tmp)))
 
 ;; --- Chez substrate the format depends on ------------------------------------
@@ -96,6 +96,12 @@
 (rt "double"      "[1.5 -0.0]"                     "[1.5 -0.0]")
 (rt "empty colls" "[[] {} #{} ()]"                 "[[] {} #{} ()]")
 (rt "record"      "(do (defrecord P [x y]) (->P 1 2))" "#user.P{:x 1, :y 2}")
+;; an enum constant travels by class and name and comes back as THE constant
+(cleanup!)
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" [java.util.concurrent.TimeUnit/DAYS java.nio.file.StandardOpenOption/SYNC])"))
+(ok "a restored enum constant is the live one"
+    (equal? (ev (string-append "(let [[u o] (jolt.host/image-read \"" tmp "\")] (pr-str [(identical? u java.util.concurrent.TimeUnit/DAYS) (identical? o java.nio.file.StandardOpenOption/SYNC) (str u)]))"))
+            "[true true \"DAYS\"]"))
 
 (define (str-has? s sub)
   (let ((n (string-length s)) (m (string-length sub)))
@@ -148,6 +154,14 @@
      "[(deref $rt) (do (swap! $rt assoc :b 2) (deref $rt))]" "[{:a 1} {:a 1, :b 2}]")
 (rtu "volatile"    "(volatile! 1)"
      "[(deref $rt) (do (vreset! $rt 9) (deref $rt))]"        "[1 9]")
+
+;; a restored nil must be THE nil. Without the walk arm mapping it back,
+;; fasl materialized a second jolt-nil-t that answered nil? but failed
+;; identical? and =, so comparing restored data against freshly built data
+;; was false anywhere a nil sat (value, vector slot, map key or record field).
+(rtu "nil identity" "{:a nil :b [nil] :c {nil 1}}"
+     "[(identical? (:a $rt) nil) (= $rt {:a nil :b [nil] :c {nil 1}}) (= (get-in $rt [:b 0]) nil) (get-in $rt [:c nil])]"
+     "[true true true 1]")
 (rtu "delay unforced" "(delay (+ 1 2))"
      "[(realized? $rt) (deref $rt) (realized? $rt)]"         "[false 3 true]")
 (rtu "delay forced"   "(let [d (delay (+ 1 2))] @d d)"
@@ -163,10 +177,24 @@
 ;; literals whose printed form is not the whole story
 (rtu "regex"       "#\"a+b\""
      "[(str $rt) (re-find $rt \"xaabz\")]"                   "[\"a+b\" \"aab\"]")
+;; a USED regex holds its compiled engine (procedures) in its irx-cell; the
+;; image writes the source alone and the restored one recompiles on use. It
+;; used to refuse: "cannot write #<procedure> at irx-cell -> 3".
+(rtu "regex used"  "(let [r #\"a(b+)\"] (re-find r \"xabbz\") r)"
+     "[(str $rt) (re-find $rt \"xabbz\")]"                  "[\"a(b+)\" [\"abb\" \"bb\"]]")
+(rtu "regex compiled with flags"
+     "(let [r (java.util.regex.Pattern/compile \"^x\" java.util.regex.Pattern/MULTILINE)] (re-find r \"y\\nx\") r)"
+     "[(re-find $rt \"y\\nx\") (.flags $rt)]"               "[\"x\" 8]")
 (rtu "class token" "String"     "[(str $rt) (instance? $rt \"x\")]"
      "[\"class java.lang.String\" true]")
-(rtu "File"        "(java.io.File. \"/tmp\")"
-     "[(.getPath $rt) (.isDirectory $rt)]"                   "[\"/tmp\" true]")
+;; a File drops a trailing separator, and macOS's TMPDIR ends in one
+(define tmp-root
+  (let ((d (host-temp-dir)))
+    (if (and (> (string-length d) 1) (char=? (string-ref d (- (string-length d) 1)) #\/))
+        (substring d 0 (- (string-length d) 1))
+        d)))
+(rtu "File"        (string-append "(java.io.File. \"" tmp-root "\")")
+     "[(.getPath $rt) (.isDirectory $rt)]"                   (string-append "[\"" tmp-root "\" true]"))
 
 ;; arrays and StringBuilder are mutable host objects: contents, and still writable
 (rtu "byte-array"   "(byte-array [1 2 3])"      "(vec $rt)"  "[1 2 3]")
@@ -181,6 +209,10 @@
      "(do (aset $rt 1 3) (vec $rt))"                         "[9223372036854775807 3]")
 (rtu "byte-array is writable" "(byte-array 2)"
      "(do (aset $rt 0 200) (vec $rt))"                       "[-56 0]")
+;; an array seq's cells name their array (seq.ss array-head) and read it on first:
+;; a restored one still reads the restored array, the one it travelled with
+(rtu "array seq" "(let [a (int-array [1 2 3]) s (seq a)] (next s) [a s])"
+     "(do (aset (first $rt) 1 8) [(vec (second $rt)) (count (rest (second $rt)))])" "[[1 8 3] 2]")
 (rtu "StringBuilder" "(StringBuilder. \"ab\")"
      "(do (.append $rt \"c\") (str $rt))"                    "\"abc\"")
 
@@ -223,6 +255,15 @@
 (rtu "infinite iterate walked"
      "(let [s (iterate inc 0)] (first s) (rest s))"
      "(vec (take 3 $rt))"                                    "[1 2 3]")
+;; a sorted coll's seq is a lazy tree walk: past its first 32-node chunk, the
+;; frontier is the walk's stack of tree nodes, which travels as data
+(rtu "sorted walk past a chunk"
+     "(let [s (seq (into (sorted-map) (map (fn [i] [i i]) (range 100))))] (nth s 40) (nthnext s 30))"
+     "[(vec (take 3 $rt)) (count $rt) (class $rt)]"
+     "[[[30 30] [31 31] [32 32]] 70 clojure.lang.PersistentTreeMap$Seq]")
+(rtu "sorted rseq unrealized"
+     "(rseq (into (sorted-set) (range 100)))"
+     "[(vec (take 3 (drop 31 $rt))) (count $rt)]"                "[[68 67 66] 100]")
 ;; cycle and repeat are clojure.core OVERLAY fns -- their thunk is a fn literal in
 ;; clojure.core. Those used to be unregisterable, so anything built from one
 ;; refused; core's literals register now and they travel like any other.
@@ -316,6 +357,35 @@
 (is "meta on a sorted map round-trips"
     (string-append "(:m (meta (jolt.host/image-read \"" tmp "\")))")
     "1")
+
+;; a fn given metadata is a wrapper over the original (natives-meta.ss
+;; fn-meta-wrap): it writes as the original and comes back wrapped again, with
+;; its own metadata, and the original's stays its own
+(ev "(defn img-fm-dbl [x] (* 2 x))")
+(ev (string-append "(jolt.host/image-write! \"" tmp "\""
+                   " [(with-meta img-fm-dbl {:a 1}) (vary-meta (fn [x] (+ x 100)) assoc :b 2)"
+                   "  (vary-meta img-fm-dbl assoc :original img-fm-dbl)])"))
+(is "a fn with metadata round-trips as a new fn over its original"
+    (string-append "(let [[n a o] (jolt.host/image-read \"" tmp "\")]"
+                   " [(n 4) (meta n) (a 1) (meta a) (identical? img-fm-dbl (:original (meta o)))"
+                   " (meta img-fm-dbl) (identical? n img-fm-dbl)])")
+    "[8 {:a 1} 101 {:b 2} true nil false]")
+
+;; an empty collection whose meta changes in the walk (it holds a fn) is
+;; rebuilt; the rebuild must be a fresh instance, never the shared [] / {} / #{},
+;; or writing the meta onto it gives every empty collection in the process that
+;; meta, on the dump side and again on the read side
+(ev (string-append "(jolt.host/image-write! \"" tmp "\""
+                   " [(with-meta [] {:f (fn [x] (inc x))}) (with-meta {} {:f (fn [x] x)})"
+                   "  (with-meta #{} {:f (fn [x] x)})])"))
+(is "dumping an empty collection with fn meta leaves the shared empties bare"
+    "[(meta []) (meta (vector)) (meta (pop [1])) (meta {}) (meta (hash-map)) (meta #{}) (meta (hash-set))]"
+    "[nil nil nil nil nil nil nil]")
+(is "reading it back leaves the shared empties bare and the read values carry their meta"
+    (string-append "(let [[v m s] (jolt.host/image-read \"" tmp "\")]"
+                   " [((:f (meta v)) 1) (fn? (:f (meta m))) (fn? (:f (meta s)))"
+                   " (meta []) (meta (vector)) (meta {}) (meta #{}) (identical? v [])])")
+    "[2 true true nil nil nil nil false]")
 
 (is "scan of a natural sorted map is empty"
     "(count (jolt.host/image-scan (sorted-map :b 2 :a 1)))"
@@ -412,6 +482,17 @@
                      "  (= #{:dt :vec} (set (map (fn [k] (get m k)) (keys m))))])")
       "[2 true]")
   (cleanup!))
+;; Same for an atom or a reify key: records with identity equality hash by a
+;; per-process id (hasheq.ss jolt-identity-hashed?), not by equal-hash.
+(begin
+  (cleanup!)
+  (ev (string-append "(jolt.host/image-write! \"" tmp "\""
+                     " (into {} (map (fn [i] [(atom i) i]) (range 40))))"))
+  (is "atom-keyed map is self-consistent after restore"
+      (string-append "(let [m (jolt.host/image-read \"" tmp "\")]"
+                     " [(count m) (every? (fn [k] (= @k (get m k))) (keys m))])")
+      "[40 true]")
+  (cleanup!))
 ;; (partial compare) would be compare ITSELF (partial's 1-arg arity), a named
 ;; fn — (first raw-holder) is a real core-tier closure with no registration
 (is "scan of a sorted-map-by with an unregistered closure reports one finding at the comparator"
@@ -490,6 +571,14 @@
     "(-> (jolt.host/image-scan {:outer {:p (first raw-holder)}}) first :path string? )" "true")
 (is "scan is empty for a named fn"
     "(count (jolt.host/image-scan {:f inc}))" "0")
+;; an open zlib stream is a process-local address, reported like a port; a
+;; closed one holds none and travels as closed
+(is "scan reports an open Inflater's zlib stream"
+    "(count (jolt.host/image-scan {:i (java.util.zip.Inflater.)}))" "1")
+(is "scan reports an open Deflater's zlib stream at its path"
+    "(-> (jolt.host/image-scan {:d (java.util.zip.Deflater.)}) first :path string?)" "true")
+(is "scan is empty for an ended Inflater"
+    "(count (jolt.host/image-scan {:i (doto (java.util.zip.Inflater.) .end)}))" "0")
 
 ;; --- R2: anonymous closures substitute as image-fnsrc records -------------------
 ;; Write-side only: dump! succeeds where it refused, and the records land in the
@@ -664,17 +753,17 @@
                    " (catch Exception e (if (re-find #\"cannot write\" (ex-message e)) :refused :wrong-error)))")
     ":refused")
 
-;; metadata rides to the substituted object: the write side copies the meta
-;; table entry across the transform memo, so collect-meta keys the copy
+;; metadata rides to the substituted object: the write side installs the meta
+;; in the substituted map's own slot, so the sidecar carries nothing for it
 (ev "(def mm (with-meta {:f (fn [x] x)} {:m 1}))")
 (ev (string-append "(jolt.host/image-write! \"" tmp "\" user/mm)"))
 (let* ((b (image-body tmp))
        (g (vector-ref b 0))
        (meta-alist (vector-ref b 1)))
   (ok "the substituted map is a fresh object" (not (eq? g (var-deref "user" "mm"))))
-  (ok "meta rides keyed by the substituted map"
-      (let ((e (assq g meta-alist)))
-        (and e (= 1 (jolt-get (cdr e) (keyword #f "m") jolt-nil))))))
+  (ok "meta rides in the substituted map's slot"
+      (= 1 (jolt-get (pmap-meta g) (keyword #f "m") jolt-nil)))
+  (ok "the sidecar carries no collection meta" (not (assq g meta-alist))))
 
 ;; handlers claim at any depth (not just var roots), procedures and resources
 (ev "(jolt.host/image-register-handler! (fn [x] (and (map? x) (= (:res-id x) 7))) (fn [x] {:claimed (:res-id x)}) (fn [d] d))")
@@ -804,7 +893,7 @@
     (let* ((dead (vector (make-mutex) (make-condition)))
            (healed (let-values (((g _) (image-graph-process dead 'restore #f))) g)))
       (and (mutex? (vector-ref healed 0))
-           (thread-condition? (vector-ref healed 1))
+           (jolt-cv? (vector-ref healed 1))
            (not (eq? (vector-ref healed 0) (vector-ref dead 0)))
            (not (eq? (vector-ref healed 1) (vector-ref dead 1))))))
 
@@ -819,6 +908,23 @@
      "(do (send $rt inc) (await-for 5000 $rt) (deref $rt))"  "2")
 (rtu "lazy realized"  "(doall (map inc [1 2 3]))"
      "[(vec $rt) (str (type $rt))]"   "[[2 3 4] \"class clojure.lang.LazySeq\"]")
+
+;; A throwable's cause the way initCause and a constructor set it: a cause
+;; initCause set, a nil cause given to a constructor and an initCause'd nil all
+;; travel, so the restored throwable answers ex-cause the same and refuses a
+;; second initCause the same; an unset cause stays settable.
+(rtu "initCause'd cause" "(let [e (Exception. \"o\")] (.initCause e (Exception. \"c\")) e)"
+     "[(ex-message (ex-cause $rt)) (try (.initCause $rt (Exception. \"d\")) :set (catch IllegalStateException _ :refused))]"
+     "[\"c\" :refused]")
+(rtu "nil cause given" "(Exception. \"o\" nil)"
+     "[(ex-cause $rt) (try (.initCause $rt (Exception. \"d\")) :set (catch IllegalStateException _ :refused))]"
+     "[nil :refused]")
+(rtu "initCause'd nil" "(let [e (RuntimeException. \"o\")] (.initCause e nil) e)"
+     "[(ex-cause $rt) (try (.initCause $rt (Exception. \"d\")) :set (catch IllegalStateException _ :refused))]"
+     "[nil :refused]")
+(rtu "unset cause" "(Exception. \"o\")"
+     "[(ex-cause $rt) (ex-message (ex-cause (.initCause $rt (Exception. \"d\"))))]"
+     "[nil \"d\"]")
 
 ;; --- header / compatibility ------------------------------------------------------
 (is "reading a non-image fails with a clear message"
@@ -897,6 +1003,37 @@
                (jolt-compile-eval (string-append "(jolt.host/image-read \"" tmp "\")") "user"))))
       (let ((a (jolt-nth g 0)) (b (jolt-nth g 1)))
         (and (jrec? a) (jrec? b) (eq? (jrec-desc a) (jrec-desc b))))))
+;; A type that implements a protocol fills its descriptor's ptable, a per-process
+;; cache of impl procedures. It rode raw in the fasl, so such a record refused at
+;; "cannot write #<procedure> at <unknown>" (inline in defrecord or by
+;; extend-protocol alike) while scan, which does not look inside the descriptor,
+;; called it clean. The record travels; the restored one still dispatches.
+(ev "(defprotocol ImgProtoP (imgp-f [x]))")
+(ev "(defrecord ImgInline [a] ImgProtoP (imgp-f [_] [:inline a]))")
+(ev "(defrecord ImgExtended [a])")
+(ev "(extend-protocol ImgProtoP ImgExtended (imgp-f [x] [:extended (:a x)]))")
+(is "scan finds nothing in a record whose type implements a protocol"
+    "(count (jolt.host/image-scan [(->ImgInline 1) (->ImgExtended 2)]))" "0")
+(is "an inline-protocol record round-trips and still dispatches"
+    (string-append "(let [r " (rt-expr "(->ImgInline 1)") "] [(= r (->ImgInline 1)) (satisfies? ImgProtoP r) (imgp-f r)])")
+    "[true true [:inline 1]]")
+(is "an extend-protocol record round-trips and still dispatches"
+    (string-append "(let [r " (rt-expr "(->ImgExtended 2)") "] [(= r (->ImgExtended 2)) (satisfies? ImgProtoP r) (imgp-f r)])")
+    "[true true [:extended 2]]")
+;; the write side strips the cache from a COPY: the live type keeps its fast path
+(ok "dumping a protocol record leaves the live descriptor's ptable in place"
+    (begin
+      (ev (string-append "(jolt.host/image-write! \"" tmp "\" (->ImgInline 3))"))
+      (let ((d (hashtable-ref chez-tag-desc "user.ImgInline" #f)))
+        (and d (jrdesc-ptable d) #t))))
+;; and the read side relinks to the live descriptor, so a restored instance is
+;; the same type as a fresh one down to descriptor identity
+(ok "a restored protocol record shares the live type's descriptor"
+    (let ((g (begin
+               (ev (string-append "(jolt.host/image-write! \"" tmp "\" [(->ImgInline 4) (->ImgExtended 5)])"))
+               (jolt-compile-eval (string-append "(jolt.host/image-read \"" tmp "\")") "user"))))
+      (and (eq? (jrec-desc (jolt-nth g 0)) (hashtable-ref chez-tag-desc "user.ImgInline" #f))
+           (eq? (jrec-desc (jolt-nth g 1)) (hashtable-ref chez-tag-desc "user.ImgExtended" #f)))))
 ;; symbols are not interned and compare by ns/name, so a copy must still work as a key
 (is "symbol-keyed lookup works"              (string-append "(get " (rt-expr "{'a 1}") " 'a)") "1")
 (is "string-keyed lookup works"              (string-append "(get " (rt-expr "{\"s\" 1}") " \"s\")") "1")
@@ -1097,7 +1234,7 @@
 (let* ((fn-form (list->cseq (list (jolt-symbol #f "fn*")
                                   (apply jolt-vector (list (jolt-symbol #f "x")))
                                   (list->cseq (list (jolt-symbol #f "x"))))))
-       (bad (make-image-fnsrc "jfn$r3$bad$0" fn-form "user"
+       (bad (make-image-fnsrc "jfn$r3/bad$0" fn-form "user"
                               (apply jolt-vector (list (jolt-symbol #f "x")))
                               (vector 1 2))))
   (ok "malformed fnsrc record refuses with a named error"
@@ -1122,14 +1259,14 @@
       (put-string p "(load \"host/chez/scheme-adapter-runtime.ss\")\n")
       (put-string p "(load \"host/chez/rt.ss\")\n")
       (put-string p "(guard (e (#t (display (condition->message-string e)) (newline)))\n")
-      (put-string p "  (image-eval-fnsrc (make-image-fnsrc \"jfn$r3$nce$0\" '() \"user\" '() (vector)) '()))\n"))
+      (put-string p "  (image-eval-fnsrc (make-image-fnsrc \"jfn$r3/nce$0\" '() \"user\" '() (vector)) '()))\n"))
     'replace)
   (let* ((rc (system (string-append chez-bin " --script " probe " > " out " 2>&1")))
          (msg (read-file-string out)))
     (ok "compiler-dropped build refuses fnsrc restore, naming the fn"
         (and (fx=? rc 0)
              (str-contains? msg "no compiler")
-             (str-contains? msg "jfn$r3$nce$0")))
+             (str-contains? msg "jfn$r3/nce$0")))
     (delete-file probe)
     (delete-file out)))
 
@@ -1260,6 +1397,96 @@
   (close-port sp)
   (delete-file refstub-tmp))
 
+;; :var on the world's own answers. A world's paths start inside its
+;; (name . root) list, so scan-world and dump-world! name the var each finding
+;; sits in, and a shared object is named by the first var its path runs
+;; through: the same var jolt.image/stubs lists after a restore.
+(jolt-compile-eval "(def plain 1)" "r12.world")
+(jolt-compile-eval "(def cfg {:name \"app\" :log nil})" "r12.world")
+(var-cell-root-set! (jolt-var "r12.world" "cfg")
+  (jolt-assoc (var-cell-root (jolt-var "r12.world" "cfg")) (jolt-keyword "log") stub-port))
+(let ((f (jolt-image-scan-world (jolt-vector "r12.world"))))
+  (ok "scan-world names the var a finding sits in"
+      (and (fx=? 1 (jolt-count f))
+           (equal? "r12.world/cfg" (jolt-get (jolt-nth f 0) (jolt-keyword "var") jolt-nil))))
+  (ok "scan-world keeps the path from the world's root"
+      (str-contains? (jolt-get (jolt-nth f 0) (jolt-keyword "path") jolt-nil) "-> :log")))
+(let ((rep (jolt-image-dump-world! world-tmp (jolt-vector "r12.world"))))
+  (ok "dump-world! names the var each stub sits in"
+      (equal? "r12.world/cfg"
+              (jolt-get (jolt-nth (jolt-get rep (jolt-keyword "stubbed") jolt-nil) 0)
+                        (jolt-keyword "var") jolt-nil))))
+(ok "scan of a plain value has no :var"
+    (jolt-nil? (jolt-get (jolt-nth (jolt-image-scan (jolt-hash-map (jolt-keyword "log") stub-port)) 0)
+                         (jolt-keyword "var") jolt-nil)))
+;; one port held by two vars: one finding, and all three answers name the
+;; var its :path runs through
+(jolt-compile-eval "(def left nil)" "r13.world")
+(jolt-compile-eval "(def right nil)" "r13.world")
+(var-cell-root-set! (jolt-var "r13.world" "left") (jolt-hash-map (jolt-keyword "p") stub-port))
+(var-cell-root-set! (jolt-var "r13.world" "right") (jolt-vector stub-port))
+(let* ((f (jolt-image-scan-world (jolt-vector "r13.world")))
+       (scan-var (jolt-get (jolt-nth f 0) (jolt-keyword "var") jolt-nil))
+       (scan-path (jolt-get (jolt-nth f 0) (jolt-keyword "path") jolt-nil))
+       (rep (jolt-image-dump-world! world-tmp (jolt-vector "r13.world")))
+       (st (jolt-nth (jolt-get rep (jolt-keyword "stubbed") jolt-nil) 0))
+       (dump-var (jolt-get st (jolt-keyword "var") jolt-nil)))
+  (ok "a shared port is one finding" (fx=? 1 (jolt-count f)))
+  (ok "the var is the one the path runs through"
+      (if (equal? scan-var "r13.world/left")
+          (str-contains? scan-path ":p")
+          (and (equal? scan-var "r13.world/right") (not (str-contains? scan-path ":p")))))
+  (ok "dump-world! names the same var as scan-world" (equal? scan-var dump-var))
+  (jolt-image-restore-world! world-tmp)
+  (let ((ss (jolt-image-stubs)))
+    (ok "stubs names the same var after a restore"
+        (and (fx=? 1 (jolt-count ss))
+             (equal? dump-var (jolt-get (jolt-nth ss 0) (jolt-keyword "var") jolt-nil))
+             (equal? (jolt-get st (jolt-keyword "path") jolt-nil)
+                     (jolt-get (jolt-nth ss 0) (jolt-keyword "path") jolt-nil))))))
+;; the same port inside one var's closure and directly in another: the restore
+;; walk doesn't enter the rebuilt closure, so stubs reads the var off the path.
+;; Which var the world lists first follows the var table's hash, so six
+;; namespaces, at least one with the closure first (its path has "free:").
+(let loop ((i 0) (agree? #t) (closure-first? #f))
+  (if (fx=? i 6)
+      (begin
+        (ok "stubs names the var a closure-held stub's path runs through" agree?)
+        (ok "the closure-first case was exercised" closure-first?))
+      (let ((ns (string-append "r14.w" (number->string i))))
+        (jolt-compile-eval "(defn mk [x] {:f (fn [] x)})" ns)
+        (jolt-compile-eval "(def held nil)" ns)
+        (jolt-compile-eval "(def direct nil)" ns)
+        (var-cell-root-set! (jolt-var ns "held")
+          (jolt-invoke (var-cell-root (jolt-var ns "mk")) stub-port))
+        (var-cell-root-set! (jolt-var ns "direct") (jolt-hash-map (jolt-keyword "d") stub-port))
+        (let* ((rep (jolt-image-dump-world! world-tmp (jolt-vector ns)))
+               (st (jolt-nth (jolt-get rep (jolt-keyword "stubbed") jolt-nil) 0)))
+          (jolt-image-restore-world! world-tmp)
+          (let ((ss (jolt-image-stubs)))
+            (loop (fx+ i 1)
+                  (and agree? (fx=? 1 (jolt-count ss))
+                       (equal? (jolt-get st (jolt-keyword "var") jolt-nil)
+                               (jolt-get (jolt-nth ss 0) (jolt-keyword "var") jolt-nil)))
+                  (or closure-first?
+                      (str-contains? (jolt-get st (jolt-keyword "path") jolt-nil) "free:"))))))))
+;; every finding in a world names its var, whatever the shape it sits in
+(jolt-compile-eval "(def top nil)" "r15.world")
+(jolt-compile-eval "(def inmeta nil)" "r15.world")
+(jolt-compile-eval "(def deep nil)" "r15.world")
+(var-cell-root-set! (jolt-var "r15.world" "top") stub-port)
+(var-cell-root-set! (jolt-var "r15.world" "deep")
+  (jolt-vector (jolt-hash-map (jolt-keyword "a") (jolt-atom-new (jolt-vector stub-port)))))
+(var-cell-root-set! (jolt-var "r15.world" "inmeta")
+  (jolt-with-meta (jolt-vector 1) (jolt-hash-map (jolt-keyword "p") stub-port)))
+(let ((f (jolt-image-scan-world (jolt-vector "r15.world"))))
+  (ok "every world finding has a :var"
+      (and (fx>? (jolt-count f) 0)
+           (let loop ((i 0))
+             (or (fx=? i (jolt-count f))
+                 (and (string? (jolt-get (jolt-nth f i) (jolt-keyword "var") jolt-nil))
+                      (loop (fx+ i 1))))))))
+
 ;; resolver pre-registered: the stub never materializes
 ;; kind strings match the STUBBED OBJECT's class (a port's, here), so a
 ;; catch-all predicate is the simplest fixture
@@ -1303,7 +1530,160 @@
 (is "v0.6.8 fixture: imgrec8/plain" "imgrec8/plain" "7")
 (is "v0.6.8 fixture: a defrecord instance prints" "(pr-str imgrec8/box)" "#imgrec8.Box{:a 1, :b \"two\"}")
 (is "v0.6.8 fixture: its fields read" "[(:a imgrec8/box) (:b imgrec8/box) (count imgrec8/box)]" "[1 two 2]")
+;; This process never defined imgrec8's types: the instances came in raw with
+;; their descriptors, but defrecord and deftype never ran here, so nothing says
+;; which of the two Pt was. An instance of a type the process does not know keeps
+;; the field form; once the code is loaded (the world-restore workflow), a
+;; deftype prints as the JVM's #object (jolt-jon4).
 (is "v0.6.8 fixture: a deftype instance prints" "(pr-str imgrec8/pt)" "#imgrec8.Pt{:x 3, :y 4}")
+
+;; From format 13 an image names the defrecord and deftype types it holds, so a
+;; process that restores it without having loaded the code still knows a record
+;; from a deftype (jolt-yrrzq). The stand-in for "never loaded the code": write
+;; the image, then forget the types the way a fresh process would not know them.
+(ev "(defrecord ImgRec13 [a b]) (deftype ImgTyp13 [x])")
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" [(->ImgRec13 1 2) (ImgTyp13. 3)])"))
+(for-each (lambda (tag)
+            (hashtable-delete! chez-record-type-tbl tag)
+            (hashtable-delete! chez-deftype-tag-set tag)
+            (jch-set-supers! tag '()))
+          '("user.ImgRec13" "user.ImgTyp13"))
+(is "format 13: a restored record of a forgotten type is a record and a map"
+    (string-append "(let [[r t] (jolt.host/image-read \"" tmp "\")] [(record? r) (map? r) (vec (keys r)) (pr-str r) (record? t) (contains? (supers (class t)) clojure.lang.IType) (clojure.string/replace (pr-str t) #\"(0x|@)[0-9a-f]+\" \"$1H\")])")
+    "[true true [:a :b] #user.ImgRec13{:a 1, :b 2} false true #object[user.ImgTyp13 0xH \"user.ImgTyp13@H\"]]")
+
+;; Format 14: an image written before it holds an ArrayDeque as the list layout
+;; #(backing count head) and an ArrayList with no modCount slot. Both still
+;; work once read: the deque becomes a ring buffer on first use, the list counts
+;; from 0 and gains the slot on its first change, so its iterators fail fast.
+(def-var! "user" "legacy-dq" (make-jhost "arraydeque" (vector (vector jolt-nil 1 2 3 jolt-nil) 3 1)))
+(def-var! "user" "legacy-al" (make-jhost "arraylist" (vector (vector 7 8 jolt-nil) 2 0)))
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" [legacy-dq legacy-al])"))
+(is "format 14: an old-layout ArrayDeque and ArrayList read and work"
+    (string-append "(let [[d l] (jolt.host/image-read \"" tmp "\")] [(vec d) (.pollFirst d) (do (.addFirst d 0) (.addLast d 9) (vec d)) (count d) (vec l) (let [it (.iterator l)] (.next it) (.add l 9) (try (.next it) :no-cme (catch java.util.ConcurrentModificationException _ :cme))) (vec l)])")
+    "[[1 2 3] 1 [0 2 3 9] 4 [7 8] :cme [7 8 9]]")
+;; The list layout let a nil in ((.add d nil) was accepted); the ring buffer
+;; marks an empty slot with nil, so such a deque cannot become one. Reading it
+;; is refused by name rather than turning the nil into a hole.
+(def-var! "user" "legacy-dq-nil" (make-jhost "arraydeque" (vector (vector 1 jolt-nil 2) 3 0)))
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" [legacy-dq-nil])"))
+(is "format 14: an old-layout ArrayDeque holding nil is refused on read"
+    (string-append "(try (jolt.host/image-read \"" tmp "\") :read (catch Exception e (ex-message e)))")
+    "image: cannot read a java.util.ArrayDeque at 0 -> 0: it holds nil, which an ArrayDeque cannot (an image written before format 14 let one in)")
+
+;; The hash and tree collections travel by codec and are rebuilt through their
+;; constructors, so a restored one carries a modCount (jolt-i6iwq): its
+;; iterators fail fast exactly as a fresh one's do.
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" [(java.util.HashSet. [1 2]) (java.util.HashMap. {1 2 3 4}) (java.util.LinkedHashMap. {1 2 3 4}) (java.util.TreeMap. {1 2 3 4}) (java.util.TreeSet. [1 2])])"))
+(is "restored hash and tree collections have fail-fast iterators"
+    (string-append "(mapv (fn [c add] (let [it (.iterator (if (instance? java.util.Map c) (.keySet c) c))] (.next it) (add c) (try (.next it) :no-cme (catch java.util.ConcurrentModificationException _ :cme)))) (jolt.host/image-read \"" tmp "\") [#(.add % 9) #(.put % 9 9) #(.put % 9 9) #(.put % 9 9) #(.add % 0)])")
+    "[:cme :cme :cme :cme :cme]")
+
+;; --- the same proof for the COLLECTION records and their metadata. Format 7
+;; carried a vector/map/set/list/lazy-seq/() as the slotless records
+;; (chez-pvec-v3, chez-pmap-v5, chez-pset-v2, chez-cseq-v6, jolt-lazyseq-v2,
+;; empty-list-v2) and every collection's meta in the sidecar; format 8 gives
+;; each record a meta slot. The legacy arms re-mint the records and carry the
+;; sidecar entry onto them. Fixture made by the 0.8.8-era build (format 7);
+;; permanent, like the two above.
+(ok "v0.8.8 collection-meta fixture present" (file-exists? "test/chez/fixtures/image-v0.8.8-coll-meta.image"))
+(jolt-image-restore-world! "test/chez/fixtures/image-v0.8.8-coll-meta.image")
+(is "v0.8.8 fixture: imgmeta8/plain" "imgmeta8/plain" "7")
+(is "v0.8.8 fixture: every collection's meta arrives in the slot"
+    "[(meta imgmeta8/vm) (meta imgmeta8/mm) (meta imgmeta8/sm) (meta imgmeta8/lm) (meta imgmeta8/em) (meta imgmeta8/lsm) (meta imgmeta8/nm) (meta (:k imgmeta8/nm)) (meta imgmeta8/bigv) (meta imgmeta8/bigm) (meta (first (keys imgmeta8/mk))) (meta (first imgmeta8/smk)) (meta imgmeta8/bm)]"
+    "[{:m :vec} {:m :map} {:m :set} {:m :list} {:m :empty} {:m :lazy} {:outer 1} {:inner 1} {:m :big} {:m :bigm} {:m :key} {:m :elem} {:m :rec}]")
+(is "v0.8.8 fixture: the values themselves"
+    "[imgmeta8/vm imgmeta8/lm imgmeta8/em imgmeta8/lsm (count imgmeta8/bigv) (nth imgmeta8/bigv 39) (get imgmeta8/bigm 7) (get imgmeta8/mk [1]) (contains? imgmeta8/smk {:x 1}) (:a imgmeta8/bm)]"
+    "[[1 2] (1 2) () (1 2) 40 39 7 :v true 1]")
+(is "v0.8.8 fixture: collections without meta read nil"
+    "[(meta imgmeta8/pv) (meta imgmeta8/pm) (meta imgmeta8/ps) (meta imgmeta8/pl) (meta imgmeta8/pe) (meta imgmeta8/pls)]"
+    "[nil nil nil nil nil nil]")
+(is "v0.8.8 fixture: the re-minted records are the live kinds"
+    "[(vector? imgmeta8/vm) (map? imgmeta8/mm) (set? imgmeta8/sm) (list? imgmeta8/lm) (list? imgmeta8/em) (seq? imgmeta8/lsm) (realized? imgmeta8/lsm)]"
+    "[true true true true true true true]")
+(is "v0.8.8 fixture: ops on the restored collections still carry"
+    "[(meta (conj imgmeta8/vm 3)) (meta (assoc imgmeta8/mm :b 2)) (meta (disj imgmeta8/sm 1)) (meta (conj imgmeta8/lm 0)) (meta (conj imgmeta8/em 0))]"
+    "[{:m :vec} {:m :map} {:m :set} {:m :list} {:m :empty}]")
+
+;; --- format 15: chez-hnode-v1 tries, a (key . value) pair per slot. Format 16
+;; lays a node out as key, value slot pairs; the v1 trie converts on restore.
+;; The 0.8.28 build also appended a key of ANOTHER hash to a collision bucket
+;; on its slot (54 and 95 share the low five hash bits with "AaAa"/"BBBB"), so
+;; the converted maps are rebuilt: the JVM's order (the bucket nested, its keys
+;; in insertion order) and no second copy of a key on a later insert. Fixture
+;; written by the released 0.8.28 binary; permanent, like the ones above.
+(ok "v0.8.28 hamt-v1 fixture present" (file-exists? "test/chez/fixtures/image-v0.8.28-hamt-v1.image"))
+(define hamt-v1 "(jolt.host/image-read \"test/chez/fixtures/image-v0.8.28-hamt-v1.image\")")
+(is "v0.8.28 fixture: map and set in the JVM's order"
+    (string-append "(let [g " hamt-v1 "] (pr-str [(keys (:m g)) (seq (:s g))]))")
+    "[(\"AaAa\" \"BBBB\" 95 54) (\"AaAa\" \"BBBB\" 95 54)]")
+(is "v0.8.28 fixture: lookups, meta and the untouched entries"
+    (string-append "(let [g " hamt-v1 "] [(get (:m g) 54) (get (:m g) \"BBBB\") (meta (:m g)) (meta (:s g)) (= (:big g) (zipmap (range 100) (range 100))) (count (:t g)) ((:t g) 54)])")
+    "[3 2 {:tag :m} {:tag :s} true 43 54]")
+(is "v0.8.28 fixture: an insert of a held key does not file it twice"
+    (string-append "(let [g " hamt-v1 "] [(count (assoc (:m g) 54 9)) (get (assoc (:m g) 54 9) 54) (count (conj (:s g) 95)) (count (dissoc (:m g) 95)) (count (disj (:s g) 54 \"AaAa\"))])")
+    "[4 9 4 3 2]")
+
+;; A hash map's seq walked part way: past the first chunk, the rest is a lazy
+;; cell. Format 15 cells carry a path of ranks ('hamt-chunk); format 16 cells
+;; carry the walk's frame stack ('hamt-chunk-resume). Both read on in order.
+(is "v0.8.28 fixture: a part-walked hash seq resumes in order"
+    (string-append "(let [g (jolt.host/image-read \"test/chez/fixtures/image-v0.8.28-hamt-seq.image\")]"
+                   " [(= (vec (:s g)) (vec (drop 40 (seq (:m g))))) (count (:s g)) (count (:k g)) (= (set (:k g)) (set (drop 70 (seq (into #{} (range 3000))))))])")
+    "[true 4960 2930 true]")
+(is "a part-walked hash seq round-trips"
+    (string-append
+      "(let [m (zipmap (range 5000) (range 5000)) s (drop 40 (seq m)) k (drop 70 (seq (into #{} (range 3000))))"
+      "      _ (first s) _ (first k)"
+      "      _ (jolt.host/image-write! \"" tmp "\" [s k])"
+      "      [gs gk] (jolt.host/image-read \"" tmp "\")]"
+      "  [(= (vec gs) (vec s)) (= (vec gk) (vec k)) (count gs)])")
+    "[true true 4960]")
+
+;; A map or set the walk has to rebuild (a value substituted, a key whose hash
+;; is per-process) comes back in its own mode and order: a small hash map stays
+;; a hash map, an array map an array map, a collision bucket keeps its order.
+(is "a rebuilt map keeps its mode and order"
+    (string-append
+      "(let [a (atom 1) hm (hash-map :x a :y 2 :z 3) am (array-map :c 1 :b a :a 2) f (fn [] 1)"
+      "      km (hash-map f 1 :q 2) ka (array-map :q 2 f 1)"
+      "      _ (jolt.host/image-write! \"" tmp "\" [hm am km ka])"
+      "      [ghm gam gkm gka] (jolt.host/image-read \"" tmp "\")]"
+      "  [(= (class hm) (class ghm)) (= (keys hm) (keys ghm)) (= (class am) (class gam)) (= (keys am) (keys gam))"
+      "   (= (class km) (class gkm)) (= (class ka) (class gka)) (= :q (first (keys gka)))])")
+    "[true true true true true true true]")
+(is "a rebuilt set keeps its collision bucket's order"
+    (string-append
+      "(let [f (fn [] 1) s (conj (hash-set \"AaAa\" \"BBBB\" \"AaBB\") f)"
+      "      _ (jolt.host/image-write! \"" tmp "\" s)"
+      "      g (jolt.host/image-read \"" tmp "\")]"
+      "  (pr-str [(filter string? (seq s)) (= (filter string? (seq s)) (filter string? (seq g)))]))")
+    "[(\"AaAa\" \"BBBB\" \"AaBB\") true]")
+
+;; a format-8 image carries collection meta in the record itself: nested and
+;; shared collections round-trip with their meta, and sharing survives.
+(is "collection meta rides the record: value round-trip"
+    (string-append
+      "(let [v (with-meta [1 2] {:m 1})"
+      "      m (with-meta {:a v} {:n 2})"
+      "      _ (jolt.host/image-write! \"" tmp "\" {:v v :m m :l (with-meta (list 1) {:l 3}) :s (with-meta #{v} {:s 4}) :e (with-meta () {:e 5}) :z (doall (with-meta (lazy-seq [7]) {:z 6}))})"
+      "      g (jolt.host/image-read \"" tmp "\")]"
+      "  [(meta (:v g)) (meta (:m g)) (meta (:a (:m g))) (meta (:l g)) (meta (:s g)) (meta (:e g)) (meta (:z g))"
+      "   (identical? (:v g) (:a (:m g))) (:z g) (meta (conj (:v g) 3))])")
+    "[{:m 1} {:n 2} {:m 1} {:l 3} {:s 4} {:e 5} {:z 6} true (7) {:m 1}]")
+
+;; a with-meta copy of a cell whose tail is still pending shares that tail
+;; through the original (natives-meta.ss coll-with-meta): the copy's tail is a
+;; `rest` descriptor over the original cell, so it dumps like any lazy cell and
+;; forces once on either side of the image
+(is "a with-meta copy of a cell with a pending tail dumps, restores, and forces once"
+    (string-append
+      "(let [s (seq (map inc (list 1 2 3)))"
+      "      t (with-meta s {:m 1})"
+      "      _ (jolt.host/image-write! \"" tmp "\" {:t t :s s})"
+      "      g (jolt.host/image-read \"" tmp "\")]"
+      "  [(meta (:t g)) (vec (:t g)) (vec (:s g)) (vec t) (vec s)])")
+    "[{:m 1} [2 3 4] [2 3 4] [2 3 4] [2 3 4]]")
 
 ;; --- refs travel by value (format 3, jolt-867l.11): descriptor on dump,
 ;; re-mint on restore. Value, meta, shared identity, cycles, and STM liveness
@@ -1322,10 +1702,10 @@
       "   (identical? (:cyc g) (:self (deref (:cyc g))))"
       "   (do (dosync (ref-set (:a g) 100)) (deref (:a g)))])")
     "[99 :hot true true 100]")
-;; format discipline: the new image writes header version 7 (3 added ref
+;; format discipline: the new image writes header version 8 (3 added ref
 ;; descriptors, 4 added image-rekey, 5 the jrec hasheq slot, 6 the image-sync
-;; marker, 7 the flat array-map record), and its bytes carry the descriptor
-;; rtd, never the live ref rtd
+;; marker, 7 the flat array-map record, 8 the collection meta slot), and its
+;; bytes carry the descriptor rtd, never the live ref rtd
 (define (bv-contains? bv s)
   (let* ((sb (string->utf8 s)) (m (bytevector-length sb)) (n (bytevector-length bv)))
     (let scan ((i 0))
@@ -1335,12 +1715,12 @@
                    (and (fx=? (bytevector-u8-ref bv (fx+ i j)) (bytevector-u8-ref sb j))
                         (cmp (fx+ j 1))))) #t)
             (else (scan (fx+ i 1)))))))
-(ok "ref-carrying image is format 7 with no raw jolt-ref rtd"
+(ok "ref-carrying image is the current format with no raw jolt-ref rtd"
     (let ((port (open-file-input-port tmp)))
       (let* ((h (fasl-read port))
              (rest (get-bytevector-all port)))
         (close-port port)
-        (and (fx=? 7 (vector-ref h 1))
+        (and (fx=? jolt-image-format-version (vector-ref h 1))
              (bv-contains? rest "image-ref")
              (not (bv-contains? rest "jolt-ref-v2"))))))
 ;; an unknown format version refuses with a clean error naming both versions
@@ -1351,6 +1731,10 @@
     (call/cc (lambda (k)
       (with-exception-handler (lambda (e) (k #t))
         (lambda () (jolt-image-read tmp) #f)))))
+(is "the refusal names the versions this build reads"
+    (string-append "(try (jolt.host/image-read \"" tmp "\") :no-throw"
+                   " (catch Exception e (re-find #\"reads versions [0-9]+ to [0-9]+\" (ex-message e))))")
+    (string-append "reads versions 2 to " (number->string jolt-image-format-version)))
 
 (cleanup!)
 (when (file-exists? (string-append tmp ".txt")) (delete-file (string-append tmp ".txt")))
@@ -1389,6 +1773,132 @@
            (jolt-hash-map (jolt-keyword "kind") ":object"))
          (not (image-stub-resolver-match ":port"
                 (jolt-hash-map (jolt-keyword "kind") ":object")))))
+
+;; --- throwables: their construction capture does not travel -----------------
+;; A throwable records where it was constructed (rt.ss capture field: a
+;; continuation and site pair). A continuation cannot be written and another
+;; process's frames would name nothing, so an image writes a throwable without
+;; it (format 9). A thrown and caught ex-info inside a value must dump and read
+;; back with its class, message, data and cause.
+(cleanup!)
+(ev "(def thrown-held {:err (try (throw (ex-info \"t\" {:k 1} (IllegalStateException. \"root\"))) (catch Exception e e))})")
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" user/thrown-held)"))
+(let ((g (jolt-image-read tmp)))
+  (ok "a caught ex-info (with its capture) dumps and reads back"
+      (let ((e (jolt-get g (keyword #f "err") jolt-nil)))
+        (and (jolt-ex-info-record? e)
+             (equal? "t" (jolt-ex-info-record-message e))
+             (equal? "java.lang.IllegalStateException"
+                     (jolt-ex-info-record-class-name (jolt-ex-info-record-cause e)))
+             (not (jolt-ex-info-record-capture e))))))
+(cleanup!)
+
+;; The layout before the capture field (format <= 8): a throwable rides raw as the
+;; v1 record, which restores through the legacy arm into a live throwable.
+;; Fixture made by the 0.8.12-era build (format 8); permanent, like those above.
+(ok "v0.8.12 ex-info fixture present" (file-exists? "test/chez/fixtures/image-v0.8.12-ex-info.image"))
+(jolt-image-restore-world! "test/chez/fixtures/image-v0.8.12-ex-info.image")
+(is "v0.8.12 fixture: imgexi9/plain" "imgexi9/plain" "7")
+(is "v0.8.12 fixture: an ex-info's message, data and cause arrive"
+    "[(ex-message imgexi9/boom) (ex-data imgexi9/boom) (ex-message (ex-cause imgexi9/boom)) (ex-data (ex-cause imgexi9/boom))]"
+    "[boom {:k 1} inner {:j 2}]")
+(is "v0.8.12 fixture: a caught one and a host throwable arrive typed"
+    "[(ex-message imgexi9/caught) (.getMessage imgexi9/host) (instance? IllegalStateException imgexi9/host) (instance? clojure.lang.ExceptionInfo (:err imgexi9/held))]"
+    "[caught ise true true]")
+(is "v0.8.12 fixture: the restored throwable is live, not an inert record"
+    "(try (throw imgexi9/boom) (catch clojure.lang.ExceptionInfo e (ex-data e)))"
+    "{:k 1}")
+
+;; A concat part-way through a collection travels as its pending lazy source,
+;; whose arguments are image surface: the format 8 walk held (coll-seq outer-cell),
+;; and the concat that holds only the remaining colls must not read that outer
+;; cell as the rest (it would walk the current collection twice). Fixture made by
+;; the 0.8.12-era build (format 8); permanent, like those above.
+(ok "v0.8.12 concat fixture present" (file-exists? "test/chez/fixtures/image-v0.8.12-concat.image"))
+(jolt-image-restore-world! "test/chez/fixtures/image-v0.8.12-concat.image")
+(is "v0.8.12 fixture: imgcat8/plain" "imgcat8/plain" "7")
+(is "v0.8.12 fixture: a half-walked mapcat and apply concat finish once"
+    "[(vec imgcat8/walked) (vec imgcat8/outer-walked)]"
+    "[[1 2 3 4 5 6] [1 2 3 4 5 6]]")
+
+;; A channel travels raw, its mutex and condition as image-sync placeholders.
+;; async-chan-v4 counts the threads waiting on it; the 0.8.12 layout (v3) has no
+;; count and restores through the legacy arm, values, closed state and all.
+;; Fixture made by v0.8.12 (format 8); permanent, like those above.
+(ok "v0.8.12 channel fixture present" (file-exists? "test/chez/fixtures/image-v0.8.12-chan.image"))
+(jolt-image-restore-world! "test/chez/fixtures/image-v0.8.12-chan.image")
+(is "v0.8.12 fixture: imgchan8/plain" "imgchan8/plain" "7")
+(is "v0.8.12 fixture: a buffered channel keeps its values, a closed one its last value"
+    "(do (require 'clojure.core.async) [(clojure.core.async/<!! imgchan8/buffered) (clojure.core.async/<!! imgchan8/buffered) (clojure.core.async/<!! imgchan8/buffered) (clojure.core.async/<!! imgchan8/closed) (clojure.core.async/<!! imgchan8/closed)])"
+    "[1 2 3 :last nil]")
+(is "v0.8.12 fixture: the restored channel is live: a take waiting on it is woken by a put"
+    "(let [f (future (clojure.core.async/<!! imgchan8/buffered))] (Thread/sleep 50) (clojure.core.async/>!! imgchan8/buffered 9) (deref f 2000 :timeout))"
+    "9")
+
+;; Format 10 wrote every condition as a 'condition placeholder; format 11 writes a
+;; jolt-cv that way, which keeps its own waiters, and these restore as one. A
+;; promise and an agent from the format-10 build must come back waitable: a
+;; thread blocked on the unkept promise is woken by a deliver, and an agent's
+;; await sees its action. Fixture made by v0.8.21 (format 10); permanent.
+(ok "v0.8.21 condition fixture present" (file-exists? "test/chez/fixtures/image-v0.8.21-cv.image"))
+(jolt-image-restore-world! "test/chez/fixtures/image-v0.8.21-cv.image")
+(is "v0.8.21 fixture: imgcv10/plain" "imgcv10/plain" "7")
+(is "v0.8.21 fixture: a thread waiting on a restored promise is woken by deliver"
+    "(let [f (future (deref imgcv10/unkept 2000 :timeout))] (Thread/sleep 50) (deliver imgcv10/unkept :kept) (deref f 3000 :hung))"
+    ":kept")
+(is "v0.8.21 fixture: a kept promise keeps its value" "(deref imgcv10/kept)" "5")
+(is "v0.8.21 fixture: a restored agent's await sees its action"
+    "(do (send imgcv10/ag inc) (await-for 2000 imgcv10/ag) (deref imgcv10/ag))" "2")
+
+;; A ReentrantLock carries a monitor, and the monitor's entry condition was the
+;; one a format-10 image wrote as 'condition that format 11 did not make a jolt-cv,
+;; so it restored as a jolt-cv where a raw condition was expected and the first
+;; contended unlock raised. Fixture made by v0.8.21 (format 10); permanent.
+(ok "v0.8.21 lock fixture present" (file-exists? "test/chez/fixtures/image-v0.8.21-lock.image"))
+(jolt-image-restore-world! "test/chez/fixtures/image-v0.8.21-lock.image")
+(is "v0.8.21 fixture: a restored ReentrantLock hands over under contention"
+    "(let [lk imglock10/lk] (.lock lk) (let [f (future (.lock lk) (.unlock lk) :got-it)] (Thread/sleep 50) (.unlock lk) (deref f 3000 :hung)))"
+    ":got-it")
+
+;; Before #1313 every StringBuilder, atom, reify, ... hashed to one constant, so
+;; a value image written then filed identity-keyed entries under it. The restore
+;; walk rebuilds any map or set keyed by such a value, or a lookup by the new
+;; per-object hash misses. Fixture made by v0.8.21 (format 10); permanent.
+(ok "v0.8.21 identity-hash fixture present" (file-exists? "test/chez/fixtures/image-v0.8.21-idhash.image"))
+(is "v0.8.21 fixture: a StringBuilder-keyed set and an atom-keyed map find every key"
+    (string-append "(let [m (jolt.host/image-read \"test/chez/fixtures/image-v0.8.21-idhash.image\")]"
+                   " [(count (filter (fn [s] (contains? (:sb-set m) s)) (:sbs m)))"
+                   "  (count (filter (fn [a] (= @a (get (:at-map m) a))) (:ats m)))"
+                   "  (= \"sb0\" (str (first (:sbs m))))])")
+    "[40 40 true]")
+
+;; Format 15 gives a defrecord/deftype instance a meta slot (values.ss jrec),
+;; so its metadata rides in the record instead of the sidecar. A format-14 image
+;; carries chez-jrec-v5 records (desc ext hasheq fields...) with their meta in
+;; the sidecar: the legacy arm re-mints each into the current family, skipping
+;; the hasheq cache, and the sidecar entry lands in the new slot. Plain, spilled
+;; (9 fields), ext-carrying, shared, nested, meta-less and deftype instances.
+;; Fixture made by the #1713 build before the slot (format 14); permanent.
+(ok "v0.8.27 record-meta fixture present" (file-exists? "test/chez/fixtures/image-v0.8.27-record-meta.image"))
+(is "v0.8.27 fixture: every record's meta arrives in its slot, values and sharing intact"
+    (string-append "(let [g (jolt.host/image-read \"test/chez/fixtures/image-v0.8.27-record-meta.image\")]"
+                   " [(meta (:r g)) (meta (:plain g)) (meta (:spill g)) (meta (:ext g)) (:z (:ext g))"
+                   "  (mapv meta (:shared g)) (identical? (first (:shared g)) (second (:shared g)))"
+                   "  (meta (:nested g)) (meta (first (:nested g))) (identical? (:r g) (first (:nested g)))"
+                   "  (meta (:dt g)) (:i (:spill g)) (:a (:r g)) (meta (assoc (:r g) :a 0))])")
+    "[{:m :rec} nil {:m :spill} {:m :ext} 9 [{:m :shared} {:m :shared}] true {:m :vec} {:m :rec} true {:m :dt} 9 1 {:m :rec}]")
+;; ...and a format-15 image carries it in the record: the same shapes round-trip.
+(ev "(defrecord ImgRM [a b])")
+(ev "(defrecord ImgRS [a b c d e f g h i])")
+(is "record meta rides the record: value round-trip"
+    (string-append
+      "(let [r (with-meta (->ImgRM 1 2) {:m :rec})"
+      "      _ (jolt.host/image-write! \"" tmp "\" {:r r :plain (->ImgRM 5 6) :spill (with-meta (->ImgRS 1 2 3 4 5 6 7 8 9) {:m :spill})"
+      "                                         :ext (with-meta (assoc (->ImgRM 7 8) :z 9) {:m :ext}) :shared [r r]})"
+      "      g (jolt.host/image-read \"" tmp "\")]"
+      "  [(meta (:r g)) (meta (:plain g)) (meta (:spill g)) (meta (:ext g)) (:z (:ext g))"
+      "   (identical? (:r g) (first (:shared g))) (mapv meta (:shared g)) (= (:r g) r)])")
+    "[{:m :rec} nil {:m :spill} {:m :ext} 9 true [{:m :rec} {:m :rec}] true]")
 
 (printf "~a/~a state-image assertions passed\n" (- total fails) total)
 (when (> fails 0) (exit 1))

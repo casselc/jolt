@@ -37,39 +37,39 @@
 
   ;; --- read-into! -----------------------------------------------------------
   (let [dst (byte-array 300)]
-    (check-eq "read-into! returns the octet count" (ffi/read-into! buf dst 20 256) 256)
+    (check-eq "read-into! returns the octet count" (ffi/read-into! buf :byte dst 0 20 256) 256)
     (check-eq "read-into! lands at the offset"
               (seq (java.util.Arrays/copyOfRange dst 20 276)) (seq all-bytes))
     (check-eq "read-into! leaves the prefix alone"
               (seq (java.util.Arrays/copyOfRange dst 0 20)) (repeat 20 0))
     (check-eq "read-into! leaves the suffix alone"
               (seq (java.util.Arrays/copyOfRange dst 276 300)) (repeat 24 0))
-    (check-eq "read-into! of 0 bytes is a no-op" (ffi/read-into! buf dst 0 0) 0))
+    (check-eq "read-into! of 0 bytes is a no-op" (ffi/read-into! buf :byte dst 0 0 0) 0))
 
   ;; a stream read in chunks fills one buffer — the reason read-into! exists
   (let [dst (byte-array 256)]
-    (dotimes [i 4] (ffi/read-into! (+ buf (* i 64)) dst (* i 64) 64))
+    (dotimes [i 4] (ffi/read-into! buf :byte dst (* i 64) (* i 64) 64))
     (check-eq "chunked read-into! reassembles the whole block"
               (seq dst) (seq all-bytes)))
 
   ;; --- bounds ---------------------------------------------------------------
   (check-eq "read-into! past the end throws"
-            (try (ffi/read-into! buf (byte-array 8) 4 8) :no-throw
+            (try (ffi/read-into! buf :byte (byte-array 8) 0 4 8) :no-throw
                  (catch Throwable _ :threw))
             :threw)
   (check-eq "read-into! at a negative offset throws"
-            (try (ffi/read-into! buf (byte-array 8) -1 2) :no-throw
+            (try (ffi/read-into! buf :byte (byte-array 8) 0 -1 2) :no-throw
                  (catch Throwable _ :threw))
             :threw)
   (check-eq "write-array past the end throws"
-            (try (ffi/write-array buf all-bytes 200 100) :no-throw
+            (try (ffi/write-array buf :byte all-bytes 0 200 100) :no-throw
                  (catch Throwable _ :threw))
             :threw)
 
   ;; --- write-array slice ----------------------------------------------------
   (let [zeros (byte-array 512)]
     (ffi/write-array buf zeros)
-    (check-eq "write-array slice returns its length" (ffi/write-array buf all-bytes 250 6) 6)
+    (check-eq "write-array slice returns its length" (ffi/write-array buf :byte all-bytes 0 250 6) 6)
     (check-eq "write-array slice writes exactly that slice"
               (seq (ffi/read-array buf 6))
               (seq (java.util.Arrays/copyOfRange all-bytes 250 256)))
@@ -96,6 +96,32 @@
   (check-eq "write-bytes still takes the str coercion for a non-nil value"
             (ffi/write-bytes buf 42) 2)
 
+  ;; …but a byte-array is DATA, not a value to render. It used to reach the same
+  ;; `str` coercion, which writes the characters of "#object[[B]" — 11 octets of
+  ;; the array's own print form in place of its bytes, with nothing raised at any
+  ;; layer. A caller reaching for write-bytes to move bytes got silent
+  ;; corruption. It now takes the block move write-array makes.
+  (let [bs (byte-array [104 105 0 -1 122])]
+    (ffi/write-array buf (byte-array 512))   ; clear, so a short write is visible
+    (check-eq "write-bytes answers a byte-array's own length, not its str form's"
+              (ffi/write-bytes buf bs) 5)
+    (check-eq "write-bytes copies a byte-array's octets exactly"
+              (seq (ffi/read-array buf 5)) (seq bs))
+    (check-eq "write-bytes writes nothing past the array"
+              (seq (ffi/read-array (+ buf 5) 4)) (repeat 4 0))
+    (check-eq "write-bytes of an empty byte-array is 0" (ffi/write-bytes buf (byte-array 0)) 0))
+
+  ;; every byte value through write-bytes, so the signed/unsigned fold on this
+  ;; path is held to the same bar as write-array's
+  (check-eq "write-bytes round-trips all 256 byte values"
+            (do (ffi/write-bytes buf all-bytes) (seq (ffi/read-array buf 256)))
+            (seq all-bytes))
+
+  ;; an array of some other width is not a byte-array and must not be
+  ;; reinterpreted as one — it keeps the str coercion
+  (check-eq "write-bytes does not treat an int-array as bytes"
+            (> (ffi/write-bytes buf (int-array [1 2 3])) 5) true)
+
   ;; bytes that are not valid UTF-8 come back through read-array unharmed
   ;; (read-bytes would have to substitute; read-array must not)
   (let [invalid (byte-array [-128 -61 40 0 -1])]
@@ -104,6 +130,38 @@
               (seq (ffi/read-array buf 5)) (seq invalid)))
 
   (ffi/free buf))
+
+;; --- string->ptr of a byte-array ---------------------------------------------
+;; string->ptr is the allocate-and-copy half of write-bytes, so it answers a
+;; byte-array the same way: its octets, exactly, then the NUL. It used to render
+;; the array with `str` and allocate "#object[[B]" + NUL, the arena's size
+;; bookkeeping agreeing with the wrong copy, and with-c-string and
+;; with-c-string-array inherited it.
+(let [bs (byte-array [104 105 0 -1 122])]
+  (ffi/with-arena [a]
+    (let [p (ffi/string->ptr a bs)]
+      (check-eq "string->ptr copies a byte-array's octets and a NUL"
+                (vec (ffi/read-array p 6)) [104 105 0 -1 122 0])
+      (check-eq "the arena records the octets plus the NUL" (ffi/size p) 6)))
+  (let [p (ffi/string->ptr bs)]
+    (check-eq "caller-owned string->ptr copies the same octets"
+              (vec (ffi/read-array p 6)) [104 105 0 -1 122 0])
+    (ffi/free p))
+  (check-eq "with-c-string of a byte-array binds its octets"
+            (ffi/with-c-string [p (byte-array [104 105])] (ffi/ptr->string p)) "hi")
+  (check-eq "with-c-string-array of a byte-array member binds its octets"
+            (ffi/with-c-string-array [arr 1] [(byte-array [104 105])]
+              (ffi/ptr->string (ffi/read arr :pointer 0)))
+            "hi")
+  (ffi/with-arena [a]
+    (let [p (ffi/string->ptr a (byte-array 0))]
+      (check-eq "an empty byte-array is one NUL, not NULL"
+                [(ffi/null? p) (ffi/size p) (ffi/ptr->string p)] [false 1 ""])))
+  (ffi/with-arena [a]
+    (let [p (ffi/string->ptr a all-bytes)]
+      (check-eq "string->ptr round-trips all 256 byte values"
+                (seq (ffi/read-array p 256)) (seq all-bytes))
+      (check-eq "and terminates after them" (ffi/read p :int8 256) 0))))
 
 ;; --- a java.nio.ByteBuffer over foreign memory -------------------------------
 ;; ffi/byte-buffer is a DIRECT buffer: it shares the bytes with the pointer

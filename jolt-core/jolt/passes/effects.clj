@@ -299,6 +299,26 @@
      [(as-summary (summarize-eval node)
                   (top-level-subject identity-node source-id) true)])))
 
+;; A changed subject is a hard failure for a `jolt build` unit (and for a
+;; hand-built test unit with no cell). A session unit compiles the same source
+;; more than once by design (a reload, a retry after a record type registers,
+;; the AOT cache replaying a load), each time against different resolution
+;; state, so there the later observation replaces the earlier one.
+(defn- strict-unit? [unit]
+  (let [cell (get unit :effect-strict?)]
+    (or (nil? cell) (boolean @cell))))
+
+;; One reader form can reach the pipeline as several compiled roots that share
+;; its position (the ns form's create-ns, reset-meta! and refer calls). The
+;; driver numbers them while it compiles them, which keeps them distinct
+;; subjects with the same identity in every phase.
+(defn- with-form-piece [unit summary]
+  (let [piece (some-> (get unit :effect-form-piece) deref)
+        s (get summary :subject)]
+    (if (and piece (= :top-level-form (get s :kind)))
+      (assoc summary :subject (assoc s :piece piece))
+      summary)))
+
 (defn record-phase!
   "Record node's direct summaries at phase. Repeated identical observation is
   idempotent. A different summary for the same phase/subject is a compiler
@@ -329,7 +349,8 @@
                                      ;; carry no position; retain their historical
                                      ;; scratch replacement behavior.
                                      (when (and (source-identified-subject? s)
-                                                (not= prior summary))
+                                                (not= prior summary)
+                                                (strict-unit? unit))
                                        (throw
                                          (ex-info
                                            (str
@@ -343,7 +364,7 @@
                                      (if (= prior summary) m (assoc m s summary)))
                                    (assoc m s summary))))
                              (get all phase {})
-                             summaries))))
+                             (map #(with-form-piece unit %) summaries)))))
      (swap! (:effect-reports unit) dissoc phase)
      summaries)))
 
@@ -424,6 +445,14 @@
     ;; closed world. Fail conservatively instead of selecting map iteration
     ;; order and attributing another definition's behavior to the call.
     (when (= 1 (count matches)) (first matches))))
+
+;; Runtime helpers the optimizer itself introduces. They are not calls the
+;; source made, so without a declaration every one would read as a new
+;; unresolved callee in the optimized phase. Each is a pure test with no user
+;; dispatch. jolt.host/rec-type? is the record-hint guard jolt.passes.types.narrow
+;; wraps a hinted body in (Jolt 0.8.32). A build's own declarations win.
+(def ^:private compiler-intrinsics
+  {"jolt.host/rec-type?" {:effects #{}}})
 
 (defn- declaration-index [declarations]
   (let [unsorted
@@ -552,7 +581,8 @@
   (when-not (contains? phases phase)
     (throw (ex-info "unknown Jolt effect-analysis phase" {:phase phase})))
   (let [roots (get @(:effect-phase-roots unit) phase {})
-        closed (close-fixpoint roots @(:effect-declarations unit))
+        closed (close-fixpoint roots (merge compiler-intrinsics
+                                            @(:effect-declarations unit)))
         summaries (mapv (fn [s]
                           (let [closure (get s :closure)]
                             {:subject (get s :subject)

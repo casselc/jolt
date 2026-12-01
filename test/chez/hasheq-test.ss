@@ -101,6 +101,15 @@
 (eqv-ok "(hasheq -1)"  (jolt-hasheq -1)  1651860712)
 (eqv-ok "(hasheq 100)" (jolt-hasheq 100) -970256272)
 
+;; JVM Murmur3.hashLong goldens on either side of the two common high words.
+(for-each
+ (lambda (p)
+   (let ((k (car p)) (h (cdr p)))
+     (eqv-ok (format "hasheq ~a" k) (jolt-hasheq k) h)
+     (eqv-ok (format "HAMT hash ~a" k) (key-hash k) (bitwise-and h #xffffffff))))
+ '((-4294967297 . -284799838) (-4294967296 . -805887626) (-4294967295 . -173965278)
+   (4294967295 . 689913327) (4294967296 . 987256456) (4294967297 . 953780890)))
+
 ;; --- 4b. the COLD arms: doubles, longs past int32, bignums past int64 --------
 ;; These reach u32 with a NON-FIXNUM — murmur3-hash-long's bignum arm masks a
 ;; 64-bit value, and double-hasheq feeds it a double's raw bits — which is why u32
@@ -262,6 +271,59 @@
       (eqv? 42 (jolt-get m (jolt-symbol #f "select") jolt-nil)))
   (ok "get by a with-meta copy"
       (eqv? 42 (jolt-get m (symbol-t-with-meta (jolt-symbol #f "select") jolt-nil) jolt-nil))))
+
+(set-virtual-register! jolt-vreg-hasheq-caches 0)
+(let* ((table (cdr (hasheq-caches)))
+       (first (string-copy "account"))
+       (recent (string-copy first))
+       (once (string-copy first)))
+  (for-each string-hasheq (list first once recent))
+  (ok "equal strings with distinct identities each count as a first sighting"
+      (zero? (hashtable-size table)))
+  (string-hasheq recent)
+  (ok "a repeated colliding string is admitted" (hashtable-contains? table recent))
+  (string-hasheq first)
+  (ok "the original candidate survives collisions"
+      (and (hashtable-contains? table first) (= 2 (hashtable-size table))))
+  (ok "the admitted hash matches a fresh computation"
+      (= (compute-string-hasheq recent) (string-hasheq recent)))
+  (keep-live once))
+
+;; A live but idle first candidate must eventually give way to two other
+;; strings that alternate in its bucket. Equal copies guarantee a collision.
+(set-virtual-register! jolt-vreg-hasheq-caches 0)
+(let* ((table (cdr (hasheq-caches)))
+       (idle (string-copy "idle"))
+       (a (string-copy idle))
+       (b (string-copy idle)))
+  (string-hasheq idle)
+  (do ((i 0 (+ i 1))) ((= i 128)) (string-hasheq a) (string-hasheq b))
+  (ok "reused colliders are admitted past an idle first candidate"
+      (and (hashtable-contains? table a) (hashtable-contains? table b)))
+  (ok "the single-use collider stays out of the hash table"
+      (not (hashtable-contains? table idle))))
+
+;; Keep the cache live while dropping the strings. Exercise
+;; both a candidate and an admitted key across a full collection.
+(set-virtual-register! jolt-vreg-hasheq-caches 0)
+(let* ((table (cdr (hasheq-caches)))
+       (witnesses
+        (let ((once (string-copy "candidate")) (twice (string-copy "admitted")))
+          (for-each string-hasheq (list twice twice once))
+          (ok "only the reused key is admitted" (= 1 (hashtable-size table)))
+          (list (weak-cons once #f) (weak-cons twice #f)))))
+  (collect (collect-maximum-generation))
+  (ok "both admission slots and cache entries release their keys"
+      (and (for-all (lambda (p) (bwp-object? (car p))) witnesses)
+           (zero? (hashtable-size table)))))
+
+(set-virtual-register! jolt-vreg-hasheq-caches 0)
+(let ((keys (map number->string (iota 10000))) (table (cdr (hasheq-caches))))
+  (for-each string-hasheq keys)
+  (ok "one scan of distinct strings creates no hash entries" (zero? (hashtable-size table)))
+  (do ((n 0 (+ n 1))) ((= n 16)) (for-each string-hasheq keys))
+  (ok "repeated scans admit nearly all 10,000 live keys" (> (hashtable-size table) 9900))
+  (keep-live keys))
 
 (printf "\nhasheq-test: ~a checks, ~a failure(s)\n" total fails)
 (if (zero? fails)

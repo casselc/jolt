@@ -17,6 +17,7 @@
 (import (chezscheme))
 
 (load "host/chez/run-gate-harness.ss")
+(load "host/chez/gate-private-tmpdir.ss")
 
 (define (slurp path)
   (call-with-input-file path
@@ -99,7 +100,7 @@
     ;; jolt's numeric casts accept a char for the FLOAT widths too; the reference
     ;; only does for the integer ones. See known-divergences.edn (:permissive).
     "double and float reject a char; the integer casts take its code point"
-    "no param vector"))
+        "no param vector"))
 (define known-fail (make-hashtable string-hash string=?))
 (for-each (lambda (l) (hashtable-set! known-fail l #t)) known-fail-labels)
 
@@ -133,7 +134,7 @@
         ((has? "uncompil") "analyzer: uncompilable")
         ((has? "Unknown class") "runtime: unknown class")
         ((has? "No constructor") "runtime: no constructor")
-        ((has? "No method") "runtime: no method")
+        ((or (has? "No method") (has? "No implementation of method")) "runtime: no method")
         ((has? "not a fn") "runtime: not a fn")
         ((has? "not seqable") "runtime: not seqable")
         (else (substring m 0 (min 56 (string-length m))))))

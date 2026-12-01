@@ -7,8 +7,9 @@
   Path-valued results are java.nio.file.Path values. See
   https://github.com/babashka/fs for the API of each function."
   (:require [babashka.fs]
-            [jolt.util :refer [import-vars]]))
+            [jolt.util :refer [import-vars]])
+  (:refer-clojure :exclude [exists? slurp spit]))
 
-;; zip / gzip need java.util.zip, which Jolt does not shim yet — keep them out
-;; of the public surface rather than exposing operations that fail.
-(import-vars babashka.fs :exclude #{zip unzip gzip gunzip})
+;; The whole surface, zip/unzip/gzip/gunzip included: they run on the runtime's
+;; java.util.zip (host/chez/java/zip-*.ss), which every jolt binary carries.
+(import-vars babashka.fs)

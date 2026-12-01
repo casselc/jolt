@@ -18,9 +18,11 @@
 ;; commit ("set 'parked") happens under the SAME wmu that alt-deliver! writes
 ;; the mailbox and resumes under. A deliver that beat the commit is seen by the
 ;; commit's mailbox check (no park, no capture); one that follows it observes
-;; 'parked and records a pending wake. The capture+switch happens after releasing
-;; the wmu; only after the carrier regains ownership does it publish that wake as
-;; 'ready and enqueue the fiber. A later delivery enqueues normally.
+;; 'parked and enqueues. The capture+switch happens after releasing the wmu and
+;; never re-consults the fiber state — the resume's 'ready flip only means
+;; "already on the queue", and the one-shot continuation is set before the
+;; switch, so run-all picks it up correctly whether it was enqueued before or
+;; after the capture.
 ;;
 ;; The channel mutex is released before the park, always — never yield while
 ;; holding it (the R3 invariant; a fiber that parks holding the channel mutex
@@ -73,7 +75,11 @@
 ;; region is protected by the same mechanism as every other lock in the runtime
 ;; rather than by a second one bolted onto this path.
 (define (jolt-chan-lock! ch) (jolt-lock! (async-chan-mu ch)))
-(define (jolt-chan-unlock! ch) (jolt-unlock! (async-chan-mu ch)))
+;; and runs the on-caller? callbacks the op's deliveries owe (async.ss ac-locked)
+(define (jolt-chan-unlock! ch)
+  (let ((d (ac-take-owed!)))
+    (jolt-unlock! (async-chan-mu ch))
+    (unless (eqv? d 0) (ac-run-owed! d))))
 
 (define (jolt-chan-locked-give! ch v)
   (if (async-chan-xrf ch)
@@ -84,28 +90,42 @@
 ;; (jolt-fiber-<! ch) -> value | nil (closed). Fiber-side take: a buffered
 ;; value, a waiting putter, or a closed channel complete immediately (no
 ;; capture); an empty open channel registers an alt-taker and parks.
-(define (jolt-fiber-<! ch)
+;;
+;; INTR? is #t for <!! only: the park is then interruptible through the fiber's
+;; own interrupt flag, the way a fiber's blocking deref is (locks.ss
+;; jolt-cv-wait-interruptibly) — see jolt-fiber-waiter-wait!/ibox. An interrupted
+;; take is claimed before it throws, so nothing is delivered into it, and its dead
+;; handler is taken off the channel.
+(define (jolt-fiber-<! ch) (jolt-fiber-<!* ch #f))
+(define (jolt-fiber-<!* ch intr?)
+  (jolt-fiber-may-park! 'clojure.core.async/<!)   ; before registering as a taker
   (jolt-chan-lock! ch)
   (let ((r (ac-poll!/locked ch)))
     (if (eq? r ac-poll-empty)
-        (let ((h (jolt-fiber-waiter (jolt-current-fiber))))
-          (async-chan-alt-takers-set! ch (append (async-chan-alt-takers ch) (list h)))
-          (ac-notify! ch)
+        (let ((h (begin (ac-check-pending/unlock! ch #f) (jolt-fiber-waiter (jolt-current-fiber)))))
+          (ac-add-taker! ch h)
           (if (vector-ref (alt-handler-mailbox h) 0)
               (let ((v (vector-ref (alt-handler-mailbox h) 1)))
                 (jolt-chan-unlock! ch)
                 v)
               (begin
                 (jolt-chan-unlock! ch)
-                (vector-ref (jolt-fiber-waiter-wait! h) 1))))
+                (let ((mb (jolt-fiber-waiter-wait!/ibox h (and intr? (current-interrupt-box)))))
+                  (if mb
+                      (vector-ref mb 1)
+                      (begin (jolt-fiber-drop-waiter! ch h #f)
+                             (jolt-interrupted-throw! "<!!")))))))
         (begin
           (jolt-chan-unlock! ch)
           r))))
 
 ;; (jolt-fiber->! ch v) -> #t | #f (closed). Fiber-side put: room or a waiting
 ;; taker completes immediately (no capture); a full channel registers an
-;; alt-putter and parks.
-(define (jolt-fiber->! ch v)
+;; alt-putter and parks. INTR? as for jolt-fiber-<!*: #t for >!!, and an
+;; interrupted put is claimed first, so its value never reaches a taker.
+(define (jolt-fiber->! ch v) (jolt-fiber->!* ch v #f))
+(define (jolt-fiber->!* ch v intr?)
+  (jolt-fiber-may-park! 'clojure.core.async/>!)   ; before registering as a putter
   (async-check-put! v)                   ; throws — keep it outside the mutex
   (jolt-chan-lock! ch)
   (let ((r (jolt-chan-locked-give! ch v)))
@@ -113,24 +133,30 @@
       ((eq? r 'ok) (jolt-chan-unlock! ch) #t)
       ((eq? r 'closed) (jolt-chan-unlock! ch) #f)
       (else
-       (let ((h (jolt-fiber-waiter (jolt-current-fiber))))
-         (async-chan-alt-putters-set! ch
-           (append (async-chan-alt-putters ch) (list (cons h v))))
-         (ac-notify! ch)
+       (let ((h (begin (ac-check-pending/unlock! ch #t) (jolt-fiber-waiter (jolt-current-fiber)))))
+         (ac-add-putter! ch h v)
            (if (vector-ref (alt-handler-mailbox h) 0)
                (let ((ok (vector-ref (alt-handler-mailbox h) 1)))
                  (jolt-chan-unlock! ch)
                  ok)
               (begin
                 (jolt-chan-unlock! ch)
-                (vector-ref (jolt-fiber-waiter-wait! h) 1))))))))
+                (let ((mb (jolt-fiber-waiter-wait!/ibox h (and intr? (current-interrupt-box)))))
+                  (if mb
+                      (vector-ref mb 1)
+                      (begin (jolt-fiber-drop-waiter! ch h #t)
+                             (jolt-interrupted-throw! ">!!")))))))))))
+
+;; Take a claimed (dead) handler off CH's waiter list. ac-notify! would drop it
+;; on its next pass anyway; this keeps an interrupted op from leaving it there
+;; until then.
+(define (jolt-fiber-drop-waiter! ch h put?) (ac-drop! ch h put?))
 
 ;; The fiber wakeup strategy — alt-deliver! dispatches through this hook so
 ;; async.ss (loaded before fibers.ss) never forward-references a fiber
 ;; primitive. Installed here, after both files are loaded; no channel op can
 ;; run before the boot finishes loading, so the hook is always live in use.
-(set! jolt-fiber-wake-fn
-  (lambda (f) (jolt-fiber-resume/source f 'async)))
+(set! jolt-fiber-wake-fn sa-fiber-resume)
 
 ;; --- R4: go on fibers, and alts! as a wait set (epic jolt-nvpr.5) -------------
 ;;
@@ -187,49 +213,108 @@
 ;; the alts! fiber await needs the port; <! / >! need only the value.
 ;; Contract unchanged otherwise: call with the channel mutex RELEASED; the
 ;; commit-to-park decision is atomic with alt-deliver!'s mailbox write.
-(define (jolt-fiber-waiter-wait! h)
+(define (jolt-fiber-waiter-wait! h) (jolt-fiber-waiter-wait!/ibox h #f))
+
+;; IBOX is the fiber's own interrupt box for a blocking op (<!!, >!!, alts!!), or #f
+;; for a parking one, which is every other caller and waits exactly as before.
+;; With a box the answer is #f when the wait was interrupted through it: the flag
+;; is consumed and the handler CLAIMED, so no channel can deliver into it and the
+;; caller throws InterruptedException. This is the fiber half of
+;; jolt-cv-wait-interruptibly's protocol (locks.ss), without a registry: the flag
+;; is read at each commit under the carrier's run-queue mutex, and Thread.interrupt
+;; of this fiber takes that mutex to wake it (fibers.ss jolt-fiber-iwait-wake!) —
+;; so an interrupt either lands before the read and is seen, or finds the fiber
+;; 'parked and resumes it, and the resumed round reads it. No other fiber is
+;; woken.
+;;
+;; The flag is read only when the fiber would park, so a delivery that is already
+;; in the mailbox wins, as it does for a thread (async.ss ac-intr-wait!). And if
+;; the claim is lost, a delivery is already under way: the flag is put back and the
+;; wait finishes uninterruptibly with that value.
+(define (jolt-fiber-waiter-wait!/ibox h ibox)
   (let ((f (jolt-current-fiber)))
     (unless f
       (error 'jolt-fiber-waiter-wait! "channel wait outside a fiber"))
-    ;; Commit and park are ONE region with interrupts disabled — see
-    ;; jolt-sm-commit!. The park records the depth (swish's pcb-sic) and the
-    ;; resume is restored to it, so the resumed path must NOT enable again; only
-    ;; the no-park path does.
-    (disable-interrupts)
-    (let ((park?
-           (jolt-with-mutex (alt-handler-wmu h)
-             (if (vector-ref (alt-handler-mailbox h) 0)
-                 #f
-                 (begin (jolt-fiber-park-commit! f 'channel-commit-park) #t)))))
-      (when park?
-        (jolt-fiber-bump-chan-parks! f)
-        (jolt-fiber-to-scheduler! f))
-      ;; Balances the disable above on BOTH paths: the park returns here when the
-      ;; fiber is resumed (restored to the depth it parked at), so it owes the
-      ;; same enable the no-park path does.
-      (enable-interrupts)
-      (alt-handler-mailbox h))))
+    ;; the take/put ops checked before registering; alts! registers its shared
+    ;; handler in async.ss and arrives here first
+    (jolt-fiber-may-park! 'jolt-fiber-waiter-wait!)
+    (let* ((wmu (alt-handler-wmu h))
+           (mb (alt-handler-mailbox h)))
+      ;; Commit and park are ONE region with interrupts disabled — see
+      ;; jolt-sm-commit!. The park records the depth (swish's pcb-sic) and the
+      ;; resume is restored to it, so the resumed path must NOT enable again; only
+      ;; the no-park path does.
+      (disable-interrupts)
+      (let ((interrupted?
+             (let wait ()
+               (let ((park?
+                      (jolt-with-mutex wmu
+                        (cond
+                          ((vector-ref mb 0) #f)
+                          ;; #f too when an interrupt is pending (fibers.ss): then
+                          ;; the wait is abandoned, and claimed below so no value
+                          ;; lands in it. With a box, 'interrupted when its flag was
+                          ;; set, read and cleared under the carrier's mutex.
+                          (ibox (jolt-fiber-commit-park/ibox! f h ibox))
+                          (else (jolt-fiber-commit-park! f h))))))
+                 (cond
+                   ((eq? park? 'interrupted) #t)
+                   (else
+                    (when park?
+                      (jolt-fiber-bump-chan-parks! f)
+                      (jolt-fiber-to-scheduler! f))
+                    ;; Resumed with nothing delivered and no interrupt to raise: a
+                    ;; wake from a registration an interrupt left behind (the waiter
+                    ;; list of a deref or a monitor the fiber was raised out of), or
+                    ;; this fiber's interrupt, which the next round reads. Park
+                    ;; again; the resume restored the depth the park was taken at,
+                    ;; so the region is still open.
+                    (if (and park?
+                             (not (vector-ref mb 0))
+                             (not (and (jolt-fiber-interrupt f) (fx=? 0 (jolt-fiber-mask f)))))
+                        (wait)
+                        #f)))))))
+        ;; Balances the disable above on BOTH paths: the park returns here when the
+        ;; fiber is resumed (restored to the depth it parked at), so it owes the
+        ;; same enable the no-park path does.
+        (enable-interrupts)
+        (jolt-fiber-parked-on-set! f #f)
+        (when (and (jolt-fiber-interrupt f) (fx=? 0 (jolt-fiber-mask f)))
+          ;; the wait is over either way: a value already in the mailbox was taken
+          ;; by a fiber that is dying, and an empty one must never be filled
+          (alt-claim! h)
+          (jolt-fiber-check-interrupt! f))
+        (cond
+          ((not interrupted?) mb)
+          ((alt-claim! h) #f)
+          (else
+           (set-box! ibox #t)
+           (jolt-fiber-waiter-wait!/ibox h #f)))))))
 
 ;; The fiber alts! await: park on the already-registered shared handler and
 ;; return [val port]. Registered by async.ss's __do-alts with wake = the
 ;; fiber, so alt-deliver! resumes the fiber; this is the mirror of the thread
 ;; waiter's condition-wait on the same mailbox.
-(define (jolt-fiber-alt-await h)
-  (let ((mb (jolt-fiber-waiter-wait! h)))
-    (jolt-vector (vector-ref mb 1) (vector-ref mb 2))))
+(define (jolt-fiber-alt-await h ibox)
+  (let ((mb (jolt-fiber-waiter-wait!/ibox h ibox)))
+    (and mb (jolt-vector (vector-ref mb 1) (vector-ref mb 2)))))
 
 ;; <! / >! / <!! / >!! dispatch on "am I on a fiber?" — the vreg read (R0's 2ns
 ;; dispatch). On a fiber they park (the R3 primitives, and — R5's decision —
-;; <!! / >!! park exactly the same way: parking a blocking take preserves its
-;; observable semantics without holding the OS thread, so on a fiber there is
-;; no difference between <! and <!!, or between >! and >!!); on a plain thread
-;; they are the blocking ops of today, so :thread-backend go bodies (real
-;; threads), bare <!! on a thread, and the conformance gate's expectations are
-;; byte-for-byte unchanged.
-(cca-def! "<!" (lambda (ch) (if (jolt-current-fiber) (jolt-fiber-<! ch) (jolt-async-take ch))))
-(cca-def! ">!" (lambda (ch v) (if (jolt-current-fiber) (jolt-fiber->! ch v) (jolt-async-give ch v))))
-(cca-def! "<!!" (lambda (ch) (if (jolt-current-fiber) (jolt-fiber-<! ch) (jolt-async-take ch))))
-(cca-def! ">!!" (lambda (ch v) (if (jolt-current-fiber) (jolt-fiber->! ch v) (jolt-async-give ch v))))
+;; <!! / >!! park the same way: parking a blocking take preserves its observable
+;; semantics without holding the OS thread); on a plain thread they are the
+;; blocking ops, so :thread-backend go bodies (real threads) and bare <!! on a
+;; thread block. The one difference between the pairs is interruption: <!! / >!!
+;; answer .interrupt with InterruptedException on either kind of waiter, as a
+;; JVM thread blocked in them does, and <! / >! do not (async.ss ac-intr-wait!).
+;; A port that is not a native channel takes the blocking op on either kind of
+;; waiter: its promise deref parks a fiber by capturing (async.ss
+;; async-custom-take!!).
+(define (fiber-chan? ch) (and (jolt-current-fiber) (async-chan? ch)))
+(cca-def! "<!" (lambda (ch) (if (fiber-chan? ch) (jolt-fiber-<! ch) (jolt-async-take ch))))
+(cca-def! ">!" (lambda (ch v) (if (fiber-chan? ch) (jolt-fiber->! ch v) (jolt-async-give ch v))))
+(cca-def! "<!!" (lambda (ch) (if (fiber-chan? ch) (jolt-fiber-<!* ch #t) (jolt-async-take!! ch))))
+(cca-def! ">!!" (lambda (ch v) (if (fiber-chan? ch) (jolt-fiber->!* ch v #t) (jolt-async-give!! ch v))))
 
 ;; (fiber-execute runnable) -> nil. Run RUNNABLE on a fiber and forget it: no
 ;; result channel, no join. This is the spawn behind the :io Executor that
@@ -267,8 +352,8 @@
 ;; discipline is exactly the channel waiters':
 ;;   - the 'parked commit (fiber-park-commit!) and the wake's state read inside
 ;;     sa-fiber-resume are serialized by the CALLER's lock — for the poller
-;;     that is its table lock, a new leaf in the lock chain (park commit takes
-;;     the carrier mutex last while the table lock is held; the poller's wake runs
+;;     that is its table lock, a new leaf in the lock chain (nothing the
+;;     fiber-park path does takes the run-queue mutex; the poller's wake runs
 ;;     sa-fiber-resume AFTER releasing the table lock, so pm -> carrier-mu and
 ;;     the channel chain wmu -> carrier-mu share no cycle).
 ;;   - fiber-to-scheduler! runs OUTSIDE that lock (a fiber that parks holding
@@ -292,22 +377,40 @@
 ;; that commits must switch (wait-fiber does; nothing else calls them).
 (def-var! "jolt.host" "fiber-park-commit!"
   (lambda ()
+    (jolt-fiber-may-park! 'jolt.host/fiber-park-commit!)
     (disable-interrupts)
-    (jolt-fiber-park-commit! (jolt-current-fiber) 'host-commit-park)))
+    ;; An interrupt pending: commit as a yield instead, so the switch the caller
+    ;; owes comes straight back and the seam below raises.
+    (let ((f (jolt-current-fiber)))
+      (unless (jolt-fiber-commit-park! f #f)
+        (jolt-fiber-state-set! f 'ready)
+        (jolt-fiber-enqueue! (jolt-fiber-carrier f) f)))))
 ;; jolt-fiber-to-scheduler! takes the fiber (it clears the current-fiber vreg
 ;; before capturing, so the record has to be passed in, not read afterwards).
 (def-var! "jolt.host" "fiber-to-scheduler!"
   (lambda ()
-    (jolt-fiber-to-scheduler! (jolt-current-fiber))
-    ;; balances fiber-park-commit!'s disable, on resume — see jolt-fiber-park!.
-    (enable-interrupts)))
-(def-var! "jolt.host" "fiber-resume"
-  (lambda (f) (jolt-fiber-resume/source f 'poller)))
+    ;; the commit seam above checked already, and a caller takes no counted lock
+    ;; between the two; this is the gate's rule for a switching definition
+    (jolt-fiber-may-park! 'jolt.host/fiber-to-scheduler!)
+    (let ((f (jolt-current-fiber)))
+      (jolt-fiber-to-scheduler! f)
+      ;; balances fiber-park-commit!'s disable, on resume — see jolt-fiber-park!.
+      (enable-interrupts)
+      (jolt-fiber-check-interrupt! f))))
+(def-var! "jolt.host" "fiber-resume" sa-fiber-resume)
+;; The interrupt's throwable is a jolt value, raised as a throw would raise it,
+;; so the fiber's own try/catch sees exactly what the caller passed.
+(def-var! "jolt.host" "fiber-interrupt!"
+  (lambda (fib throwable) (if (jolt-fiber-interrupt! fib throwable) #t #f)))
+(def-var! "jolt.host" "fiber-kill!"
+  (lambda (fib throwable) (if (jolt-fiber-kill! fib throwable) #t #f)))
+(def-var! "jolt.host" "fiber-masked" (lambda (f) (jolt-fiber-masked (lambda () (jolt-invoke f)))))
+(def-var! "jolt.host" "fiber-unmasked" (lambda (f) (jolt-fiber-unmasked (lambda () (jolt-invoke f)))))
 ;; Unguarded full collect for the R8 gate: System/gc swallows Chez's
 ;; "cannot collect when multiple threads are active" refusal (the JVM-faithful
 ;; guarded no-op), but the gate must SEE that refusal when the poller's blocking
 ;; wait is not collect-safe — a collect that fails proves it.
-(def-var! "jolt.host" "gc-full!" (lambda () (sa-gc-collect)))
+(def-var! "jolt.host" "gc-full!" (lambda () (jolt-collect-full!)))
 
 ;; --- jolt.fibers: the public lower-level API (epic jolt-of08.1) ---------------
 ;; stdlib/jolt/fibers.clj is a thin veneer over these seams. spawn mirrors
@@ -322,6 +425,26 @@
     (let ((fib (sa-fiber-spawn (lambda () (*txn* #f) (jolt-invoke f)))))
       (jolt-fiber-ensure-carrier!)
       fib)))
+;; Pools besides the default (fibers.ss, jolt-fiber-pool-make). A spawn into a
+;; pool is fiber-spawn with the carrier taken from the pool; nil back means the
+;; pool is shut down, which jolt.fibers/spawn reports.
+(def-var! "jolt.host" "fiber-pool-make"
+  (lambda (name n)
+    (unless (and (fixnum? n) (fx>? n 0))
+      (jolt-throw (jolt-ex-info "pool size must be a positive int"
+                                (jolt-hash-map (jolt-keyword "given") n))))
+    (jolt-fiber-pool-make name n)))
+(def-var! "jolt.host" "fiber-pool?" (lambda (x) (if (jolt-pool? x) #t #f)))
+(def-var! "jolt.host" "fiber-pool-name" (lambda (p) (jolt-pool-name p)))
+(def-var! "jolt.host" "fiber-pool-size" (lambda (p) (jolt-fiber-pool-size p)))
+(def-var! "jolt.host" "fiber-pool-of"
+  (lambda (fib) (or (jolt-fiber-pool-of fib) jolt-nil)))
+(def-var! "jolt.host" "fiber-pool-spawn"
+  (lambda (p f)
+    (or (jolt-fiber-pool-spawn p (lambda () (*txn* #f) (jolt-invoke f)))
+        jolt-nil)))
+(def-var! "jolt.host" "fiber-pool-shutdown!"
+  (lambda (p) (jolt-fiber-pool-shutdown! p) jolt-nil))
 (def-var! "jolt.host" "fiber-instance?" (lambda (x) (if (jolt-fiber? x) #t #f)))
 (def-var! "jolt.host" "fiber-yield" (lambda () (sa-fiber-yield) jolt-nil))
 ;; The callback gets what a jolt catch would bind: the unwrapped error for a
@@ -331,6 +454,26 @@
     (jolt-fiber-monitor! fib
       (lambda (err) (jolt-invoke cb (if err (jolt-unwrap-throw err) jolt-nil))))
     jolt-nil))
+;; jolt.fibers/join's wait, recorded as blocked on the fiber it joins (locks.ss
+;; jolt-blocked-on), so a namespace load that joins a fiber which is waiting on
+;; that load is reported as the deadlock it is. A fiber that has already
+;; finished is joined without the record.
+(let ((prior jolt-block-releaser))
+  (set! jolt-block-releaser
+    (lambda (obj)
+      (if (jolt-fiber? obj)
+          (let ((st (jolt-fiber-state obj)))
+            (and (not (eq? st 'done)) (not (eq? st 'dead)) (cons obj "a fiber it joins")))
+          (prior obj)))))
+(def-var! "jolt.host" "fiber-join-wait"
+  (lambda (fib thunk)
+    (if (jolt-block-releaser fib)
+        (jolt-call-blocked-on fib (lambda () (jolt-invoke thunk)))
+        (jolt-invoke thunk))))
+;; Every fiber not yet finished, across the default pool and named ones, as a
+;; seq, or nil for none (fibers.ss jolt-fiber-live).
+(def-var! "jolt.host" "fiber-live"
+  (lambda () (list->cseq (jolt-fiber-live))))
 (def-var! "jolt.host" "fiber-state"
   (lambda (fib) (jolt-keyword (symbol->string (jolt-fiber-state fib)))))
 ;; Meaningful only once the fiber is terminal — join reads it from inside the

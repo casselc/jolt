@@ -75,18 +75,18 @@
 ;; a registered (defrecord) tag caches its STRUCTURAL hash in the slot
 (define vt-hr-desc (make-jrdesc "user.VtHashRec" (list (keyword #f "a") (keyword #f "b"))))
 (jolt-with-mutex rec-tbl-mu (hashtable-set! chez-record-type-tbl "user.VtHashRec" #t))
-(define vt-hr (make-jrec2 vt-hr-desc jolt-nil 0 1 2))
+(define vt-hr (make-jrec2 vt-hr-desc jolt-nil 0 jolt-nil 1 2))
 (ok "record hasheq slot starts unset" (eqv? 0 (jrec-hasheq vt-hr)))
 (define vt-hr-h (jolt-hash vt-hr))
 (ok "record hash fills the slot" (eqv? vt-hr-h (jrec-hasheq vt-hr)))
 (ok "slot answers the repeat hash" (eqv? vt-hr-h (jolt-hash vt-hr)))
 (ok "content-equal record hashes equal (cache-invisible)"
-    (eqv? vt-hr-h (jolt-hash (make-jrec2 vt-hr-desc jolt-nil 0 1 2))))
+    (eqv? vt-hr-h (jolt-hash (make-jrec2 vt-hr-desc jolt-nil 0 jolt-nil 1 2))))
 (ok "jolt-hasheq agrees with jolt-hash on a record" (eqv? vt-hr-h (jolt-hasheq vt-hr)))
 ;; an unregistered tag (plain deftype) caches its IDENTITY hash in the same slot
 (define vt-dt-desc (make-jrdesc "user.VtHashDt" (list (keyword #f "a"))))
-(define vt-dt1 (make-jrec1 vt-dt-desc jolt-nil 0 7))
-(define vt-dt2 (make-jrec1 vt-dt-desc jolt-nil 0 7))
+(define vt-dt1 (make-jrec1 vt-dt-desc jolt-nil 0 jolt-nil 7))
+(define vt-dt2 (make-jrec1 vt-dt-desc jolt-nil 0 jolt-nil 7))
 (define vt-dt1-h (jolt-hash vt-dt1))
 (ok "deftype hash cached in the slot" (eqv? vt-dt1-h (jrec-hasheq vt-dt1)))
 (ok "deftype hash is identity: equal fields still differ"
@@ -202,10 +202,12 @@
     (raises? (lambda () (register-eq-arm! (lambda (a b) (and (flonum? a) (flonum? b)))
                                           (lambda (a b) #t)))))
 
-;; hash's fast path is NARROWER than the printer's: chars, flonums and bignums all
-;; reach the arms, so the hash guard must let them through
-(ok "hash guard allows char"   (not (raises? (lambda () (hash-arm-reject-fast-type! 'test char?)))))
+;; hash's fast path is NARROWER than the printer's: flonums and bignums reach the
+;; arms, so the hash guard must let them through
 (ok "hash guard allows flonum" (not (raises? (lambda () (hash-arm-reject-fast-type! 'test flonum?)))))
+;; Chars are on the hash fast path, as symbols are below, so a char-claiming hash
+;; arm would be silently skipped and the guard rejects it.
+(ok "hash guard now rejects char" (raises? (lambda () (hash-arm-reject-fast-type! 'test char?))))
 (ok "pr guard still rejects char" (raises? (lambda () (pr-arm-reject-fast-type! 'test char?))))
 
 ;; Symbols moved ONTO the hash fast path (values.ss jolt-hash, hasheq.ss
@@ -233,6 +235,13 @@
 (ok "eq arm rejects symbol pair"
     (raises? (lambda () (register-eq-arm! (lambda (a b) (or (symbol-t? a) (symbol-t? b)))
                                           (lambda (a b) #t)))))
+;; jolt=2 answers unequal chars before the walk, so an arm claiming a char pair would be skipped.
+(ok "eq arm rejects char pair"
+    (raises? (lambda () (register-eq-arm! (lambda (a b) (and (char? a) (char? b)))
+                                          (lambda (a b) #t)))))
+(ok "eq arm rejects either-char shape"
+    (raises? (lambda () (eq-arm-reject-fast-type!
+                         'test (lambda (a b) (or (char? a) (char? b)))))))
 (ok "eq guard allows either-arg shape"
     (not (raises? (lambda () (eq-arm-reject-fast-type!
                               'test (lambda (a b) (or (armtest-t? a) (armtest-t? b))))))))
@@ -289,7 +298,9 @@
 
 ;; the sets really do differ — a guard wider than its own fast path would reject
 ;; arms that are perfectly legal
-(ok "get guard allows string"   (not (raises? (lambda () (get-arm-reject-fast-type! 'test string?)))))
+(ok "get guard allows cseq"     (not (raises? (lambda () (get-arm-reject-fast-type! 'test cseq?)))))
+;; get answers a string ahead of its arms, so an arm claiming one is refused
+(ok "get arm rejects string"    (raises? (lambda () (register-get-arm! string? (lambda (c k d) d)))))
 (ok "count guard allows jrec"   (not (raises? (lambda () (count-arm-reject-fast-type! 'test jrec?)))))
 (ok "seq guard allows jrec"     (not (raises? (lambda () (seq-arm-reject-fast-type! 'test jrec?)))))
 ;; compare's nil clauses are single-sided and answer correctly for EVERY type, so
@@ -360,6 +371,70 @@
 (ok "first arm rejects vector" (raises? (lambda () (register-first-arm! pvec? (lambda (x) x)))))
 (ok "first arm rejects cseq"   (raises? (lambda () (register-first-arm! cseq? (lambda (x) x)))))
 (ok "first arm rejects nil"    (raises? (lambda () (register-first-arm! jolt-nil?-fn (lambda (x) x)))))
+
+;; --- counted cells: count without a walk, = by count first ---------------------
+;; A PersistentList knows its _count; a StringSeq, an ArraySeq and an RSeq their
+;; index; a LongRange its bounds (seq.ss cseqn, range-rest-count). Pinned by
+;; allocation, which is deterministic where wall time is not: walking any of these
+;; allocates per element (a string's or an rseq's cells, a range's chunks, a
+;; vector's seq cells for =), and the O(1) answers allocate nothing per element.
+(define (bytes-of thunk)
+  (collect)
+  (let ((b0 (sstats-bytes (statistics))))
+    (thunk)
+    (- (sstats-bytes (statistics)) b0)))
+(define big-n 100000)
+(define big-list (apply jolt-list (iota big-n)))
+(ok "a list is a counted cell" (cseqn? big-list))
+(ok "count of a list" (= big-n (jolt-count big-list)))
+(ok "a list's rest is counted" (and (cseqn? (jolt-rest big-list)) (= (- big-n 1) (jolt-count (jolt-rest big-list)))))
+(ok "a list's next is counted" (cseqn? (jolt-next big-list)))
+(ok "a list's pop is counted" (and (cseqn? (jolt-pop big-list)) (= (- big-n 1) (jolt-count (jolt-pop big-list)))))
+(ok "conj onto a list is counted" (and (cseqn? (jolt-conj1 big-list 'x)) (= (+ big-n 1) (jolt-count (jolt-conj1 big-list 'x)))))
+(ok "conj onto () is counted" (and (cseqn? (jolt-conj1 jolt-empty-list 1)) (= 1 (jolt-count (jolt-conj1 jolt-empty-list 1)))))
+(ok "(cons x nil) is a counted list" (and (cseqn? (jolt-cons 1 jolt-nil)) (= 1 (jolt-count (jolt-cons 1 jolt-nil)))))
+(ok "reverse is a counted list" (let ((r (jolt-reverse (jolt-vector 1 2 3)))) (and (cseqn? r) (= 3 (jolt-count r)))))
+;; the count is read from the cell, not walked: a cell claiming 7 behind a tail
+;; that throws when forced still counts 7
+(ok "count reads a counted cell's field"
+    (= 7 (jolt-count (make-cseqn 'x (lambda () (error 'test "walked")) sk-list jolt-nil 7))))
+;; a Cons and a lazy cell know no count, so are not counted cells; count still walks them
+(ok "cons onto a list is not a counted cell" (not (cseqn? (jolt-cons 0 big-list))))
+(ok "count of a cons onto a list" (= (+ big-n 1) (jolt-count (jolt-cons 0 big-list))))
+(ok "a lazy cell is not a counted cell" (not (cseqn? (cseq-lazy 1 (lambda () jolt-nil)))))
+(ok "count of a list allocates nothing per element" (< (bytes-of (lambda () (jolt-count big-list))) 1024))
+(define big-str (make-string big-n #\a))
+(ok "count of a string seq" (= big-n (jolt-count (jolt-seq big-str))))
+(ok "count of a string seq's next" (= (- big-n 1) (jolt-count (jolt-next (jolt-seq big-str)))))
+(ok "count of a string seq allocates nothing per element"
+    (< (bytes-of (lambda () (jolt-count (jolt-seq big-str)))) 1024))
+(define big-vec (apply jolt-vector (iota big-n)))
+(ok "count of an rseq" (= big-n (jolt-count (jolt-rseq big-vec))))
+(ok "count of an rseq's next" (= (- big-n 1) (jolt-count (jolt-next (jolt-rseq big-vec)))))
+(ok "count of an rseq allocates nothing per element"
+    (< (bytes-of (lambda () (jolt-count (jolt-rseq big-vec)))) 1024))
+(ok "count of a range" (= 1000000 (jolt-count (jolt-range 1000000))))
+(ok "count of a stepped range" (= 14 (jolt-count (jolt-range 3 100 7))))
+(ok "count of a descending range" (= 14 (jolt-count (jolt-range 100 3 -7))))
+(ok "count of a ratio range" (= 29 (jolt-count (jolt-range 1/2 10 1/3))))
+(ok "count of a flonum range walks it" (= 11 (jolt-count (jolt-range 0 1 0.1))))
+(ok "count of a range's rest" (= 999999 (jolt-count (jolt-rest (jolt-range 1000000)))))
+(ok "count of a range allocates nothing per element"
+    (< (bytes-of (lambda () (jolt-count (jolt-range 1000000)))) 4096))
+(let ((r (jolt-range 1000)))
+  (jolt-count (jolt-vec r))           ; realize every chunk
+  (ok "count of a realized range" (= 1000 (jolt-count r))))
+;; = compares known counts before walking: a vector against a list one longer
+;; answers without building the vector's seq cells
+(define big-list+1 (jolt-conj1 big-list 'x))
+(ok "= of differing known counts is false" (not (jolt=2 big-vec big-list+1)))
+(ok "= of differing known counts does not walk"
+    (< (bytes-of (lambda () (jolt=2 big-vec big-list+1))) 1024))
+(ok "= of equal counts still walks" (jolt=2 big-vec big-list))
+(ok "= of equal counts, differing element" (not (jolt=2 (jolt-vector 1 2 3) (jolt-list 1 2 4))))
+(ok "= range against a shorter list" (not (jolt=2 (jolt-range 4) (jolt-list 0 1 2))))
+(ok "= string seq against a vector" (jolt=2 (jolt-seq "ab") (jolt-vector #\a #\b)))
+(ok "= with a lazy side walks" (not (jolt=2 (cseq-lazy 1 (lambda () jolt-nil)) (jolt-list 1 2))))
 
 (printf "values-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))

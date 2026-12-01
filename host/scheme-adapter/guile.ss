@@ -74,6 +74,10 @@
 ;;                                        open-pipe/open-process candidates.
 ;;                                        must verify: contract requires raise 'unsupported
 ;;                                        on targets without subprocess support.
+;;   sa-environment-pairs   UNIMPLEMENTED  Guile: (environ) -> "K=V" strings, split on
+;;                                        the first "="; the R7RS alist shape.
+;;   sa-os-release          UNIMPLEMENTED  Guile: (utsname:release (uname)) — posix; #f
+;;                                        permitted by contract.
 ;;   sa-gc-collect          UNIMPLEMENTED  Guile: (gc) — may no-op (contract allows).
 ;;   sa-gc-max-generation   UNIMPLEMENTED  ?? Guile uses Boehm GC — no generations.
 ;;   sa-bytes-allocated     UNIMPLEMENTED  ?? (gc-stats) candidate; must verify field/shape.
@@ -102,6 +106,8 @@
 ;;   sa-continuation-frames UNIMPLEMENTED  ?? Guile's call-with-prompt does not expose
 ;;                                        frames; '() permitted (backtrace renders bare).
 ;;   sa-procedure-info      UNIMPLEMENTED  #f permitted by contract.
+;;   sa-procedure-code-name UNIMPLEMENTED  (procedure-name p) is a symbol in Guile;
+;;                                        #f permitted by contract.
 
 ;; ---------------------------------------------------------------------------
 ;; tier: capability-ffi
@@ -134,6 +140,8 @@
 ;;                                        correct and gives back the ~30ns/byte these exist
 ;;                                        to remove. Never collect-safe: the bytevector
 ;;                                        crosses to C by address.
+;;   sa-foreign-zero!       UNIMPLEMENTED  bytevector-fill! over the same view, or a loop
+;;                                        over sa-foreign-set!.
 ;;   sa-lock-object         UNIMPLEMENTED  may BOTH no-op on a non-moving collector; Guile's
 ;;   sa-unlock-object       UNIMPLEMENTED  Boehm GC is non-moving — no-op candidate;
 ;;                                        must verify (never just one, or it leaks/crashes).
@@ -172,21 +180,64 @@
 ;;   sa-fasl-read           UNIMPLEMENTED  ?? same, must verify externals resolution shape.
 
 ;; ---------------------------------------------------------------------------
+;; tier: capability-profile
+;; ---------------------------------------------------------------------------
+;;   sa-profile-instrument! UNIMPLEMENTED  ?? Guile has statprof (sampling), no
+;;                                        per-expression counters; degrade (#f for on).
+;;   sa-profile-instrumenting? UNIMPLEMENTED  #f.
+;;   sa-profile-compile     UNIMPLEMENTED  call the thunk.
+;;   sa-profile-counts      UNIMPLEMENTED  '().
+;;   sa-profile-release!    UNIMPLEMENTED  '().
+;;   sa-block-profile-dump! UNIMPLEMENTED  0 (no block counters).
+;;   sa-block-profile-tag   UNIMPLEMENTED  raise.
+;;   sa-block-profile-load-unit! UNIMPLEMENTED  #f.
+;;   sa-profile-clear!      UNIMPLEMENTED  no-op.
+
+;; ---------------------------------------------------------------------------
+;; tier: capability-sample
+;; ---------------------------------------------------------------------------
+;;   sa-stack-walk          UNIMPLEMENTED  ?? Guile's stack API (make-stack) walks
+;;                                        frames, and setitimer could drive it; degrade (#f).
+;;   sa-frame-source-pair   UNIMPLEMENTED  #f.
+;;   sa-code-name           UNIMPLEMENTED  #f.
+;;   sa-thread-cpu-nanos    UNIMPLEMENTED  0.
+
+;; ---------------------------------------------------------------------------
 ;; tier: capability-unchecked
 ;; ---------------------------------------------------------------------------
 ;;   sa-ufx+ sa-ufx- sa-ufx<? sa-ufx>=? sa-ufx=?  UNIMPLEMENTED  Guile: the
+;;   sa-ufxand sa-ufxxor sa-ufx* sa-ufxior sa-ufxsra sa-ufxsll
 ;;                                        checked (rnrs arithmetic fixnums) ops are
 ;;                                        the permitted degradation; a tuned port may
 ;;                                        expand to the unchecked variants.
 ;;   sa-uvector-ref sa-uvector-set!       UNIMPLEMENTED  Guile: vector-ref /
-;;                                        vector-set! (degradation), or the
+;;   sa-ustring-ref sa-ustring-set!       vector-set! / string-ref / string-set! (degradation), or the
 ;;                                        unchecked accessors when the port is tuned.
+;;   sa-uflvector-ref sa-uflvector-set!   UNIMPLEMENTED  Guile: f64vector-ref /
+;;                                        f64vector-set! (SRFI 4) as the degradation.
+;;   sa-ubytevector-ieee-{single,double}-native-{ref,set!}
+;;                                        UNIMPLEMENTED  Guile: the R6RS
+;;                                        bytevector-ieee-*-native accessors.
 ;;   sa-vector-copy-range!                UNIMPLEMENTED  Guile: R7RS vector-copy!
+;;                                        has the contract's argument order.
+;;   sa-vector-copy                       UNIMPLEMENTED  Guile: vector-copy.
+;;   sa-subvector                         UNIMPLEMENTED  Guile: R7RS vector-copy with
+;;                                        start and end.
+;;   sa-vector-append                     UNIMPLEMENTED  Guile: vector-append (R7RS).
+;;   sa-string-copy-range!                UNIMPLEMENTED  Guile: string-copy! (SRFI-13 /
+;;                                        R7RS) has the contract's argument order.
+;;   sa-bytevector-copy-range!            UNIMPLEMENTED  Guile: R7RS bytevector-copy!
 ;;                                        has the contract's argument order.
 
 ;; ---------------------------------------------------------------------------
 ;; tier: misc
 ;; ---------------------------------------------------------------------------
+;;   sa-flonum->bits        UNIMPLEMENTED  Guile: bytevector-ieee-double-set! + bytevector-u64-ref.
+;;   sa-bits->flonum        UNIMPLEMENTED  Guile: bytevector-u64-set! + bytevector-ieee-double-ref.
+;;   sa-flonum-hi32         UNIMPLEMENTED  Guile: as sa-flonum->bits, the upper u32.
+;;   sa-flonum-lo32         UNIMPLEMENTED  Guile: as sa-flonum->bits, the lower u32.
+;;   sa-hi32->flonum        UNIMPLEMENTED  Guile: as sa-bits->flonum over a zero lower u32.
+;;   sa-bignum-s64?         UNIMPLEMENTED  Guile: (<= -2^63 x (- 2^63 1)).
 ;;   gensym                 UNIMPLEMENTED  Guile: (gensym) native.
 ;;   format                 UNIMPLEMENTED  Guile: SRFI-28 (format #f ...) — ~a ~s ~d subset;
 ;;                                        (ice-9 format) is the full superset.
@@ -226,6 +277,29 @@
 ;;                                        to a message-carrying raise when continuations
 ;;                                        are unusable — `go` then falls back to an OS
 ;;                                        thread (the plan's documented degradation).
+
+;; ---------------------------------------------------------------------------
+;; tier: capability-terminal (the interactive REPL's line editor)
+;; ---------------------------------------------------------------------------
+;;   sa-term-open           UNIMPLEMENTED  #f is the permitted degradation (the REPL keeps
+;;                                        its plain reader). A real one: isatty on fds 0/1
+;;                                        plus termios through Guile's FFI, or ncurses.
+;;   sa-term-raw!           UNIMPLEMENTED  ?? tcsetattr via FFI (cfmakeraw flags).
+;;   sa-term-cooked!        UNIMPLEMENTED  ?? restore the saved termios.
+;;   sa-term-read-char      UNIMPLEMENTED  read-char on a raw fd 0 port; must verify it
+;;                                        does not block other threads, and map SIGWINCH
+;;                                        to 'resize.
+;;   sa-term-size           UNIMPLEMENTED  ?? ioctl TIOCGWINSZ via FFI.
+;;   sa-term-write-char     UNIMPLEMENTED  write-char to the console port.
+;;   sa-term-char-width     UNIMPLEMENTED  ?? wcwidth via FFI.
+;;   sa-term-flush          UNIMPLEMENTED  force-output.
+;;   sa-term-move!          UNIMPLEMENTED  ANSI CSI A/B/D/C, or terminfo via ncurses.
+;;   sa-term-clear!         UNIMPLEMENTED  ANSI CSI K / J / 2J.
+;;   sa-term-cr!            UNIMPLEMENTED  #\return.
+;;   sa-term-lf!            UNIMPLEMENTED  #\newline.
+;;   sa-term-bell!          UNIMPLEMENTED  #\alarm.
+;;   sa-term-pause!         UNIMPLEMENTED  (kill 0 SIGTSTP).
+;;   sa-term-color!         UNIMPLEMENTED  ANSI SGR.
 
 ;; ===========================================================================
 ;; gate-time half (mirrors chez.ss's assertion pass) — UNIMPLEMENTED

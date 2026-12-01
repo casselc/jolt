@@ -3,6 +3,7 @@
 (ns process-test
   (:require [jolt.process :as p :refer [process sh check pipeline]]
             [jolt.fs :as fs]
+            [jolt.scheme :as scm]
             [clojure.string :as str]))
 
 (def failures (atom []))
@@ -41,12 +42,34 @@
 ;; stderr: capture, and merge into stdout
 (check-eq "err capture" (:err (sh ["sh" "-c" "echo boom 1>&2"] {:err :string})) "boom\n")
 (check-eq "err->out" (:out (sh ["sh" "-c" "echo e 1>&2"] {:err :out})) "e\n")
+;; A spawn runs the program itself where it can, with no /bin/sh in between
+;; (process.ss proc-direct-spec). What the shell did on the way has to survive
+;; that: a merged stderr lands in order on stdout and the error stream is empty,
+;; a program named without a path is found on PATH, and an executable script
+;; with no #! line still runs — execve refuses it (ENOEXEC), and the JDK and the
+;; shell run it with /bin/sh, so it goes through the shell here.
+(let [pr (.start (doto (java.lang.ProcessBuilder. ["sh" "-c" "echo a; echo b 1>&2; echo c"])
+                   (.redirectErrorStream true)))]
+  (check-eq "redirectErrorStream merges in order"
+            [(slurp (.getInputStream pr)) (slurp (.getErrorStream pr)) (.waitFor pr)]
+            ["a\nb\nc\n" "" 0]))
+(check-eq "a program named without a path is found on PATH"
+          (:out (sh ["printf" "%s-%s" "x" 1])) "x-1")
+(let [f (str (fs/create-temp-file {:prefix "jp-noshebang-" :suffix ".sh"}))]
+  (spit f "echo NO-SHEBANG \"$1\"\n")
+  (.setExecutable (java.io.File. f) true)
+  (check-eq "an executable script with no #! line runs through the shell"
+            (:out (sh [f "arg"])) "NO-SHEBANG arg\n")
+  (fs/delete-if-exists f))
 
 ;; stdin: feed a string
 (check-eq "in string" (:out (sh ["cat"] {:in "line1\nline2\n"})) "line1\nline2\n")
 
 ;; :dir and :env / :extra-env
-(check-eq "dir" (:out (sh ["pwd"] {:dir "/tmp"})) "/tmp\n")
+;; the canonical path, so the child's `pwd` (getcwd) answers it back on hosts
+;; whose temp dir sits behind a symlink (macOS /var -> /private/var).
+(let [d (.getCanonicalPath (java.io.File. (System/getProperty "java.io.tmpdir")))]
+  (check-eq "dir" (:out (sh ["pwd"] {:dir d})) (str d "\n")))
 (check-eq "env replace" (:out (sh ["sh" "-c" "echo $JP_VAR"] {:env {"JP_VAR" "set"}})) "set\n")
 (check-eq "extra-env keeps PATH" (:out (sh ["sh" "-c" "echo $JP_X"] {:extra-env {"JP_X" "y"}})) "y\n")
 
@@ -54,6 +77,29 @@
 (check-eq "check ok exit" (:exit (check (process ["true"]))) 0)
 (check-eq "check throws"
           (try (check (process ["false"])) :no-throw (catch Exception _ :threw)) :threw)
+
+;; every byte value through a child's pipes both ways, written from an offset into
+;; the source array and read into an offset of the destination, in chunks that
+;; straddle the port's 32 KB buffer: the pipe ports copy blocks between their
+;; foreign buffer and the bytevector, and an offset goes through a scratch
+(let [n 100000
+      src (byte-array (map #(unchecked-byte %) (range (+ n 7))))
+      p (.start (ProcessBuilder. ["cat"]))
+      w (future (with-open [out (.getOutputStream p)]
+                  (.write out src 7 50000)
+                  (.write out src 50007 (- n 50000))))
+      dst (byte-array (+ n 3))
+      got (with-open [in (.getInputStream p)]
+            (loop [off 3]
+              (let [r (.read in dst off (min 40000 (- (+ n 3) off)))]
+                (if (or (neg? r) (= off (+ n 3))) (- off 3) (recur (+ off r))))))]
+  @w
+  (.waitFor p)
+  (check-eq "binary pipe round trip count" got n)
+  (check-eq "binary pipe round trip bytes"
+            (= (seq (java.util.Arrays/copyOfRange dst 3 (+ n 3)))
+               (seq (java.util.Arrays/copyOfRange src 7 (+ n 7))))
+            true))
 
 ;; pipelines via threading and via pipeline
 (check-eq "pipe ->" (-> (process ["printf" "a\nb\nc\n"]) (process ["grep" "b"]) :out slurp) "b\n")
@@ -133,6 +179,230 @@
                (catch Exception e (if (re-find #"No such file" (str (ex-message e))) :nosuch :other)))
           :nosuch)
 
+;; A file redirect is opened by jolt before the spawn, as the JDK opens it, so a
+;; target that cannot be opened throws from start(). Through /bin/sh the child
+;; started anyway and exited 1 when the shell could not open it. Each redirect
+;; kind, and the merged case, also stays off the shell (process.ss
+;; proc-direct-spec), which is what the worker spawns rely on.
+(doseq [[label redirect!] [["to"       #(.redirectOutput % (java.io.File. "/nonexistent-dir/x"))]
+                           ["appendTo" #(.redirectOutput % (java.lang.ProcessBuilder$Redirect/appendTo
+                                                            (java.io.File. "/nonexistent-dir/x")))]
+                           ["from"     #(.redirectInput % (java.io.File. "/nonexistent-dir/x"))]]]
+  (check-eq (str "an unopenable " label " redirect throws from start")
+            (try (.waitFor (.start (doto (java.lang.ProcessBuilder. ["true"]) redirect!))) :started
+                 (catch java.io.IOException e (ex-message e)))
+            "Cannot run program \"true\": /nonexistent-dir/x (No such file or directory)"))
+(let [dir (str (fs/create-temp-dir {:prefix "jp-redir-"}))
+      out (java.io.File. dir "out.txt")
+      in  (java.io.File. dir "in.txt")]
+  (spit in "from-file\n")
+  (spit out "old\n")
+  (check-eq "append + merged stderr land in the file, no pipes handed back"
+            (let [pr (.start (doto (java.lang.ProcessBuilder. ["sh" "-c" "cat; echo e 1>&2"])
+                               (.redirectInput in)
+                               (.redirectOutput (java.lang.ProcessBuilder$Redirect/appendTo out))
+                               (.redirectErrorStream true)))]
+              [(.waitFor pr) (slurp (.getInputStream pr)) (slurp out)])
+            [0 "" "old\nfrom-file\ne\n"])
+  (check-eq "DISCARD drops the child's output"
+            (let [pr (.start (doto (java.lang.ProcessBuilder. ["echo" "gone"])
+                               (.redirectOutput java.lang.ProcessBuilder$Redirect/DISCARD)))]
+              [(.waitFor pr) (slurp (.getInputStream pr))])
+            [0 ""])
+  (fs/delete-tree dir))
+
+;; A start that cannot reach the program says so the way the JDK does: the
+;; program, the directory when one was set, then errno and strerror. The posix_spawn
+;; path answered "posix_spawn failed (errno 2)" for a missing directory.
+(let [start! (fn [cmd dir]
+               (try (.waitFor (.start (cond-> (java.lang.ProcessBuilder. cmd)
+                                        dir (.directory (java.io.File. dir)))))
+                    :started
+                    (catch java.io.IOException e (ex-message e))))]
+  (check-eq "a missing directory names it"
+            (start! ["cat"] "/nonexistdir")
+            "Cannot run program \"cat\" (in directory \"/nonexistdir\"): error=2, No such file or directory")
+  (check-eq "a relative missing directory is named as given"
+            (start! ["cat"] "nonexist-rel-dir")
+            "Cannot run program \"cat\" (in directory \"nonexist-rel-dir\"): error=2, No such file or directory")
+  (check-eq "a directory that is a file"
+            (start! ["cat"] "/etc/hosts")
+            "Cannot run program \"cat\" (in directory \"/etc/hosts\"): error=20, Not a directory")
+  (check-eq "a missing program under a directory names the directory"
+            (start! ["definitely-no-such-program-xyz"] "/tmp")
+            "Cannot run program \"definitely-no-such-program-xyz\" (in directory \"/tmp\"): error=2, No such file or directory")
+  (check-eq "the shell fallback answers a missing directory the same way"
+            (try (scm/eval-string "(putenv \"JOLT_SPAWN_VIA_SHELL\" \"1\")")
+                 (start! ["cat"] "/nonexistdir")
+                 (finally (scm/eval-string "(putenv \"JOLT_SPAWN_VIA_SHELL\" \"\")")))
+            "Cannot run program \"cat\" (in directory \"/nonexistdir\"): error=2, No such file or directory")
+  (check-eq "an unopenable redirect under a directory names the directory"
+            (try (.waitFor (.start (doto (java.lang.ProcessBuilder. ["true"])
+                                     (.directory (java.io.File. "/tmp"))
+                                     (.redirectOutput (java.io.File. "/nonexistent-dir/x")))))
+                 :started
+                 (catch java.io.IOException e (ex-message e)))
+            "Cannot run program \"true\" (in directory \"/tmp\"): /nonexistent-dir/x (No such file or directory)")
+  (check-eq "directory nil is the default directory again"
+            (let [pb (doto (java.lang.ProcessBuilder. ["true"])
+                       (.directory (java.io.File. "/tmp"))
+                       (.directory nil))]
+              [(.directory pb) (.waitFor (.start pb))])
+            [nil 0])
+  (check-eq "directory reads back as a File"
+            (str (.directory (doto (java.lang.ProcessBuilder. ["true"]) (.directory (java.io.File. "/tmp")))))
+            "/tmp")
+  ;; the shell path is also what a spawn with a directory takes where posix_spawn
+  ;; has no chdir action (bionic, older glibc)
+  (check-eq "the shell fallback throws for an unopenable redirect too"
+            (try (scm/eval-string "(putenv \"JOLT_SPAWN_VIA_SHELL\" \"1\")")
+                 (.waitFor (.start (doto (java.lang.ProcessBuilder. ["true"])
+                                     (.directory (java.io.File. "/"))
+                                     (.redirectOutput (java.io.File. "/nonexistent-dir/x")))))
+                 :started
+                 (catch java.io.IOException e (ex-message e))
+                 (finally (scm/eval-string "(putenv \"JOLT_SPAWN_VIA_SHELL\" \"\")")))
+            "Cannot run program \"true\" (in directory \"/\"): /nonexistent-dir/x (No such file or directory)")
+  (check-eq "the shell fallback still redirects into a file"
+            (let [f (str (fs/create-temp-file {:prefix "jp-shredir-"}))]
+              (try (scm/eval-string "(putenv \"JOLT_SPAWN_VIA_SHELL\" \"1\")")
+                   (.waitFor (.start (doto (java.lang.ProcessBuilder. ["echo" "via-sh"])
+                                       (.directory (java.io.File. "/"))
+                                       (.redirectOutput (java.io.File. f)))))
+                   (slurp f)
+                   (finally (scm/eval-string "(putenv \"JOLT_SPAWN_VIA_SHELL\" \"\")")
+                            (fs/delete-if-exists f))))
+            "via-sh\n")
+  (check-eq "clojure.java.shell surfaces the same message"
+            (try ((requiring-resolve 'clojure.java.shell/sh) "cat" :dir "/nonexistdir") :started
+                 (catch java.io.IOException e (ex-message e)))
+            "Cannot run program \"cat\" (in directory \"/nonexistdir\"): error=2, No such file or directory")
+  (check-eq "jolt.process surfaces the same message"
+            (try (sh ["cat"] {:dir "/nonexistdir"}) :started
+                 (catch java.io.IOException e (ex-message e)))
+            "Cannot run program \"cat\" (in directory \"/nonexistdir\"): error=2, No such file or directory"))
+
+;; jolt-which (spawn.ss, what `jolt build` finds cc, chez and its tools with) is
+;; `command -v` without the shell, so like it a PATH search passes over a
+;; directory and a file without execute permission. It took the first name that
+;; existed, so an `ls/` directory or a mode-644 `true` early on PATH won.
+(let [d (str (fs/create-temp-dir {:prefix "jp-which-"}))
+      old-path (System/getenv "PATH")
+      which (fn [prog] (scm/eval-string (str "(or (jolt-which " (pr-str prog) ") \"none\")")))
+      set-path! (fn [v] (scm/eval-string (str "(putenv \"PATH\" " (pr-str v) ")")))
+      ls-was (which "ls")
+      true-was (which "true")]
+  (fs/create-dirs (str d "/ls"))
+  (spit (str d "/true") "#!/bin/sh\nexit 0\n")
+  (spit (str d "/mine") "#!/bin/sh\nexit 0\n")
+  (.setExecutable (java.io.File. (str d "/mine")) true)
+  (try
+    (set-path! (str d ":" old-path))
+    (check-eq "jolt-which passes over a directory on PATH" (which "ls") ls-was)
+    (check-eq "jolt-which passes over a non-executable file on PATH" (which "true") true-was)
+    (check-eq "jolt-which still finds an executable file there" (which "mine") (str d "/mine"))
+    (check-eq "jolt-which refuses a directory named by path" (which (str d "/ls")) "none")
+    (finally (set-path! old-path)))
+  (fs/delete-tree d))
+
+;; The runtime's workers (spawn.ss): a log per spawn, truncated rather than
+;; appended to, since `jolt build` reuses its builddir and reads each worker's
+;; log; and the AOT cache's detached worker leads a process group of its own, so
+;; the terminal's ^C (SIGINT to the foreground group) ends the run without
+;; killing the worker before it has cleaned up.
+(let [d (str (fs/create-temp-dir {:prefix "jp-worker-"}))
+      log (str d "/w.log")
+      run (fn [spawn cmd]
+            (scm/eval-string (str "(jolt-wait-worker (" spawn " (list \"sh\" \"-c\" " (pr-str cmd) ") "
+                                  (pr-str log) "))")))
+      pgid-of-self "echo $$ $(ps -o pgid= -p $$)"]
+  (run "jolt-spawn-worker" "echo first")
+  (run "jolt-spawn-worker" "echo second")
+  (check-eq "a worker log is truncated per spawn" (slurp log) "second\n")
+  (run "jolt-spawn-detached-worker" pgid-of-self)
+  (check-eq "a detached worker leads its own process group"
+            (let [[pid pgid] (str/split (str/trim (slurp log)) #"\s+")] (= pid pgid))
+            true)
+  (run "jolt-spawn-worker" pgid-of-self)
+  (check-eq "a waited-on worker stays in the run's process group"
+            (let [[pid pgid] (str/split (str/trim (slurp log)) #"\s+")] (= pid pgid))
+            false)
+  (fs/delete-tree d))
+
+;; What an AOT worker that died before cleaning up left behind (a ^C to its
+;; group, kill -9, a crash) is removed by the next run that starts a worker
+;; (loader.ss aot-sweep-dead-workers!): a manifest whose parent and worker are
+;; both gone goes, with its log and the partial fasl of each of its jobs. A
+;; manifest whose worker still runs, and this process's own, stay.
+(let [d (str (fs/create-temp-dir {:prefix "jp-aotsweep-"}))
+      dead (fn [] (let [p (.start (java.lang.ProcessBuilder. ["true"]))] (.waitFor p) (.pid p)))
+      owner (dead)
+      worker (dead)
+      so (str d "/x.so")
+      mf (str d "/aot-jobs-" owner ".edn")
+      live-mf (str d "/aot-jobs-" (dead) ".edn")
+      live-worker (.pid (ProcessHandle/current))
+      own-mf (str d "/aot-jobs-" live-worker ".edn")
+      part (str so ".part" worker)]
+  (spit mf (str "(worker " worker ")\n" (pr-str [(str d "/x.scm") so]) "\n"))
+  (spit (str mf ".log") "")
+  (spit part "partial")
+  (spit live-mf (str "(worker " live-worker ")\n"))
+  (spit own-mf "")
+  (scm/eval-string (str "(aot-sweep-dead-workers! " (pr-str d) ")"))
+  (check-eq "the sweep removes a dead worker's manifest, log and partial fasl"
+            (mapv #(fs/exists? %) [mf (str mf ".log") part])
+            [false false false])
+  (check-eq "the sweep keeps a manifest whose worker is alive, and its own"
+            (mapv #(fs/exists? %) [live-mf own-mf])
+            [true true])
+  (fs/delete-tree d))
+
+;; A pid says nothing once it has been reused (Wine gives every top-level
+;; process the same one), so each side of a manifest holds a lock beside it for
+;; its whole life (spawn.ss jolt-lock-hold!) and the sweep asks the locks. The
+;; manifests below all name THIS process, which is alive, as parent and worker:
+;; only the locks tell them apart.
+(let [d (str (fs/create-temp-dir {:prefix "jp-aotlock-"}))
+      me (.pid (ProcessHandle/current))
+      lock-state (fn [f] (scm/eval-string (str "(symbol->string (jolt-lock-state " (pr-str f) "))")))
+      hold! (fn [f] (scm/eval-string (str "(jolt-lock-hold! " (pr-str f) ")")))
+      mf (fn [tag] (str d "/aot-jobs-" me "-" tag ".edn"))
+      lockf (str d "/probe.lock")]
+  (check-eq "a lock file nobody made is missing" (lock-state lockf) "missing")
+  (let [tok (hold! lockf)]
+    (check-eq "a held lock reads held" [(boolean tok) (lock-state lockf)] [true "held"])
+    (check-eq "a second hold fails while it is held" (hold! lockf) false)
+    (scm/eval-string (str "(jolt-lock-release! " tok ")"))
+    (check-eq "a released lock reads free" (lock-state lockf) "free"))
+  (doseq [tag ["deadowner" "liveowner" "deadworker"]]
+    (spit (mf tag) (str "(worker " me ")\n"))
+    (spit (str (mf tag) ".log") "")
+    (spit (str (mf tag) ".plock") "")
+    (spit (str (mf tag) ".wlock") ""))
+  ;; the parent of "liveowner" holds its lock; its worker's is free
+  (hold! (str (mf "liveowner") ".plock"))
+  ;; "deadworker": parent gone, worker gone, though the pid on its first line lives
+  ;; "deadowner": the same, but its worker still holds its lock
+  (hold! (str (mf "deadowner") ".wlock"))
+  (scm/eval-string (str "(aot-sweep-dead-workers! " (pr-str d) ")"))
+  (check-eq "a manifest whose parent and worker locks are free goes, locks and log too"
+            (mapv #(fs/exists? (str (mf "deadworker") %)) ["" ".log" ".plock" ".wlock"])
+            [false false false false])
+  (check-eq "a manifest whose parent holds its lock stays"
+            (fs/exists? (mf "liveowner")) true)
+  (check-eq "a manifest whose worker holds its lock stays"
+            (fs/exists? (mf "deadowner")) true)
+  (check-eq "manifest names carry a nonce after the pid"
+            (boolean (re-matches #".*/aot-jobs-\d+-[0-9A-Z]+-[0-9A-Z]+\.edn"
+                                 (scm/eval-string "(aot-manifest-name \"/x\")")))
+            true)
+  (check-eq "the owner is read from either name"
+            (mapv #(scm/eval-string (str "(aot-manifest-owner " (pr-str %) ")"))
+                  ["/x/aot-jobs-123-k2-9z.edn" "/x/aot-jobs-123.edn" "/x/aot-jobs-x.edn" "/x/other.edn"])
+            [123 123 false false])
+  (fs/delete-tree d))
+
 ;; A child that cannot be waited on must still produce an answer. With SIGCHLD set
 ;; to SIG_IGN the kernel reaps every child itself, so waitpid can only ever fail
 ;; with ECHILD — and the reap loop used to treat that as "ask again", spinning
@@ -199,13 +469,61 @@
             [(= (.redirectOutput pb) java.lang.ProcessBuilder$Redirect/PIPE)
              (= (.redirectInput pb) java.lang.ProcessBuilder$Redirect/INHERIT)] [true true]))
 
+;; --- the JDK 9 File overloads (jolt-947) --------------------------------------
+;; redirectInput(File) is defined as redirectInput(Redirect.from(file)), and
+;; redirectOutput/redirectError(File) as Redirect.to(file). jolt used to STORE
+;; the File and then ignore it — proc-redir-fragment only understood a Redirect
+;; jhost — so fd 0 stayed jolt's own and a child like `cat` read the terminal
+;; forever instead of seeing EOF. That is the whole repro below: with the
+;; redirect honoured the child finishes, without it the waitFor times out.
+(check-eq "redirectInput(File) gives the child the file, not jolt's stdin"
+          (let [pb (doto (java.lang.ProcessBuilder. ["sh" "-c" "cat; echo FINISHED"])
+                     (.redirectInput (java.io.File. "/dev/null"))
+                     (.redirectErrorStream true))
+                proc (.start pb)]
+            [(.waitFor proc 10 java.util.concurrent.TimeUnit/SECONDS)
+             (.exitValue proc)
+             (str/trim (slurp (.getInputStream proc)))])
+          [true 0 "FINISHED"])
+;; the same through babashka.process's File :in, which is how the issue was hit
+(check-eq "a File :in reaches the child through babashka.process"
+          (:exit (deref (process ["sh" "-c" "cat; echo FINISHED"]
+                                 {:in (fs/file "/dev/null") :out :pipe :err :pipe})
+                        10000 {:exit :timeout}))
+          0)
+;; redirectOutput(File) truncates into the file, redirectError(File) likewise
+(let [out (fs/file (str (fs/create-temp-dir) "/out.txt"))
+      err (fs/file (str (fs/create-temp-dir) "/err.txt"))]
+  (.waitFor (.start (doto (java.lang.ProcessBuilder. ["sh" "-c" "echo TO-OUT; echo TO-ERR 1>&2"])
+                      (.redirectOutput out)
+                      (.redirectError err))))
+  (check-eq "redirectOutput(File) / redirectError(File) write the files"
+            [(str/trim (slurp out)) (str/trim (slurp err))] ["TO-OUT" "TO-ERR"]))
+;; a File setter reads back as a Redirect, not as the File — the JDK's getter
+;; answers Redirect.from/to(file), so .type is what distinguishes them
+(let [pb (doto (java.lang.ProcessBuilder. ["true"])
+           (.redirectInput (java.io.File. "/dev/null"))
+           (.redirectOutput (java.io.File. "/dev/null")))]
+  (check-eq "a File setter reads back as a Redirect"
+            (mapv #(.name (.type %)) [(.redirectInput pb) (.redirectOutput pb)]) ["READ" "WRITE"]))
+;; anything that is neither says so, instead of being stored and ignored
+(check-eq "a non-file, non-Redirect argument is named"
+          (try (.redirectInput (java.lang.ProcessBuilder. ["true"]) 42) :no-throw
+               (catch IllegalArgumentException e (str/includes? (ex-message e) "redirectInput")))
+          true)
+
 ;; --- fd-level INHERIT ---------------------------------------------------------
 ;; Redirect.INHERIT hands the child jolt's REAL fds (posix_spawn leaves 0/1/2
 ;; untouched), not a pump-fed pipe. Two things only real inheritance can do:
 ;; the child sees a tty when jolt runs on one, and successive INHERIT-stdin
 ;; children share the fd offset. Both run a nested jolt, because this test's
 ;; own stdio belongs to the smoke harness.
-(def jolt-bin (or (System/getenv "JOLT_BIN") "bin/jolt"))
+;; The jolt under test. JOLT_EXE first: smoke.sh sets it to exactly that, and
+;; bin/jolt exports itself in it. Reading only JOLT_BIN fell back to bin/jolt
+;; whenever the caller had not exported JOLT_BIN too, and a stale dev cache makes
+;; bin/jolt source mode: ~6s of CPU per child jolt, and this file starts ~20 of
+;; them, which is how a run took 140s and 115s of CPU against smoke's 120s cap.
+(def jolt-bin (or (System/getenv "JOLT_EXE") (System/getenv "JOLT_BIN") "bin/jolt"))
 (def mac? (str/includes? (System/getProperty "os.name") "Mac"))
 
 ;; a child that writes through INHERIT lands on the nested jolt's stdout
@@ -264,6 +582,24 @@
                                         " (println \"MAIN\") (System/exit 0)")]))]
   (check-eq "shutdown hook runs on System/exit" (str/split-lines out) ["MAIN" "HOOK"]))
 
+;; The watcher takes only a signal from its set (HUP, INT, TERM). macOS's sigwait
+;; answers 0 for a kernel EINTR without writing the signal number, so a handled
+;; signal outside the set landing on the watcher thread (a profiling timer's
+;; SIGPROF) read as signal 0, and the watcher ended the process with status 128,
+;; hooks unrun. A buffer holding what the last answer left, or nothing, is the
+;; case: jolt-sigwait-signal's answer decides whether the watcher acts or waits
+;; again. The kernel path can't be staged from here (it needs the signal to land
+;; on that thread), so the decision is checked on its own.
+(let [answer (fn [r n]
+               (scm/eval-string (str "(let ([b (sa-foreign-alloc 4)])"
+                                     " (sa-foreign-set! 'int b 0 " n ")"
+                                     " (let ([s (jolt-sigwait-signal " r " b)]) (sa-foreign-free b) s))")))]
+  (check-eq "sigwait answer: SIGTERM from the set" (answer 0 15) 15)
+  (check-eq "sigwait answer: SIGINT from the set" (answer 0 2) 2)
+  (check-eq "sigwait answer: 0 returned with no signal written (macOS EINTR)" (answer 0 0) false)
+  (check-eq "sigwait answer: a signal outside the set" (answer 0 27) false)
+  (check-eq "sigwait answer: an error number" (answer 4 15) false))
+
 ;; Chez's exit-handler is a THREAD parameter, so a hook registered from a worker
 ;; installs the wrapper on that worker and nowhere else. The main thread has to
 ;; carry one of its own or this hook would be dropped on the way out.
@@ -277,6 +613,76 @@
                                         "  (.addShutdownHook rt h) (.removeShutdownHook rt h)"
                                         "  (println \"MAIN\"))")]))]
   (check-eq "a removed shutdown hook does not run" (str/split-lines out) ["MAIN"]))
+
+;; --- File.deleteOnExit ---------------------------------------------------------
+;; Was a silent no-op: it answered nil and left every path behind, which leaves a
+;; decrypted PEM key in $TMPDIR after each run of a program that relies on it.
+;; The JDK deletes in reverse order of registration, once per path, after the
+;; program's own hooks, and skips what File.delete can't remove. So a directory
+;; registered before its file goes, one registered after its file is still
+;; non-empty when its turn comes and stays, and a hook can read a registered
+;; file and register one more.
+(let [root (str (fs/create-temp-dir {:prefix "jp-doe-"}))
+      script (str root "/doe.clj")
+      _ (spit script
+              (str "(let [[mode root] *command-line-args*"
+                   "      f (fn [& p] (java.io.File. (clojure.string/join \"/\" (cons root p))))"
+                   "      d1 (f mode \"d1\") a (f mode \"d1\" \"a.pem\")"
+                   "      d2 (f mode \"d2\") b (f mode \"d2\" \"b\")"
+                   "      late (f mode \"late\")]"
+                   "  (.mkdirs d1) (.mkdirs d2)"
+                   "  (.deleteOnExit d1) (spit a \"x\") (.deleteOnExit a) (.deleteOnExit a)"
+                   "  (spit b \"y\") (.deleteOnExit b) (.deleteOnExit d2)"
+                   "  (spit late \"z\")"
+                   "  (.addShutdownHook (Runtime/getRuntime)"
+                   "    (Thread. (fn [] (println (slurp a)) (.deleteOnExit late))))"
+                   "  (println (.deleteOnExit (java.io.File. \"\\u0000bad\")))"
+                   "  (when (= mode \"exit\") (System/exit 0)))"))
+      left (fn [mode] (vec (for [p ["d1" "d1/a.pem" "d2" "d2/b" "late"]
+                                 :when (fs/exists? (str root "/" mode "/" p))]
+                             p)))]
+  (doseq [mode ["return" "exit"]]
+    (let [r (sh [jolt-bin script mode root] {:err :string})]
+      (check-eq (str "deleteOnExit: the program and its hook run (" mode ")")
+                [(:exit r) (str/split-lines (:out r))] [0 ["nil" "x"]])
+      (check-eq (str "deleteOnExit: reverse order, once, after the hooks (" mode ")")
+                (left mode) ["d2"])))
+  (fs/delete-tree root))
+
+;; System/exit from a thread other than the main one ends the process through
+;; _exit, which skipped the hooks and the deleteOnExit paths: the JVM runs both
+;; whichever thread asks it to exit. "both" exits from a future and from the
+;; main thread together, the hook slow enough that the second caller arrives
+;; while it runs: the hooks run once and finish, and the first caller's status
+;; is the process's, as the JVM blocks the second caller.
+(let [root (str (fs/create-temp-dir {:prefix "jp-exit-off-main-"}))
+      script (str root "/exit.clj")
+      _ (spit script
+              (str "(let [[mode dir] *command-line-args*"
+                   "      f (java.io.File. dir \"doomed\")]"
+                   "  (.mkdirs (java.io.File. dir)) (spit f \"x\") (.deleteOnExit f)"
+                   "  (.addShutdownHook (Runtime/getRuntime)"
+                   "    (Thread. (fn [] (Thread/sleep 200) (println \"HOOK\"))))"
+                   "  (case mode"
+                   "    \"future\" @(future (System/exit 3))"
+                   "    \"thread\" (doto (Thread. (fn [] (System/exit 4))) .start .join)"
+                   "    \"both\" (do (future (System/exit 5)) (Thread/sleep 50) (System/exit 6))))"))]
+  (doseq [[mode code] [["future" 3] ["thread" 4] ["both" 5]]]
+    (let [dir (str root "/" mode)
+          r (sh [jolt-bin script mode dir] {:err :string})]
+      (check-eq (str "System/exit off the main thread runs the hooks once (" mode ")")
+                [(:exit r) (str/split-lines (:out r))] [code ["HOOK"]])
+      (check-eq (str "System/exit off the main thread deletes deleteOnExit paths (" mode ")")
+                (fs/exists? (str dir "/doomed")) false)))
+  (fs/delete-tree root))
+
+;; File("").deleteOnExit registers "" on the JDK, which names nothing; resolving
+;; it to user.dir first deleted the working directory at exit when it was empty.
+(let [root (str (fs/create-temp-dir {:prefix "jp-doe-empty-"}))
+      r (sh [jolt-bin "-e" "(println (.deleteOnExit (java.io.File. \"\")))"] {:dir root :err :string})]
+  (check-eq "deleteOnExit of the empty path leaves the working directory"
+            [(:out r) (fs/exists? root)] ["nil\n" true])
+  (fs/delete-tree root))
 
 ;; Is a pid still alive? `kill -0` is the portable answer (exit 0 = alive). Run
 ;; through `sh` so it is the shell BUILTIN: a standalone kill(1) is not on every
@@ -317,6 +723,48 @@
                 (and (seq gpid) (pid-alive? gpid)) false)
       (when (pid-alive? gpid) (sh ["sh" "-c" (str "kill -9 " gpid)])))
     (fs/delete-if-exists pidf)))
+
+;; --- java.lang.ProcessHandle, the class (jolt-lang/jolt#1087) ----------------
+;; The handle shim answered .pid / .descendants / .destroy and Process.toHandle
+;; built one, but the CLASS was not registered, so every reference to it died at
+;; the first touch: (ProcessHandle/current) reported RFC 0014's "No dependency
+;; provides java.lang.ProcessHandle" — advice nothing can act on for a class the
+;; runtime already models. Asking for your own pid, to stamp into a log or temp
+;; filename, is the portable spelling that needs it (kmet's
+;; terminal/capture-log-path died at namespace load on it).
+(let [self (ProcessHandle/current)]
+  (check-eq "ProcessHandle/current has a live pid" (pos? (.pid self)) true)
+  (check-eq "...and it is this process's, the one a child's $PPID reports"
+            (str (.pid self)) (str/trim (:out (sh ["sh" "-c" "echo $PPID"]))))
+  (check-eq "...and it is an instance of the class"
+            (instance? java.lang.ProcessHandle self) true)
+  (check-eq "current is alive" (.isAlive self) true)
+  ;; of(pid) answers an Optional, as the JVM's does — present for a running pid
+  (check-eq "of(own pid) is present" (.isPresent (ProcessHandle/of (.pid self))) true)
+  (check-eq "of(own pid) round-trips" (.pid (.get (ProcessHandle/of (.pid self)))) (.pid self))
+  ;; ...and empty for one nothing is running under. 2^22 is over every default
+  ;; pid_max, so no race can hand this one a live process.
+  (check-eq "of(unused pid) is empty" (.isPresent (ProcessHandle/of 4194304)) false)
+  ;; ...and so is a non-positive one, which kill(2) would read as a process GROUP
+  (check-eq "of(0) is empty" (.isPresent (ProcessHandle/of 0)) false)
+  (check-eq "of(negative) is empty" (.isPresent (ProcessHandle/of -1)) false)
+  ;; pid 1 always exists and is usually root's, so kill(pid, 0) answers EPERM
+  ;; rather than 0 — "exists, you may not signal it". Reading any failure as
+  ;; dead reported every process but our own as gone.
+  (check-eq "of(pid 1) is present" (.isPresent (ProcessHandle/of 1)) true)
+  (check-eq "toString is the pid" (.toString self) (str (.pid self)))
+  (check-eq "two handles on one pid are equal" (.equals self (ProcessHandle/current)) true))
+
+;; Process.toHandle now answers something that reports the class, which is what
+;; babashka.process's destroy-tree rides on
+(let [p (process ["sh" "-c" "sleep 5"])
+      h (.toHandle (:proc p))]
+  (check-eq "toHandle is a ProcessHandle" (instance? java.lang.ProcessHandle h) true)
+  (check-eq "toHandle carries the child's pid" (.pid h) (.pid (:proc p)))
+  (check-eq "the child is alive" (.isAlive h) true)
+  (.destroy h)
+  (loop [n 0] (when (and (< n 60) (p/alive? p)) (Thread/sleep 50) (recur (inc n))))
+  (check-eq "handle destroy kills it" (p/alive? p) false))
 
 ;; --- descendants / destroy-tree over a real grandchild (jolt-hpdu) -----------
 ;; ProcessHandle.descendants was hardcoded empty, so destroy-tree WAS destroy:
@@ -416,21 +864,156 @@
   (fs/delete-if-exists readyf)
   (fs/delete-if-exists hookf))
 
+;; The REPL's ^C: while an interrupt token is installed (interrupt-on-sigint!),
+;; SIGINT interrupts the evaluation and the process goes on — a computation, a
+;; sleep, a stdin read and a deref alike. An interrupt does not outlive its
+;; evaluation (the sleep after them finishes), and with nothing installed SIGINT
+;; is the 130 exit again.
+(let [readyf (str (fs/create-temp-file {:prefix "jp-repl-int-" :suffix ".txt"}))
+      prog (str "(defn step [ready f]"
+                "  (let [t (jolt.host/make-interrupt)]"
+                "    (jolt.host/interrupt-on-sigint! t)"
+                "    (spit \"" readyf "\" ready)"
+                "    (try (jolt.host/run-interruptible t f) :finished"
+                "         (catch :default e (if (jolt.host/interrupted? t) :interrupted (ex-message e)))"
+                "         (finally (jolt.host/interrupt-on-sigint! nil)))))"
+                "(println (step \"1\" (fn [] (loop [] (recur)))))"
+                "(println (step \"2\" (fn [] (Thread/sleep 30000))))"
+                "(println (step \"3\" (fn [] (read-line))))"
+                "(println (step \"4\" (fn [] @(promise))))"
+                "(println (step \"5\" (fn [] (Thread/sleep 300))))"
+                "(flush)"
+                "(spit \"" readyf "\" \"6\")"
+                "(Thread/sleep 30000)")
+      proc (process [jolt-bin "-e" prog] {:out :string :err :string})
+      await-ready (fn [s]
+                    (loop [n 0]
+                      (when (and (< n 400) (not= s (slurp readyf)))
+                        (Thread/sleep 25)
+                        (recur (inc n))))
+                    (Thread/sleep 200))
+      sigint! #(sh ["sh" "-c" (str "kill -INT " (.pid (:proc proc)))])]
+  (doseq [s ["1" "2" "3" "4"]] (await-ready s) (sigint!))
+  (await-ready "6")
+  (sigint!)
+  (loop [n 0] (when (and (< n 100) (p/alive? proc)) (Thread/sleep 50) (recur (inc n))))
+  (when (p/alive? proc) (.destroyForcibly (:proc proc)) (Thread/sleep 200))
+  (check-eq "SIGINT interrupts each evaluation and the process goes on"
+            (str/split-lines (:out @proc))
+            [":interrupted" ":interrupted" ":interrupted" ":interrupted" ":finished"])
+  (check-eq "and with no evaluation installed SIGINT exits 130" (:exit @proc) 130)
+  (fs/delete-if-exists readyf))
+
+;; A program's own sun.misc.Signal handler for INT outranks the REPL's ^C: it
+;; asked for every INT, as it would get on the JVM, so the evaluation runs on and
+;; the handler is called. SIG_DFL gives ^C back to the REPL.
+(let [readyf (str (fs/create-temp-file {:prefix "jp-repl-int-handler-" :suffix ".txt"}))
+      prog (str "(def hits (atom 0))"
+                "(defn step [ready f]"
+                "  (let [t (jolt.host/make-interrupt)]"
+                "    (jolt.host/interrupt-on-sigint! t)"
+                "    (spit \"" readyf "\" ready)"
+                "    (try (jolt.host/run-interruptible t f) :finished"
+                "         (catch :default e (if (jolt.host/interrupted? t) :interrupted (ex-message e)))"
+                "         (finally (jolt.host/interrupt-on-sigint! nil)))))"
+                "(sun.misc.Signal/handle (sun.misc.Signal. \"INT\")"
+                "  (reify sun.misc.SignalHandler (handle [_ _] (swap! hits inc))))"
+                "(println (step \"1\" (fn [] (Thread/sleep 3000))))"
+                "(println @hits)"
+                "(sun.misc.Signal/handle (sun.misc.Signal. \"INT\") sun.misc.SignalHandler/SIG_DFL)"
+                "(println (step \"2\" (fn [] (Thread/sleep 30000))))"
+                "(flush)")
+      proc (process [jolt-bin "-e" prog] {:out :string :err :string})
+      await-ready (fn [s]
+                    (loop [n 0]
+                      (when (and (< n 400) (not= s (slurp readyf)))
+                        (Thread/sleep 25)
+                        (recur (inc n))))
+                    (Thread/sleep 200))
+      sigint! #(sh ["sh" "-c" (str "kill -INT " (.pid (:proc proc)))])]
+  (doseq [s ["1" "2"]] (await-ready s) (sigint!))
+  (loop [n 0] (when (and (< n 100) (p/alive? proc)) (Thread/sleep 50) (recur (inc n))))
+  (when (p/alive? proc) (.destroyForcibly (:proc proc)) (Thread/sleep 200))
+  (check-eq "an INT handler outranks the REPL's ^C, and SIG_DFL gives ^C back"
+            [(str/split-lines (:out @proc)) (:exit @proc)]
+            [[":finished" "1" ":interrupted"] 0])
+  (fs/delete-if-exists readyf))
+
+;; …and no signal may be swallowed by a thread that was already running, nor
+;; depend on WHICH thread registered the hook. The kernel delivers to a thread
+;; that does not block the signal, so before the watcher was armed up front it
+;; skipped the masked arming thread and delivered to one that was forked earlier —
+;; a dependency's accept loop or pool, started at namespace-load time long before
+;; -main could register anything. ^C landed there, where Chez's keyboard-interrupt
+;; handler is a no-op, and did nothing at all: no exit, no hooks. SIGTERM landed
+;; there at SIG_DFL and killed the process with its hooks unrun. Minimal programs
+;; have no load-time threads, which is why every case above passed while a real
+;; app's ^C did nothing (#1098).
+;;
+;; The JVM answers all of this uniformly — its signal dispatcher thread owns the
+;; three from VM startup — and these rows are its answers, measured on OpenJDK 20
+;; with Clojure 1.12.6 rather than assumed: hooks run and the status is 128+signal
+;; for a hook registered on the main thread, for one registered on a worker, and
+;; the status alone for a program with no hooks at all.
+(doseq [[label prog sig code hook?]
+        (let [hookform (fn [f] (str "(.addShutdownHook (Runtime/getRuntime)"
+                                    " (Thread. (fn [] (spit \"" f "\" \"RAN\"))))"))
+              ;; a thread started before the hook, as a dependency's would be
+              prefork (fn [f] (str "(.start (Thread. (fn [] (Thread/sleep 30000))))" (hookform f)))
+              ;; …and the hook itself registered from a worker, not from -main
+              offmain (fn [f] (str "(let [t (Thread. (fn [] " (hookform f) "))]"
+                                   " (.start t) (.join t))"))
+              none    (fn [_] "nil")]
+          [["a thread forked before the hook" prefork "INT"  130 true]
+           ["a thread forked before the hook" prefork "TERM" 143 true]
+           ["a hook registered off the main thread" offmain "INT"  130 true]
+           ["a hook registered off the main thread" offmain "TERM" 143 true]
+           ["a hook registered off the main thread" offmain "HUP"  129 true]
+           ["no shutdown hook at all" none "INT"  130 false]
+           ["no shutdown hook at all" none "TERM" 143 false]])]
+  (let [readyf (str (fs/create-temp-file {:prefix "jp-presig-" :suffix ".txt"}))
+        hookf  (str (fs/create-temp-file {:prefix "jp-presig-hook-" :suffix ".txt"}))
+        nested (str (prog hookf)
+                    " (spit \"" readyf "\" \"ready\") (Thread/sleep 30000)")
+        proc (process [jolt-bin "-e" nested] {:out :string :err :string})]
+    (loop [n 0]
+      (when (and (< n 200) (str/blank? (slurp readyf)))
+        (Thread/sleep 50)
+        (recur (inc n))))
+    (sh ["sh" "-c" (str "kill -" sig " " (.pid (:proc proc)))])
+    (loop [n 0] (when (and (< n 60) (p/alive? proc)) (Thread/sleep 50) (recur (inc n))))
+    (check-eq (str "SIG" sig " is not swallowed: " label) (p/alive? proc) false)
+    (when (p/alive? proc) (.destroyForcibly (:proc proc)) (Thread/sleep 200))
+    (when hook?
+      (check-eq (str "SIG" sig " runs the hooks: " label) (slurp hookf) "RAN"))
+    (check-eq (str "SIG" sig " exits " code ": " label) (:exit @proc) code)
+    (fs/delete-if-exists readyf)
+    (fs/delete-if-exists hookf)))
+
 ;; Same root cause from the other side: while the main thread waits on stdin the
 ;; rest of the program has to keep running. A future stopped ticking the moment a
 ;; prompt was reached, which is not what a JVM does with a thread in
 ;; System.in.read() (jolt-p9ua).
+;;
+;; The future APPENDS a line per tick and the row counts lines. It used to spit
+;; the tick number over the file, and a read landing between spit's truncate and
+;; its write saw an empty file, which counted as tick 0 and failed "keeps
+;; running" on a loaded runner (jolt-nb5ng); so did a fixed 400ms window that a
+;; starved future could miss. The file only grows now, and each wait polls for
+;; progress under a deadline far past anything a running future needs, so only
+;; a future that has really stopped can fail the row.
 (let [tickf (str (fs/create-temp-file {:prefix "jp-ticks-" :suffix ".txt"}))
-      nested (str "(future (dotimes [i 100] (Thread/sleep 50) (spit \"" tickf "\" (str i))))"
+      nested (str "(future (dotimes [i 600] (Thread/sleep 50) (spit \"" tickf "\" \"t\\n\" :append true)))"
                   " (read-line)")
       proc (process [jolt-bin "-e" nested])
-      tick (fn [] (let [s (str/trim (slurp tickf))] (when-not (str/blank? s) (parse-long s))))]
-  (loop [n 0] (when (and (< n 200) (nil? (tick))) (Thread/sleep 50) (recur (inc n))))
-  (check-eq "a future runs while the main thread waits on stdin" (some? (tick)) true)
+      ticks (fn [] (count (re-seq #"t\n" (slurp tickf))))
+      wait-past (fn [n] (loop [i 0]
+                          (when (and (< i 400) (<= (ticks) n)) (Thread/sleep 50) (recur (inc i))))
+                  (ticks))]
+  (check-eq "a future runs while the main thread waits on stdin" (pos? (wait-past 0)) true)
   ;; and keeps running, rather than getting one tick in before the read parks
-  (let [before (or (tick) 0)]
-    (Thread/sleep 400)
-    (check-eq "and keeps running" (> (or (tick) 0) before) true))
+  (let [before (ticks)]
+    (check-eq "and keeps running" (> (wait-past (+ before 2)) (+ before 2)) true))
   (.destroyForcibly (:proc proc))
   (fs/delete-if-exists tickf))
 
@@ -483,12 +1066,21 @@
 ;; The same thing said exactly, where the OS will show the table: three stdio
 ;; pipes, no jolt source file, no socket. Linux-only (/proc); the port case above
 ;; is the portable half.
+;; Read until the table settles: a freshly exec'd `sleep` opens files of its own
+;; for a moment (the dynamic loader's ld.so.cache and libc, setlocale's locale
+;; files) as fd 3, and a read that lands there sees it. A descriptor jolt leaked
+;; is there on every read, so it still fails.
 (when (fs/exists? "/proc/self/fd")
   (let [child (process ["sleep" "30"])
-        fds   (-> (sh ["ls" (str "/proc/" (.pid (:proc child)) "/fd")]) :out
-                  str/split-lines)]
+        read-fds #(->> (sh ["ls" (str "/proc/" (.pid (:proc child)) "/fd")]) :out
+                       str/split-lines (remove str/blank?) sort vec)
+        fds   (loop [n 0]
+                (let [fds (read-fds)]
+                  (if (or (= fds ["0" "1" "2"]) (>= n 20))
+                    fds
+                    (do (Thread/sleep 50) (recur (inc n))))))]
     (check-eq "a child's descriptor table is its own stdio and nothing else"
-              (vec (sort (remove str/blank? fds))) ["0" "1" "2"])
+              fds ["0" "1" "2"])
     (p/destroy child)
     @child))
 
@@ -509,6 +1101,33 @@
   (check-eq "and the same holds on the enumeration fallback (no closefrom)"
             (:out (sh [exe "-e" expr] {:extra-env {"JOLT_NO_SPAWN_CLOSEFROM" "1"}}))
             "FREE"))
+
+;; Spawning while another thread closes descriptors. The enumeration fallback
+;; snapshots the parent's table between pipe() and posix_spawn, and a descriptor
+;; closed in that window — a sibling's drained pipe, a file, a port a finalizer
+;; released — leaves a close action on a dead fd. glibc skips it in the child; the
+;; Darwin kernel fails the whole spawn with EBADF, and three workers sharing a
+;; ThreadLocal<Process> (below) lost one subprocess to "posix_spawn failed
+;; (errno 9)". macOS spawns under POSIX_SPAWN_CLOEXEC_DEFAULT now, where the
+;; kernel decides the set at spawn time and nothing is snapshotted.
+(when (fs/exists? "/etc/hosts")
+  (let [errs   (atom []) pids (atom []) stop (atom false)
+        closer (Thread. (fn [] (while (not @stop)
+                                 (.close (java.io.FileInputStream. "/etc/hosts")))))
+        work   (fn [] (dotimes [_ 16]
+                        (try (let [p (.start (ProcessBuilder. ["sh" "-c" "echo $$"]))
+                                   s (str/trim (slurp (.getInputStream p)))]
+                               (.waitFor p)
+                               (swap! pids conj s))
+                             (catch Exception e (swap! errs conj (.getMessage e))))))
+        ts     (mapv (fn [_] (Thread. work)) (range 4))]
+    (.start closer)
+    (doseq [t ts] (.start t))
+    (doseq [t ts] (.join t))
+    (reset! stop true)
+    (.join closer)
+    (check-eq "spawning from four threads while a fifth closes descriptors" @errs [])
+    (check-eq "and every one of those spawns was its own child" (count (distinct @pids)) 64)))
 
 ;; A per-thread subprocess — ThreadLocal<Process>, the shape a worker pool uses to
 ;; give each thread its own long-lived helper program. It only works if the child
@@ -544,7 +1163,418 @@
   (slurp (.getInputStream main))
   (.waitFor main))
 
+;; A timed waitFor keeps its bound. It counted 10 ms steps instead of reading a
+;; clock, and every step's overrun accumulated: 1000 ms came back at ~1170,
+;; 5000 at ~5840. The broken loop reads ~2340 here even on a fast machine (and
+;; more under load, where every step overruns further), so the upper bound sits
+;; 250 ms past the deadline, below it. One late wakeup on a loaded machine can
+;; cross that too, so a reading past it is taken again before it counts: the
+;; broken loop is late on both, a delayed wakeup rarely twice. The lower bound
+;; is exact and checked on every reading: a waitFor never returns early.
+;; Timed on nanoTime, the clock the deadline is on: the wall clock truncates
+;; separately and read 1999 for a full 2000 ms wait on bionic.
+(defn- timed-wait-for []
+  (let [p (.start (java.lang.ProcessBuilder. ["sleep" "30"]))
+        t0 (System/nanoTime)
+        r (.waitFor p 2000 java.util.concurrent.TimeUnit/MILLISECONDS)
+        waited (quot (- (System/nanoTime) t0) 1000000)]
+    (.destroyForcibly p)
+    (.waitFor p)
+    [r waited]))
+(check-eq "a timed waitFor returns at the deadline it was given"
+          (let [[r waited] (timed-wait-for)]
+            [r (>= waited 2000)
+             (or (<= waited 2250)
+                 (let [[r2 waited2] (timed-wait-for)] (and (false? r2) (<= 2000 waited2 2250))))])
+          [false true true])
+
+;; Reading a child's output as text closes its pipe. slurp of an InputStream,
+;; and closing an io/reader or InputStreamReader over one, reach the stream
+;; underneath, as on the JVM; a closed text reader that left the pipe open leaked
+;; two descriptors per :string run and three per sh, and nothing reclaims a pipe.
+;; 20 runs each, judged against a slack of a few descriptors for whatever the
+;; runtime opens on its own in between.
+(defn- open-fds [] (count (.list (java.io.File. "/dev/fd"))))
+(defn- fd-growth [f]
+  (f)                                   ; the first run opens anything lazy
+  (let [before (open-fds)]
+    (dotimes [_ 20] (f))
+    (- (open-fds) before)))
+(check-eq "process :out/:err :string closes both pipes"
+          (<= (fd-growth #(deref (process {:in "" :out :string :err :string} "true"))) 4)
+          true)
+(check-eq "sh closes its pipes"
+          (<= (fd-growth #(sh "true")) 4)
+          true)
+(check-eq "slurp of a Process stream closes it"
+          (<= (fd-growth #(let [pr (.start (java.lang.ProcessBuilder. ["true"]))]
+                            (slurp (.getInputStream pr)) (slurp (.getErrorStream pr))
+                            (.close (.getOutputStream pr)) (.waitFor pr)))
+              4)
+          true)
+;; A child's pipes are let go of at its exit when nothing is waiting in them, as
+;; the JDK does, so output nobody reads does not hold descriptors until a
+;; collection; output written before the exit is still there to read after it,
+;; and stdin is closed, so a write to it then raises.
+;; Pipes dropped unread are released through a guardian that every spawn drains,
+;; so spawning threads drain it together. Unserialized, that corrupted it: every
+;; run of this on bionic either raised an invalid memory reference or killed the
+;; process. Four threads spawning at once, then one more on this thread, round
+;; after round, so collections keep handing dropped ports to concurrent drains.
+(check-eq "spawning threads drain dropped pipes without corrupting them"
+          (let [errs (atom [])
+                safe #(try (let [pr (.start (java.lang.ProcessBuilder. ["sh" "-c" "echo $$"]))]
+                             (slurp (.getInputStream pr)) (.waitFor pr))
+                           (catch Throwable e (swap! errs conj (ex-message e))))]
+            (dotimes [_ 40]
+              (let [ts (mapv (fn [_] (Thread. #(dotimes [_ 16] (safe)))) (range 4))]
+                (doseq [t ts] (.start t))
+                (doseq [t ts] (.join t))
+                (safe)))
+            (take 3 @errs))
+          [])
+(check-eq "unread pipes are released at exit"
+          (<= (fd-growth #(deref (process "true"))) 4)
+          true)
+(check-eq "output survives the exit, stdin does not"
+          (let [pr (.start (java.lang.ProcessBuilder. ["sh" "-c" "echo x; exit 3"]))]
+            [(.waitFor pr) (slurp (.getInputStream pr))
+             (try (doto (.getOutputStream pr) (.write (.getBytes "zz")) (.flush)) :wrote
+                  (catch Exception _ :threw))])
+          [3 "x\n" :threw])
+
+;; A child nobody waits for is reaped anyway, as the JDK does, and its status is
+;; still there for a later waitFor. A zombie answers kill -0, so a reaped child is
+;; one that kill -0 stops finding.
+(defn- reaped? [pid]
+  (loop [n 0]
+    (cond (not (pid-alive? pid)) true
+          (< n 40) (do (Thread/sleep 50) (recur (inc n)))
+          :else false)))
+(check-eq "a child is reaped without waitFor, killed or exited by itself"
+          (let [killed (.start (java.lang.ProcessBuilder. ["sleep" "100"]))
+                exited (.start (java.lang.ProcessBuilder. ["sh" "-c" "exit 3"]))]
+            (.destroy killed)
+            [(reaped? (.pid killed)) (reaped? (.pid exited)) (.waitFor killed) (.exitValue exited)])
+          [true true 143 3])
+
+;; The issue's own check (#1955), in a jolt of its own so it runs under both signal
+;; modes: `ps -o stat=` reads Z for a zombie and nothing once the child is reaped.
+;; Three children nobody waits for: one destroyed, one that exits by itself, and
+;; one destroyed with destroy-tree (a sh whose sleep is a grandchild). Each is
+;; given until a deadline to leave the process table, and its exit status is read
+;; afterwards, from the status the reaper kept. A bounded poll, not a fixed sleep:
+;; under load a reap can land late, and the row reports what it last saw.
+(let [progf (str (fs/create-temp-file {:prefix "jp-reap-" :suffix ".clj"}))]
+  (spit progf "(require '[babashka.process :as p] '[clojure.string :as str])
+(defn stat [pid] (str/trim (:out (p/sh \"ps\" \"-o\" \"stat=\" \"-p\" (str pid)))))
+(defn gone [pid]
+  (let [deadline (+ (System/currentTimeMillis) 10000)]
+    (loop [] (let [s (stat pid)]
+               (if (or (= s \"\") (> (System/currentTimeMillis) deadline)) s
+                   (do (Thread/sleep 20) (recur)))))))
+(let [killed (:proc (p/process [\"sleep\" \"100\"]))
+      exited (:proc (p/process [\"sh\" \"-c\" \"exit 3\"]))
+      tree   (p/process [\"sh\" \"-c\" \"sleep 100 & wait\"])]
+  (.destroy killed)
+  (p/destroy-tree tree)
+  (prn [(gone (.pid killed)) (gone (.pid exited)) (gone (.pid (:proc tree)))
+        (.isAlive (.toHandle killed)) (.isAlive killed)
+        (.waitFor killed) (.exitValue exited) (.waitFor (:proc tree))]))
+(shutdown-agents)")
+  (doseq [[mode env] [["relay" {}] ["no relay" {"JOLT_NO_SIGNAL_RELAY" "1"}]]]
+    (check-eq (str "a destroyed, exited or destroy-tree'd child is reaped without waitFor (" mode ")")
+              (let [proc (process [jolt-bin progf] {:out :string :err :string :extra-env env})
+                    r (deref proc 60000 :timed-out)]
+                (if (= r :timed-out)
+                  (do (.destroyForcibly (:proc proc)) :timed-out)
+                  (cond-> [(:exit r) (str/trim (:out r))] (not= 0 (:exit r)) (conj (:err r)))))
+              [0 "[\"\" \"\" \"\" false false 143 3 143]"]))
+  (fs/delete-if-exists progf))
+
+;; Closing a child's stdout under a thread blocked reading it ends the read with
+;; EOF, as the JVM's does (it prints -1). With the readiness poller loaded, the
+;; thread waits on it, and close never woke that wait, so the read hung.
+(require 'jolt.io-poller)
+(check-eq "closing a pipe wakes a thread blocked reading it"
+          (let [pr (.start (java.lang.ProcessBuilder. ["sleep" "5"]))
+                in (.getInputStream pr)
+                r  (future (.read in))]
+            (Thread/sleep 200)
+            (.close in)
+            (try (deref r 5000 :hung) (finally (.destroy pr))))
+          -1)
+
+;; A child starts with SIGPIPE at SIG_DFL, as the JVM's do (jolt-lang/jolt#1196).
+;; The runtime ignores SIGPIPE for its own writes, and an ignored disposition
+;; survives exec, so a producer whose consumer quit early got EPIPE and took its
+;; error path ("yes: stdout: Broken pipe") instead of dying quietly. No shell can
+;; undo it: POSIX forbids a non-interactive sh resetting a signal ignored on entry.
+(check-eq "a child's SIGPIPE is at its default"
+          (let [err (:err (sh ["sh" "-c" "yes e | head -c 100000 >&2"] {:err :string}))]
+            [(count err) (str/includes? err "Broken pipe")])
+          [100000 false])
+
+;; Chez's parallel collector starts its sweeper threads from inside a
+;; collection, and a new thread takes the mask of the thread that made it: the
+;; collecting one, not the fork guard's. A collection run while that thread had
+;; a signal unblocked (a spawn under jolt-with-empty-sigmask, the watcher
+;; re-raising a signal nobody handles, park-until-interrupt's SIGINT) left
+;; sweepers that never block it, for the life of the process. Without the relay
+;; the watcher's signals sit at SIG_DFL, so the kernel could hand one to a
+;; sweeper and end the process: the "no relay" signal rows' child dying of its
+;; own Signal/raise USR2 (exit 140) before it got ready. Collections run with the
+;; watched signals blocked, so a sweeper is born with them blocked whoever made
+;; it. The child below opens such a window on purpose (USR2 unblocked on every
+;; thread while parallel collections start the sweepers), closes it, and raises
+;; USR2 in a burst: the watcher is busy between waits for most of it, which is
+;; when the kernel looks for another thread. On Linux it also reads each
+;; thread's mask: the only one that may not block USR2 is the watcher, whose
+;; mask reads empty while it sits in sigwait.
+(let [progf (str (fs/create-temp-file {:prefix "jp-sweepers-" :suffix ".clj"}))
+      prog "(require '[jolt.scheme :as scm])
+(import '[sun.misc Signal SignalHandler])
+(defn mask! [how] (scm/eval-string (str \"(c-pthread-sigmask \" how \" (jolt-make-sigset (list (jolt-signal-number \\\"USR2\\\"))) 0)\")))
+(def handled (atom 0))
+(Signal/handle (Signal. \"USR2\") (reify SignalHandler (handle [_ s] (swap! handled inc))))
+(def go? (atom true))
+(def started (java.util.concurrent.CountDownLatch. 4))
+(def done (java.util.concurrent.CountDownLatch. 4))
+(mask! \"jolt-sig-unblock-how\")
+(dotimes [i 4]
+  (future (mask! \"jolt-sig-unblock-how\") (.countDown started)
+          (loop [] (when @go? (vec (range 2000)) (recur)))
+          (mask! \"jolt-sig-block-how\") (.countDown done)))
+(.await started)
+(dotimes [i 40] (doall (map str (range 20000))))
+(reset! go? false)
+(.await done)
+(mask! \"jolt-sig-block-how\")
+(def usr2-bit (bit-shift-left 1 (dec (scm/eval-string \"(jolt-signal-number \\\"USR2\\\")\"))))
+(defn blocked-mask [t] (Long/parseLong (second (re-find #\"SigBlk:\\s+(\\S+)\" (slurp (str t \"/status\")))) 16))
+(def unmasked
+  (let [d (java.io.File. \"/proc/self/task\")]
+    (if (.isDirectory d)
+      (count (filter (fn [t] (let [m (blocked-mask t)] (and (not (zero? m)) (zero? (bit-and m usr2-bit)))))
+                     (.listFiles d)))
+      0)))
+(dotimes [i 200] (Signal/raise (Signal. \"USR2\")))
+(Thread/sleep 300)
+(println \"survived\" unmasked (pos? @handled))
+(shutdown-agents)"]
+  (spit progf prog)
+  (let [r (sh [jolt-bin progf] {:out :string :err :string :extra-env {"JOLT_NO_SIGNAL_RELAY" "1"}})]
+    (check-eq "a sweeper started while a thread had USR2 unblocked still blocks it"
+              [(:exit r) (str/trim (:out r)) (:err r)]
+              [0 "survived 0 true" ""]))
+  (fs/delete-if-exists progf))
+
+;; sun.misc.Signal (#1679). INT, TERM and HUP stay the shutdown watcher's.
+;; Any other signal goes through the kernel's relay (chez-patches/0009) when it
+;; has one, and nothing past the three is blocked; on a stock Chez, or with
+;; JOLT_NO_SIGNAL_RELAY=1, the CLI blocks the rest at entry for the watcher.
+;; Both paths run below. CI's kernels all carry the patches, so there the relay
+;; must be present (JOLT_REQUIRE_LOCKFREE_CHEZ, as the lock-free gates use it).
+(def relay? (= "#t" (scm/eval-string "(format #f \"~s\" jolt-signal-relay?)")))
+(def signum (fn [nm] (scm/eval-string (str "(jolt-signal-number \"" nm "\")"))))
+(when (= "1" (System/getenv "JOLT_REQUIRE_LOCKFREE_CHEZ"))
+  (check-eq "the kernel has the signal relay" relay? true))
+
+(let [answer (fn [r n]
+               (scm/eval-string (str "(let ([b (sa-foreign-alloc 4)])"
+                                     " (sa-foreign-set! 'int b 0 " n ")"
+                                     " (let ([s (jolt-sigwait-signal " r " b)]) (sa-foreign-free b) s))")))]
+  (check-eq (if relay?
+              "sigwait answer: USR1, USR2 and WINCH are the relay's, not the watcher's"
+              "sigwait answer: USR1, USR2 and WINCH are the watcher's under the CLI")
+            [(answer 0 (signum "USR1")) (answer 0 (signum "USR2")) (answer 0 (signum "WINCH"))]
+            (if relay? [false false false] [(signum "USR1") (signum "USR2") (signum "WINCH")]))
+  (check-eq "sigwait answer: PROF is never the watcher's" (answer 0 (signum "PROF")) false))
+
+;; Signals sent before the program has registered its handlers take their
+;; default action and kill it, so wait for its ready file: until it is written,
+;; the program exits, or 180s pass (a 10s and then a 60s cap were not enough on
+;; the emulated Android runner, where every "no relay" row failed at once). A
+;; program that never got ready is reported as that, with its exit and stderr,
+;; and answers false so the caller skips the rows that would signal it; one
+;; still running at 180s is killed rather than left behind.
+(defn- await-file [f proc label]
+  (loop [n 0]
+    (cond
+      (not (str/blank? (slurp f))) true
+      (not (p/alive? proc))
+      (let [{:keys [exit err]} @proc]
+        (check-eq (str label ": the program got ready") (str "exited " exit ": " err) "ready")
+        false)
+      (>= n 3600)
+      (do (check-eq (str label ": the program got ready") "not ready after 180s" "ready")
+          (.destroyForcibly (:proc proc))
+          false)
+      :else (do (Thread/sleep 50) (recur (inc n))))))
+
+(doseq [[mode env] [["relay" {}] ["no relay" {"JOLT_NO_SIGNAL_RELAY" "1"}]]]
+  ;; A handler runs on a daemon thread named "SIG<NAME> handler", for a signal
+  ;; from outside and for its own Signal/raise; SIG_IGN drops USR1, WINCH's
+  ;; default ignores it, and a handler for INT replaces the shutdown. The
+  ;; process lives through all of them, and SIGTERM still runs the hooks.
+  (let [readyf (str (fs/create-temp-file {:prefix "jp-signal-" :suffix ".txt"}))
+        logf   (str (fs/create-temp-file {:prefix "jp-signal-log-" :suffix ".txt"}))
+        hookf  (str (fs/create-temp-file {:prefix "jp-signal-hook-" :suffix ".txt"}))
+        prog (str "(import '[sun.misc Signal SignalHandler])"
+                  "(defn note [& xs] (locking *ns* (spit \"" logf "\" (str (apply str xs) \"\\n\") :append true)))"
+                  "(Signal/handle (Signal. \"USR2\")"
+                  "  (reify SignalHandler (handle [_ s]"
+                  "    (note (.getName s) \" \" (.getName (Thread/currentThread)) \" \" (.isDaemon (Thread/currentThread))))))"
+                  "(Signal/handle (Signal. \"INT\") (reify SignalHandler (handle [_ s] (note \"INT\"))))"
+                  "(doseq [n [\"ALRM\" \"CHLD\" \"TSTP\"]]"
+                  "  (Signal/handle (Signal. n) (reify SignalHandler (handle [_ s] (note (.getName s))))))"
+                  "(Signal/handle (Signal. \"USR1\") SignalHandler/SIG_IGN)"
+                  "(.addShutdownHook (Runtime/getRuntime) (Thread. (fn [] (spit \"" hookf "\" \"RAN\"))))"
+                  "(Signal/raise (Signal. \"USR2\"))"
+                  "(.waitFor (.start (ProcessBuilder. [\"true\"])))"
+                  "(spit \"" readyf "\" \"ready\") (Thread/sleep 30000)")
+        proc (process [jolt-bin "-e" prog] {:out :string :err :string :extra-env env})
+        pid (.pid (:proc proc))
+        lines #(set (str/split-lines (slurp logf)))
+        ;; Each handler writes its line from its own thread, so the last one
+        ;; sent (TSTP) can still be on its way after the 300ms pause: wait up
+        ;; to 10s for every expected line rather than reading the log once.
+        ;; A loaded CI runner lost the race once (no relay), not a lost signal.
+        want ["USR2 SIGUSR2 handler true" "INT" "ALRM" "TSTP" "CHLD"]
+        seen (fn []
+               (loop [n 0]
+                 (let [ls (lines)]
+                   (if (or (every? ls want) (>= n 200))
+                     ls
+                     (do (Thread/sleep 50) (recur (inc n)))))))]
+    (when (await-file readyf proc (str "signal handlers (" mode ")"))
+      (doseq [s ["USR2" "WINCH" "USR1" "INT" "ALRM" "TSTP"]]
+        (sh ["sh" "-c" (str "kill -" s " " pid)])
+        (Thread/sleep 300))
+      (let [ls (seen)]
+        (check-eq (str "a USR2 handler runs on a daemon \"SIGUSR2 handler\" thread (" mode ")")
+                  (contains? ls "USR2 SIGUSR2 handler true") true)
+        (check-eq (str "an INT handler runs in place of the shutdown (" mode ")") (contains? ls "INT") true)
+        (check-eq (str "ALRM, TSTP and a child's CHLD reach their handlers (" mode ")")
+                  (filterv ls ["ALRM" "TSTP" "CHLD"]) ["ALRM" "TSTP" "CHLD"]))
+      (check-eq (str "handled and ignored signals leave it running (" mode ")") (p/alive? proc) true)
+      (sh ["sh" "-c" (str "kill -TERM " pid)])
+      (loop [n 0] (when (and (< n 60) (p/alive? proc)) (Thread/sleep 50) (recur (inc n))))
+      (when (p/alive? proc) (.destroyForcibly (:proc proc)) (Thread/sleep 200))
+      (check-eq (str "SIGTERM still runs the hooks alongside signal handlers (" mode ")") (slurp hookf) "RAN")
+      (check-eq (str "and exits 128+SIGTERM (" mode ")") (:exit @proc) 143))
+    (doseq [f [readyf logf hookf]] (fs/delete-if-exists f)))
+
+  ;; With no handler a signal does what it did before: CHLD, PIPE, URG and WINCH
+  ;; are dropped, TSTP stops the process and CONT resumes it, USR1 and ALRM end
+  ;; it by the signal with the hooks unrun.
+  (doseq [fatal ["USR1" "ALRM"]]
+    (let [readyf (str (fs/create-temp-file {:prefix "jp-sigdfl-" :suffix ".txt"}))
+          hookf  (str (fs/create-temp-file {:prefix "jp-sigdfl-hook-" :suffix ".txt"}))
+          prog (str "(.addShutdownHook (Runtime/getRuntime) (Thread. (fn [] (spit \"" hookf "\" \"RAN\"))))"
+                    "(spit \"" readyf "\" \"ready\") (Thread/sleep 30000)")
+          proc (process [jolt-bin "-e" prog] {:out :string :err :string :extra-env env})
+          pid (.pid (:proc proc))
+          state #(second (re-find #"State:\s+(\S)" (slurp (str "/proc/" pid "/status"))))]
+      (when (await-file readyf proc (str "unhandled " fatal " (" mode ")"))
+        (when (= fatal "USR1")
+          (doseq [s ["CHLD" "PIPE" "URG" "WINCH"]]
+            (sh ["sh" "-c" (str "kill -" s " " pid)])
+            (Thread/sleep 200))
+          (check-eq (str "an unhandled CHLD, PIPE, URG or WINCH is dropped (" mode ")") (p/alive? proc) true)
+          ;; TSTP's default is to stop, but the kernel discards it for a process
+          ;; in an orphaned process group, which is what the smoke harness runs
+          ;; this gate in. So jolt is held to what a plain `sleep` started the
+          ;; same way does, stopped or not.
+          (when (fs/exists? "/proc/self/status")
+            (let [ctl (process ["sleep" "30"] {:out :string :err :string})
+                  cpid (.pid (:proc ctl))
+                  state-of (fn [p] (second (re-find #"State:\s+(\S)" (slurp (str "/proc/" p "/status")))))]
+              (Thread/sleep 200)
+              (sh ["sh" "-c" (str "kill -TSTP " pid " " cpid)])
+              (Thread/sleep 300)
+              (check-eq (str "an unhandled TSTP does to jolt what it does to sleep (" mode ")")
+                        (state) (state-of cpid))
+              (sh ["sh" "-c" (str "kill -CONT " pid " " cpid)])
+              (Thread/sleep 300)
+              (check-eq (str "and CONT leaves it running (" mode ")") (contains? #{"S" "R"} (state)) true)
+              (.destroyForcibly (:proc ctl)))))
+        (sh ["sh" "-c" (str "kill -" fatal " " pid)])
+        (loop [n 0] (when (and (< n 60) (p/alive? proc)) (Thread/sleep 50) (recur (inc n))))
+        (when (p/alive? proc) (.destroyForcibly (:proc proc)) (Thread/sleep 200))
+        (check-eq (str "an unhandled " fatal " ends it by the signal, hooks unrun (" mode ")")
+                  [(:exit @proc) (slurp hookf)] [(+ 128 (signum fatal)) ""]))
+      (doseq [f [readyf hookf]] (fs/delete-if-exists f)))))
+
+;; Starting a child must not unblock what jolt's threads block. A handled signal
+;; still pending when a ProcessBuilder starts (a Signal/raise the watcher had not
+;; taken yet killed the no-relay row above on the Android runner) used to be
+;; delivered to the spawning thread at its default action, because the spawn
+;; emptied that thread's mask for the child's sake. pthread_kill on this thread
+;; makes the pending signal one only this thread could take, so the old window
+;; killed it every time.
+(doseq [[mode env] [["relay" {}] ["no relay" {"JOLT_NO_SIGNAL_RELAY" "1"}]]]
+  (let [prog (str "(require '[jolt.ffi :as ffi]) (import '[sun.misc Signal SignalHandler])"
+                  "(ffi/defcfn pthread-self \"pthread_self\" [] :pointer)"
+                  "(ffi/defcfn pthread-kill \"pthread_kill\" [:pointer :int] :int)"
+                  "(Signal/handle (Signal. \"USR2\") (reify SignalHandler (handle [_ s] nil)))"
+                  "(pthread-kill (pthread-self) " (signum "USR2") ")"
+                  "(.waitFor (.start (ProcessBuilder. [\"true\"])))"
+                  "(print \"alive\")")]
+    ;; The child runs inside the check, so the label names it while it runs, and
+    ;; under a deadline: a child that never exits is a failure of this row, not a
+    ;; silent end of the file when the smoke's cap kills it.
+    (check-eq (str "a pending handled signal survives starting a child (" mode ")")
+              (let [proc (process [jolt-bin "-e" prog] {:out :string :err :string :extra-env env})
+                    r (deref proc 60000 :timed-out)]
+                (if (= r :timed-out)
+                  (do (.destroyForcibly (:proc proc)) :timed-out)
+                  (cond-> [(:exit r) (:out r)] (not= 0 (:exit r)) (conj (:err r)))))
+              [0 "alive"])))
+
+;; Only the relay can give a handler TTIN, TTOU, PROF or VTALRM (blocked in
+;; every thread, the first two change what the terminal does to a background
+;; job and the others are CPU timers), or the PIPE the kernel sends the thread
+;; whose write found a closed pipe. Without it they are refused. BUS is Chez's
+;; fault handler's either way.
+(check-eq "TTIN, TTOU, PROF and VTALRM need the relay; BUS is refused"
+          (mapv (fn [n] (try (sun.misc.Signal/handle (sun.misc.Signal. n) sun.misc.SignalHandler/SIG_DFL) :taken
+                             (catch IllegalArgumentException e (ex-message e))))
+                ["TTIN" "TTOU" "PROF" "VTALRM" "BUS"])
+          (conj (if relay?
+                  [:taken :taken :taken :taken]
+                  ["Signal not supported by jolt: SIGTTIN" "Signal not supported by jolt: SIGTTOU"
+                   "Signal not supported by jolt: SIGPROF" "Signal not supported by jolt: SIGVTALRM"])
+                "Signal already used by VM or OS: SIGBUS"))
+(when relay?
+  (let [readyf (str (fs/create-temp-file {:prefix "jp-sigrelay-" :suffix ".txt"}))
+        logf   (str (fs/create-temp-file {:prefix "jp-sigrelay-log-" :suffix ".txt"}))
+        prog (str "(import '[sun.misc Signal SignalHandler])"
+                  "(doseq [n [\"TTIN\" \"PROF\" \"PIPE\"]]"
+                  "  (Signal/handle (Signal. n) (reify SignalHandler (handle [_ s]"
+                  "    (locking *ns* (spit \"" logf "\" (str (.getName s) \"\\n\") :append true))))))"
+                  "(spit \"" readyf "\" (str (.pid (ProcessHandle/current))))"
+                  "(dotimes [i 100000] (println \"line\" i))"
+                  "(Thread/sleep 30000)")
+        ;; stdout into a pipe whose reader is gone: the writes get SIGPIPE
+        proc (process ["sh" "-c" (str jolt-bin " -e '" (str/replace prog "'" "'\\''") "' | head -c 1 >/dev/null")]
+                      {:out :string :err :string})]
+    (when (await-file readyf proc "relay PIPE")
+      (Thread/sleep 1000)
+      (let [pid (str/trim (slurp readyf))]
+        (doseq [s ["TTIN" "PROF"]]
+          (sh ["sh" "-c" (str "kill -" s " " pid)])
+          (Thread/sleep 300))
+        (check-eq "the relay gives handlers TTIN, PROF and a write's own PIPE"
+                  (set (str/split-lines (slurp logf))) #{"TTIN" "PROF" "PIPE"})
+        (sh ["sh" "-c" (str "kill -9 " pid)])))
+    (doseq [f [readyf logf]] (fs/delete-if-exists f))))
+
 (if (empty? @failures)
   (println "PROCESS-TEST OK")
   (do (doseq [f @failures] (println "FAIL:" f))
       (println "PROCESS-TEST FAILED:" (count @failures))))
+
+;; Done with the agent system's pools (futures, agents): end them, as a JVM
+;; program does, or their idle workers hold the process up for their keep-alive.
+(shutdown-agents)

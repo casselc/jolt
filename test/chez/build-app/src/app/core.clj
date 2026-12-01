@@ -1,5 +1,6 @@
 (ns app.core
   (:require [app.util :as util :refer [greet]]
+            [app.embedded :as emb]
             [clojure.java.io :as io]
             [jolt.image :as img]))
 
@@ -7,6 +8,10 @@
 ;; so the AOT build must register the `util` alias for app.core or it resolves to
 ;; ns "util" and never reaches app.util/greet (the dispatch falls to :default).
 (defmethod util/greet :loud [_] "greet:loud")
+
+;; jolt#1009, the same-namespace half: a plain def and the reads of it are linked
+;; app->app within one unit. See --varroot in -main.
+(def same-ns-val nil)
 
 ;; A defmethod on a REFERRED multifn (bare `greet`): the AOT build must register
 ;; the :refer so the bare name resolves to app.util/greet, not a shadow.
@@ -30,6 +35,9 @@
   ;; native stack trace. Off the normal path, so default output is unchanged.
   (when (= (first args) "--boom")
     (util/mid-boom "not-a-number"))
+  ;; --nsmeta: a build runs no ns form, and the namespace keeps its metadata anyway.
+  (when (= (first args) "--nsmeta")
+    (prn (meta (find-ns 'app.util))))
   ;; --num: call a hintless double fn so build-smoke can assert wp-infer ran in
   ;; the release default build (the fl-op in flat.ss, not this output).
   (when (= (first args) "--num")
@@ -51,6 +59,26 @@
                         (util/redef-fn)))
     (println "dyn:" (binding [util/*config* :bound]
                       util/*config*)))
+  ;; --varroot: jolt#1009. A PLAIN (no ^:redef/^:dynamic) def is direct-linked,
+  ;; and a root write must still reach the binding a compiled value read goes to.
+  ;; Every line here read the STALE value in a built binary while `jolt run` and
+  ;; the REPL read the new one — the split that made a green test suite go red as
+  ;; a binary. `same-ns` covers an app->app link inside one namespace; the util/
+  ;; ones cover the cross-ns link, a value read of a fn var, and with-redefs.
+  (when (= (first args) "--varroot")
+    (alter-var-root #'same-ns-val (constantly :set))
+    (println "same-ns:" same-ns-val "/" (var-get #'same-ns-val))
+    (alter-var-root #'util/root-val (constantly :set))
+    (println "cross-ns:" util/root-val "/" (var-get #'util/root-val))
+    (alter-var-root #'util/root-fn (constantly (fn [] :patched)))
+    (println "fn-value:" ((identity util/root-fn)) "/" ((var-get #'util/root-fn)))
+    ;; A DIRECT CALL is the other half of the closed world and is NOT expected to
+    ;; follow: the inline pass may have spliced root-fn's old body into this site
+    ;; (here it const-folds to :original outright), so there is no read left to
+    ;; redirect. ^:redef / ^:dynamic opt a var out of that, as --redef pins.
+    (println "fn-direct:" (util/root-fn))
+    (println "with-redefs:" (with-redefs [util/root-val :bound] util/root-val))
+    (println "after-redefs:" util/root-val))
   ;; --fnid: closure identity in a BUILT binary. Chez returns ONE closure object
   ;; for every evaluation of a lambda with no free variables, where Clojure
   ;; allocates a fresh fn each time, so the back end gives such a lambda
@@ -91,6 +119,37 @@
     (println "dd-apply:" (apply util/dd-caller nil))
     (println "dd-call: " (util/dd-caller))
     (println "dd-late: " (util/dd-late)))
+  ;; --rerequire: the image already loaded app.embedded (whose source is ALSO
+  ;; embedded, unlike app.util's), so requiring it again at runtime must be a
+  ;; no-op. loaded-stamp is a fresh Object per evaluation, and the apply-forced
+  ;; fwd-get pins the #451 hazard: a re-evaluated fwd-get links the now-visible
+  ;; ns-local `get` and throws String→Associative — the runtime side of #451,
+  ;; outside the emit walk that fix gated (kmet's extension loader requires host
+  ;; namespaces at startup; its src is embedded exactly like this fixture's).
+  (when (= (first args) "--rerequire")
+    (let [stamp emb/loaded-stamp]
+      (require 'app.embedded)
+      (println "re-require same-stamp:" (identical? stamp emb/loaded-stamp))
+      (println "re-require fwd-get:  " (apply emb/fwd-get [{"K" 41} "K"]))))
+  ;; --async-require: the boot's channel primitives make clojure.core.async
+  ;; exist in every binary, but its Clojure API is the stdlib overlay, which
+  ;; this app never includes. A runtime require used to mark the 36-var
+  ;; primitive namespace loaded, and callers died later on "No such var:
+  ;; async/alts!!" (#1628); it must name the missing --include instead.
+  (when (= (first args) "--async-require")
+    (try (require 'clojure.core.async)
+         (println "async-require alts!!:" (contains? (ns-publics 'clojure.core.async) 'alts!!))
+         (catch Exception e (println "async-require threw:" (ex-message e)))))
+  ;; --fwdref: a symbol compiled BEFORE a same-ns redefinition must resolve to
+  ;; the clojure.core var in the built binary too — the emit walk re-analyzes
+  ;; against the fully-loaded process where app.util/get already exists, and
+  ;; resolving the ns-local redef made (fwd-get m "K") assoc onto a String
+  ;; (issue #451: kmet's built binary died "class java.lang.String cannot be
+  ;; cast to class clojure.lang.Associative" while `jolt run` was fine).
+  (when (= (first args) "--fwdref")
+    (println "fwd-get:  " (util/fwd-get {"K" 41} "K"))
+    (println "fwd-first:" (util/fwd-first [7 8]))
+    (println "fwd-late: " (util/fwd-late {"K" 5} "K")))
   ;; --closure <path>: write a closure returned by a SPLICED callee to a state
   ;; image, read it back, and call both. `jolt run` and the built binary have to
   ;; agree — they did not, because the splice dropped the fn's source
@@ -158,4 +217,7 @@
   (println "greet-default:" (util/greet :unknown))
   (println "greet-loud:" (util/greet :loud))
   (println "greet-soft:" (util/greet :soft))
-  (println "boot-threads:" boot-future boot-thread))
+  (println "boot-threads:" boot-future boot-thread)
+  ;; the future above ran on the agent system's pool: end it, as a JVM program
+  ;; does, so the binary exits now rather than after the pool's keep-alive
+  (shutdown-agents))

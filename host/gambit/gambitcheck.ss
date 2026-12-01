@@ -146,7 +146,11 @@
     sa-foreign-procedure-blocking
     sa-foreign-callable sa-foreign-callable-collect-safe
     ;; capability-unchecked: expand to the checked primitives here
-    sa-ufx+ sa-ufx- sa-ufx<? sa-ufx>=? sa-ufx=? sa-uvector-ref sa-uvector-set!))
+    sa-ufx+ sa-ufx- sa-ufx<? sa-ufx>=? sa-ufx=? sa-ufxand sa-ufxxor sa-uvector-ref sa-uvector-set! sa-ustring-ref
+    sa-ufx* sa-ufxior sa-ufxsra sa-ufxsll sa-ustring-set!
+    sa-uflvector-ref sa-uflvector-set!
+    sa-ubytevector-ieee-single-native-ref sa-ubytevector-ieee-single-native-set!
+    sa-ubytevector-ieee-double-native-ref sa-ubytevector-ieee-double-native-set!))
 
 (define (bound? s)
   (or (guard (e (#t #f)) (eval s (interaction-environment)) #t)
@@ -237,11 +241,38 @@
   (check "sa-ufx<?" (sa-ufx<? 1 2) #t)
   (check "sa-ufx>=?" (sa-ufx>=? 2 2) #t)
   (check "sa-ufx=?" (sa-ufx=? 3 3) #t)
+  (check "sa-ufxand" (sa-ufxand 12 10) 8)
+  (check "sa-ufxxor" (sa-ufxxor 12 10) 6)
+  (check "sa-ufx*" (sa-ufx* 6 7) 42)
+  (check "sa-ufxior" (sa-ufxior 12 10) 14)
+  (check "sa-ufxsra" (sa-ufxsra 40 3) 5)
+  (check "sa-ufxsll" (sa-ufxsll 5 3) 40)
+  (check "sa-ustring-set!" (let ((s (make-string 2 #\a))) (sa-ustring-set! s 1 #\b) s) "ab")
   (check "sa-uvector-ref" (sa-uvector-ref (vector 1 2 3) 1) 2)
   (check "sa-uvector-set!" (let ((v (vector 1 2 3))) (sa-uvector-set! v 1 9) (vector-ref v 1)) 9)
+  (check "sa-ustring-ref" (sa-ustring-ref "abc" 1) #\b)
+  (check "sa-uflvector-set!/-ref" (let ((v (make-f64vector 3 0.))) (sa-uflvector-set! v 1 2.5) (sa-uflvector-ref v 1)) 2.5)
+  ;; native (little-endian) IEEE patterns: 1.5 is #x3fc00000 single, #x3ff8000000000000 double
+  (check "sa-ubytevector-ieee-single-native-set!"
+         (let ((bv (make-u8vector 6 0))) (sa-ubytevector-ieee-single-native-set! bv 2 1.5) bv)
+         (u8vector 0 0 0 0 #xc0 #x3f))
+  (check "sa-ubytevector-ieee-single-native-ref"
+         (sa-ubytevector-ieee-single-native-ref (u8vector 9 0 0 #xc0 #x3f) 1) 1.5)
+  (check "sa-ubytevector-ieee-double-native-set!/-ref round-trip"
+         (let ((bv (make-u8vector 8 0))) (sa-ubytevector-ieee-double-native-set! bv 0 -0.1)
+           (list (u8vector-ref bv 7) (sa-ubytevector-ieee-double-native-ref bv 0)))
+         (list #xbf -0.1))
   (check "sa-vector-copy-range! (R7RS shape)"
          (let ((to (make-vector 5 0))) (sa-vector-copy-range! to 1 (vector 7 8 9) 1 3) to)
          (vector 0 8 9 0 0))
+  ;; the string twin is the subs fast path (converters.ss, shared with this
+  ;; host); the raw string-copy! it replaced has the OPPOSITE argument order
+  ;; here, so a wrong adapter reads back "hello" untouched and a blank span.
+  (check "sa-string-copy-range! (R7RS shape)"
+         (let ((from (string-copy "hello world")) (to (make-string 5 #\-)))
+           (sa-string-copy-range! to 0 from 6 11)
+           (list to from))
+         (list "world" "hello world"))
   (check "bitwise-arithmetic-shift-left (natives-num.ss spelling)" (bitwise-arithmetic-shift-left 1 40) 1099511627776)
   (check "bitwise-arithmetic-shift-right floor on negative" (bitwise-arithmetic-shift-right -7 1) -4))
 
@@ -388,7 +419,19 @@
   (check "sa-introspect-enabled? fixed #f" (sa-introspect-enabled?) #f)
   (check "sa-continuation-frames -> '()" (sa-continuation-frames #f) '())
   (check "sa-procedure-info -> #f" (sa-procedure-info (lambda () 1)) #f)
-  (check "sa-stats zero vector" (sa-stats) #(0 0 0 0 0 0))
+  (check "sa-stats zero vector" (sa-stats) #(0 0 0 0 0 0 0))
+  (check "sa-profile-instrument! refuses on" (sa-profile-instrument! #t) #f)
+  (check "sa-profile-instrument! off succeeds" (sa-profile-instrument! #f) #t)
+  (check "sa-profile-instrumenting? fixed #f" (sa-profile-instrumenting?) #f)
+  (check "sa-profile-compile calls its thunk" (sa-profile-compile (lambda () 7)) 7)
+  (check "sa-profile-counts -> '()" (sa-profile-counts) '())
+  (check "sa-profile-release! -> '()" (sa-profile-release!) '())
+  (check "sa-block-profile-dump! -> 0" (sa-block-profile-dump! "/nonexistent/p.jpd" "release") 0)
+  (check "sa-block-profile-load-unit! -> #f" (sa-block-profile-load-unit! '() "x.ss") #f)
+  (check "sa-stack-walk -> #f" (sa-stack-walk #f 1 (lambda (c o f) #t)) #f)
+  (check "sa-frame-source-pair -> #f" (sa-frame-source-pair #f) #f)
+  (check "sa-code-name -> #f" (sa-code-name #f) #f)
+  (check "sa-thread-cpu-nanos -> 0" (sa-thread-cpu-nanos) 0)
   (check "sa-baked-global -> #f always" (sa-baked-global 'jolt-baked-version-early) #f)
   (check "sa-gc-collect no-ops" (sa-gc-collect) #f)
   (check "sa-gc-max-generation 0" (sa-gc-max-generation) 0)

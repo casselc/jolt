@@ -41,6 +41,13 @@
   (inexact->exact (floor (* 1000 (time->seconds (current-time))))))
 (def-var! "clojure.core" "current-time-ms" gambit-epoch-ms)
 
+;; The monotonic nanosecond clock `time` expands to (System/nanoTime on the
+;; JVM; host-static-methods.ss on Chez). real-time is Gambit's monotonic clock
+;; in float seconds. Unbound, the macro's clojure.core/current-time-ns call
+;; read as a static member access and (time 1) died on jolt.host/static-member.
+(def-var! "clojure.core" "current-time-ns"
+  (lambda () (inexact->exact (floor (* 1e9 (real-time))))))
+
 (def-var! "clojure.core" "flush"
   (lambda args (force-output) jolt-nil))
 
@@ -48,6 +55,17 @@
   (lambda args
     (let ((l (read-line)))
       (if (eof-object? l) jolt-nil l))))
+
+;; One character, or nil at end of input: what has arrived, as a .read of *in*
+;; wants it (the Chez seam takes every character already there).
+(def-var! "clojure.core" "__stdin-read-chunk"
+  (lambda args
+    (let ((c (read-char)))
+      (if (eof-object? c) jolt-nil (string c)))))
+
+(def-var! "clojure.core" "__stdin-ready?"
+  ;; char-ready? is #t at end of input; the JVM's ready is false there.
+  (lambda args (and (char-ready?) (not (eof-object? (peek-char))))))
 
 ;; ---- file IO: real on gsi ---------------------------------------------------
 ;; These work wherever the host has a filesystem. Under the js target the open
@@ -83,38 +101,123 @@
           (jolt-host-throwable "java.lang.IllegalArgumentException"
             "spit on the gambit target takes a path string")))))
 
+;; file-seq's seams (clojure/core/21-coll.clj): a path string names a file; a
+;; directory answers its entries as paths. No java.io.File value exists here, so
+;; __file? is "is this a path string" and every walk starts from one.
+(def-var! "clojure.core" "__file?" (lambda (x) (if (string? x) #t jolt-nil)))
+(def-var! "clojure.core" "__dir?"
+  (lambda (p) (if (and (string? p) (jolt-path-directory? p)) #t jolt-nil)))
+(def-var! "clojure.core" "__list-dir"
+  (lambda (p) (list->cseq (jolt-path-entries p))))
+
+;; with-open's close seam (io.ss jolt-close on Chez), minus the arms for host
+;; readers that cannot exist here: a deftype/reify with a close method closes
+;; through it, a library's tagged-table stream through its registered .close,
+;; a map-like value through its :close fn; nil is a no-op.
+(def-var! "clojure.core" "__close"
+  (lambda (x)
+    (cond
+      ((jolt-nil? x) jolt-nil)
+      ((htable? x) (guard (e (#t jolt-nil)) (record-method-dispatch x "close" jolt-nil)) jolt-nil)
+      ((iface-method x "close" #f)
+       (record-method-dispatch x "close" jolt-nil) jolt-nil)
+      (else
+       (let ((closef (jolt-get x (keyword #f "close") jolt-nil)))
+         (if (and (not (jolt-nil? closef)) (procedure? closef))
+             (begin (jolt-invoke closef) jolt-nil)
+             (throw-jvm (quote IllegalArgumentException) "with-open: no .close method on value")))))))
+
 ;; ---- library shim hooks: real ----------------------------------------------
 ;; The underlying arm registries are all present in the portable runtime, so a
 ;; library that models its own host values works here unchanged.
+;;
+;; The seam fns run inside the host's =/hash/str of any value, so a tail call in
+;; one must not leave its site pair in the slot after it returns (Chez's
+;; host-static-classes.ss seam-invoke1/2, which this mirrors). This boot never
+;; enables tracing and renders no frames, so nothing stores or reads a pair
+;; today; the restore keeps the two hosts alike if that changes.
+(define (seam-invoke1 f x)
+  (let* ((s (virtual-register jolt-vreg-site)) (r (jolt-invoke f x)))
+    (set-virtual-register! jolt-vreg-site s)
+    r))
+(define (seam-invoke2 f a b)
+  (let* ((s (virtual-register jolt-vreg-site)) (r (jolt-invoke f a b)))
+    (set-virtual-register! jolt-vreg-site s)
+    r))
 
 (def-var! "clojure.core" "__register-eq!"
   (lambda (pred handler)
-    (register-eq-arm! (lambda (a b) (jolt-truthy? (jolt-invoke pred a b)))
-                      (lambda (a b) (jolt-truthy? (jolt-invoke handler a b))))
+    (register-eq-arm! (lambda (a b) (jolt-truthy? (seam-invoke2 pred a b)))
+                      (lambda (a b) (jolt-truthy? (seam-invoke2 handler a b))))
     jolt-nil))
 
 (def-var! "clojure.core" "__register-hash!"
   (lambda (pred handler)
-    (register-hash-arm! (lambda (x) (jolt-truthy? (jolt-invoke pred x)))
-                        (lambda (x) (jolt-invoke handler x)))
+    (register-hash-arm! (lambda (x) (jolt-truthy? (seam-invoke1 pred x)))
+                        (lambda (x) (seam-invoke1 handler x)))
     jolt-nil))
 
 (def-var! "clojure.core" "__register-str!"
   (lambda (pred render)
-    (register-str-render! (lambda (x) (jolt-truthy? (jolt-invoke pred x)))
-                          (lambda (x) (jolt-invoke render x)))
+    (register-str-render! (lambda (x) (jolt-truthy? (seam-invoke1 pred x)))
+                          (lambda (x) (seam-invoke1 render x)))
     jolt-nil))
 
 (def-var! "clojure.core" "__register-pr!"
   (lambda (pred render)
-    (register-pr-arm! (lambda (x) (jolt-truthy? (jolt-invoke pred x)))
-                      (lambda (x) (jolt-invoke render x)))
+    (register-pr-arm! (lambda (x) (jolt-truthy? (seam-invoke1 pred x)))
+                      (lambda (x) (seam-invoke1 render x)))
     jolt-nil))
 
+(def-var! "clojure.core" "__register-compare!"
+  (lambda (pred handler)
+    (register-compare-arm! (lambda (a b) (jolt-truthy? (seam-invoke2 pred a b)))
+                           (lambda (a b) (seam-invoke2 handler a b)))
+    jolt-nil))
+
+;; (class x)/(type x) and protocol dispatch for a library's own values, the same
+;; contract as Chez's host-static-classes.ss: class-fn names the class, tags-fn
+;; lists the class/interface names value-host-tags feeds protocol dispatch.
+(define jt-user-value-tags-arms '())
+(let ((prev value-host-tags))
+  (set! value-host-tags
+    (lambda (obj)
+      (let loop ((as jt-user-value-tags-arms))
+        (cond ((null? as) (prev obj))
+              (((caar as) obj) ((cdar as) obj))
+              (else (loop (cdr as))))))))
+(define (jt-jolt-strs->list v)
+  (let loop ((s (jolt-seq v)) (acc '()))
+    (if (jolt-nil? s) (reverse acc) (loop (jolt-seq (jolt-rest s)) (cons (jolt-first s) acc)))))
+(def-var! "clojure.core" "__register-class!"
+  (lambda (pred class-fn tags-fn)
+    (let ((p (lambda (x) (jolt-truthy? (seam-invoke1 pred x)))))
+      (register-class-arm-checked! p (lambda (x) (seam-invoke1 class-fn x)))
+      (set! jt-user-value-tags-arms
+            (append jt-user-value-tags-arms
+                    (list (cons p (lambda (x) (jt-jolt-strs->list (seam-invoke1 tags-fn x))))))))
+    jolt-nil))
+
+;; The library seam for instance?, the same contract as Chez's
+;; (host-static-classes.ss, excluded here): each fn answers nil to pass, so ONE
+;; arm asks them in order and passes when none decides. Registering each as its
+;; own arm answering (jolt-truthy? …) turned a pass into a definitive false —
+;; the first library to register one shadowed every arm after it — and made the
+;; library's answer look like a builtin one to instance-check's verdict memo,
+;; which must never cache what library code says (records-interop.ss, which also
+;; holds user-instance-checks so it is bound before the seed prelude loads).
+(register-instance-check-user-arm!
+  (lambda (type-sym val)
+    (let ((tname (symbol-t-name type-sym)))
+      (let loop ((fs user-instance-checks))
+        (if (null? fs)
+            'pass
+            (let ((r (seam-invoke2 (car fs) tname val)))
+              (if (jolt-nil? r) (loop (cdr fs)) (if (jolt-truthy? r) #t #f))))))))
 (def-var! "clojure.core" "__register-instance-check!"
   (lambda (f)
-    (register-instance-check-arm!
-      (lambda (cls val) (jolt-truthy? (jolt-invoke f cls val))))
+    (set! user-instance-checks (append user-instance-checks (list f)))
+    (set! instance-arms-epoch (fx+ instance-arms-epoch 1))
     jolt-nil))
 
 ;; The class-methods half of the same seam. The table is write-only on this boot
@@ -124,6 +227,22 @@
 (def-var! "clojure.core" "__register-class-methods!"
   (lambda (tag members)
     (register-class-methods! tag members)
+    jolt-nil))
+
+;; The ctor and statics halves (host-static-classes.ss on Chez), into the same
+;; registries host-new and host-static-call read here. jolt/time/*.clj and
+;; jolt.socket call them at the top level. There is no library-provider registry
+;; on this boot, so a registration simply lands, as Chez's does when no provider
+;; has claimed the class.
+(def-var! "clojure.core" "__register-class-ctor!"
+  (lambda (name proc) (register-class-ctor! name proc) jolt-nil))
+(def-var! "clojure.core" "__register-class-statics!"
+  (lambda (name members)
+    (register-class-statics! name
+      (let loop ((s (jolt-seq members)) (acc '()))
+        (if (jolt-nil? s) acc
+            (let ((e (jolt-first s)))
+              (loop (jolt-seq (jolt-rest s)) (cons (cons (jolt-nth e 0) (jolt-nth e 1)) acc))))))
     jolt-nil))
 
 ;; ---- queries answer, they do not raise -------------------------------------
@@ -194,47 +313,95 @@
 (register-str-render! gambit-host-error? gambit-error-tostring)
 (register-pr-arm! gambit-host-error? gambit-error-tostring)
 
-;; ---- host objects cannot exist here ----------------------------------------
-;; The jhost record (java/host-static.ss) and the reader/stream shims built on
-;; it live in the java/ tree this target does not boot, so no value here can BE
-;; one. Answering #f makes every branch guarded by these predicates dead code —
-;; which is why the accessors behind them need no stand-in, since Scheme resolves
-;; a global only when it is actually reached. printing.ss consults jhost? on the
-;; way to a writer, which is what made `(time 1)` die on an unbound name.
-
-;; The reader/stream shims genuinely do not exist here, so nothing is one.
+;; ---- host objects that cannot exist here ------------------------------------
+;; The reader/stream shims built on the jhost record live in the java/ tree this
+;; target does not boot, so no value here can BE one. Answering #f makes every
+;; branch guarded by these predicates dead code — which is why the accessors
+;; behind them need no stand-in, since Scheme resolves a global only when it is
+;; actually reached. printing.ss consults jhost? on the way to a writer, which
+;; is what made `(time 1)` die on an unbound name. (The jhost record itself and
+;; the interop registries are host-statics.ss, which loads before the prelude:
+;; its own (import …) forms intern class tokens through class-model.ss.)
 (define (reader-jhost? x) #f)
-(define (jhost-seqable-shim? x) #f)
+;; jhost-seqable-shim? is java/jutil-colls.ss's, which this boot includes.
+;; No array can be built here (every constructor is degraded below), so nothing
+;; is one; the host callables are multimethods, since no promise exists either.
+(def-var! "jolt.host" "array-value?" (lambda (x) jolt-nil))
+;; concurrency.ss is not in this boot, so there are no agent threads to mark
+(def-var! "jolt.host" "agent-threads-daemon!" (lambda () jolt-nil))
+(def-var! "jolt.host" "callable-host?"
+  (lambda (x) (if (jolt-multifn? x) #t jolt-nil)))
+;; jolt.profile's host surface. Chez defines it in source-registry.ss, which
+;; this boot leaves out; here it is the profile tier's degradation, so
+;; instrument! throws {:host :unsupported} rather than naming an unbound var.
+(def-var! "jolt.host" "profile-instrument!"
+  (lambda (on?) (sa-profile-instrument! (jolt-truthy? on?))))
+(def-var! "jolt.host" "profile-instrumenting?" (lambda () (sa-profile-instrumenting?)))
+;; the counters never turn on here (sa-profile-instrument! refuses)
+(def-var! "jolt.host" "profile-instrument-mode" (lambda () jolt-nil))
+;; jolt.debug: Gambit has no inspector frames to read, so a throwable has no
+;; frames here, and a break handler is never called (the body just runs).
+(def-var! "jolt.host" "debug-frames" (lambda (t) (jolt-vector)))
+(def-var! "jolt.host" "debug-call-with-break" (lambda (handler thunk) (jolt-invoke thunk)))
+(def-var! "jolt.host" "profile-clear!" (lambda () (sa-profile-clear!) jolt-nil))
+(def-var! "jolt.host" "profile-sites" (lambda () (jolt-vector)))
+(def-var! "jolt.host" "profile-retired" (lambda () (jolt-vector)))
+(def-var! "jolt.host" "profile-defs" (lambda (files) (jolt-vector)))
+(def-var! "jolt.host" "profile-stats"
+  (lambda () (apply jolt-vector (vector->list (sa-stats)))))
+;; The sampler's half (sampler.ss on Chez, also left out): no timer to drive
+;; it, so sample! throws {:host :unsupported} and there is nothing to read.
+(def-var! "jolt.host" "sample-start!" (lambda (interval depth) #f))
+(def-var! "jolt.host" "sample-stop!" (lambda () jolt-nil))
+(def-var! "jolt.host" "sampling?" (lambda () #f))
+(def-var! "jolt.host" "sample-read" (lambda () (jolt-vector 0 (jolt-vector))))
+;; Per-object identity for the back end's constant pool (rt.ss on Chez).
+(def-var! "jolt.host" "identity-hash" (lambda (x) (jolt-identity-hasheq x)))
 
-;; jhost itself, on the other hand, is the generic carrier for a host value, and
-;; the class model needs it: (class x) returns a Class OBJECT, which on Chez is a
-;; jhost tagged "class" (java/host-static-classes.ss). Without it (class e) died
-;; on an unbound make-class-obj. Same record shape as Chez's, so the booted
-;; class/printing code reads it unchanged.
-(define-record-type jhost
-  (fields tag (mutable state))
-  (nongenerative gambit-jhost-v1))
+;; ---- the streams and reader tables the printer and reader consult ----------
+;; *out* / *err* hold the same default port-writer jhosts Chez binds
+;; (host-static-classes.ss): the printer's jolt-write (printing.ss) treats that
+;; exact value as "the fast port path" and only a REBOUND writer goes through
+;; a write method. clojure.pprint (seed-embedded) reads *out* directly, so the
+;; cells must be bound, not merely interned by the first read.
+(def-dynvar! "clojure.core" "*out*" (make-jhost "port-writer" (vector 'out)))
+(def-dynvar! "clojure.core" "*err*" (make-jhost "port-writer" (vector 'err)))
+;; The reader consults *data-readers* like default-data-readers; empty is the
+;; truth here (inst-time.ss binds the same default on Chez).
+(def-dynvar! "clojure.core" "*data-readers*" empty-pmap)
 
-(define (make-class-obj name) (make-jhost "class" (vector name)))
-(define (jclass? x) (and (jhost? x) (string=? (jhost-tag x) "class")))
-(define (jclass-name x) (vector-ref (jhost-state x) 0))
-
-;; Class tokens intern per name so identity, = and defmethod keys are stable.
-(define jolt-class-for-tbl (make-hashtable string-hash string=?))
-(define (jolt-class-for name)
-  (or (hashtable-ref jolt-class-for-tbl name #f)
-      (let ((obj (make-class-obj name)))
-        (hashtable-set! jolt-class-for-tbl name obj)
-        obj)))
-(register-str-render! jclass? (lambda (x) (string-append "class " (jclass-name x))))
-(register-pr-arm! jclass? jclass-name)
-(register-eq-arm! (lambda (a b) (and (jclass? a) (jclass? b)))
-                  (lambda (a b) (string=? (jclass-name a) (jclass-name b))))
+;; ---- the image seams the analyzer asks ---------------------------------------
+;; embed-plan is how a macro's live value gets rebuilt as code (analyzer.clj
+;; embedded-value). state-image.ss answers with the image writer's verdict; this
+;; target has no fn-form registry (rt-core's image-register-fn-form! is a no-op),
+;; so the only rebuildable value is one some var roots — {:kind :var} from the
+;; proc-name table — and everything else is honestly nil: the analyzer then
+;; reports "cannot be rebuilt as code" instead of dying on an unbound var.
+(def-var! "jolt.host" "embed-plan"
+  (lambda (x)
+    (let ((p (and (procedure? x) (proc-name-of x))))
+      (if p
+          (jolt-hash-map (keyword #f "kind") (keyword #f "var")
+                         (keyword #f "ns") (car p)
+                         (keyword #f "name") (cdr p))
+          jolt-nil))))
 
 ;; ---- absent capabilities ---------------------------------------------------
+;; The interop entry points (host-new, host-static-call / -ref, static-member)
+;; and the shims behind them are host-statics.ss.
+(degrade-core-vars! '("make-proxy") "there are no JVM class shims on this target")
+;; the proxy macro's entry point (it passes the form's ns, for the class name)
+(def-var! "jolt.host" "make-proxy-in"
+  (gambit-unsupported-fn "make-proxy-in" "there are no JVM class shims on this target"))
+;; The fn-form registry (fn-form-registry.ss) is the image's; the back end asks
+;; it inside a try and falls back to constructing the form.
+(def-var! "jolt.host" "fn-form-parse"
+  (gambit-unsupported-fn "fn-form-parse" "there is no fn-form registry on this target"))
 
-(degrade-core-vars! '("host-new" "host-static-call" "host-static-ref" "make-proxy")
-                    "there are no JVM class shims on this target")
+(degrade-core-vars! '("aclone" "into-array" "to-array" "make-array" "object-array" "int-array"
+                      "long-array" "double-array" "float-array" "boolean-array"
+                      "byte-array" "char-array" "short-array")
+                    "arrays are not wired up on this target (java/natives-array.ss)")
 
 (degrade-core-vars! '("future-call" "future-cancel" "send-via" "agent-errors"
                       "clear-agent-errors" "await-for" "error-handler" "error-mode"

@@ -45,11 +45,25 @@
 ;; a ^V param hint types the param with no inferable caller (open-world / cross-fn:
 ;; the receiver isn't a ctor return). This is the record-ctor-key path — without it
 ;; the hint is dead and the reads fall back to generic jolt-get + boxed arithmetic.
+;; The hint is a declaration, though: (hyp {:x 3 :y 4}) is 25 on the JVM. So the
+;; body runs under a test of v's record type (guard-declared-records); the proven
+;; branch keeps the direct reads and the unboxed arithmetic, and any other value
+;; takes the generic lookup.
 (define hinted (anode "(def hyp (fn [^V v] (+ (* (:x v) (:x v)) (* (:y v) (:y v)))))"))
 (define hint-emit (emit (run-passes hinted (make-analyze-ctx "user") U)))
+;; a record carried through a loop: every recur passes a fresh V, so the loop
+;; var is a V and its ^double fields read bare and unbox, with no hint
+(define looped (anode "(def lv (fn [n] (loop [i 0 b (->V 1.0 2.0)] (if (< i n) (recur (inc i) (->V (+ (:x b) 0.5) (* (:y b) 0.9))) (+ (:x b) (:y b))))))"))
+(define looped-emit (emit (run-passes looped (make-analyze-ctx "user") U)))
+(gate-check "loop-carried record: direct field reads" (gate-sub? looped-emit "jrec2-f0") #t)
+(gate-check "loop-carried record: unboxed arithmetic" (gate-sub? looped-emit "fl+") #t)
+(gate-check "loop-carried record: no generic lookup"
+            (or (gate-sub? looped-emit "jolt-get") (gate-sub? looped-emit "jolt-kw-get-site")) #f)
 (gate-check "^V param hint direct-accesses field reads" (gate-sub? hint-emit "jrec2-f0") #t)
 (gate-check "^V param hint unboxes arithmetic" (gate-sub? hint-emit "fl*") #t)
-(gate-check "^V param hint leaves no generic jolt-get" (gate-sub? hint-emit "jolt-get") #f)
+(gate-check "...under a test of the param's record type" (gate-sub? hint-emit "(eq? (jrec-desc") #t)
+(gate-check "...with the generic lookup for any other value"
+            (or (gate-sub? hint-emit "jolt-get") (gate-sub? hint-emit "jolt-kw-get-site")) #t)
 
 ;; an UNTAGGED field whose every ctor site passes a flonum now unboxes too —
 ;; whole-program field-type inference (run-fieldjoin) derives :double from the ctor

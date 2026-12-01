@@ -6,15 +6,42 @@
 ;; to see a jolt-array (backed by a Chez vector). Loaded after host-table.ss (ref-put!),
 ;; transients.ss, seq.ss (the dispatchers it chains).
 
-(define-record-type jolt-array (fields (mutable vec) kind) (nongenerative jolt-array-v1))
+(define-record-type (jolt-array %make-jolt-array jolt-array?)
+  (fields (mutable vec) kind) (nongenerative jolt-array-v1))
+;; Every array is built here, so this is where a large long or double backing is
+;; pinned (na-pin-large!). The size test is inline rather than a record protocol
+;; or a call: either made building a small array ~15% dearer.
+(define (make-jolt-array vec kind)
+  (let ((a (%make-jolt-array vec kind)))
+    (when (if (fxvector? vec)
+              (fx>=? (fxvector-length vec) 8192)
+              (and (flvector? vec) (fx>=? (flvector-length vec) 8192)))
+      (na-pin-large! a vec))
+    a))
 
-;; JVM array class name per element kind ((class (int-array 3)) -> "[I", like the
-;; JVM's Class.getName for arrays). Object arrays use the descriptor form.
-(define (na-array-class-name arr)
-  (case (jolt-array-kind arr)
-    ((int) "[I") ((long) "[J") ((short) "[S") ((double) "[D")
-    ((float) "[F") ((boolean) "[Z") ((byte) "[B") ((char) "[C")
-    (else "[Ljava.lang.Object;")))
+;; An array's kind is one of the eight primitive symbols, 'object for an
+;; Object[], or — for any other reference array — its COMPONENT class's JVM name
+;; as a string: "java.lang.String" for a String[], "[I" for an int[][] (whose
+;; elements are int[]s). The kind field always held a symbol, so a string there
+;; changes no layout; every reader below takes a non-primitive kind to be a
+;; reference array, which is what a typed reference array is on the JVM.
+(define na-prim-kinds '(int long short double float boolean byte char))
+(define (na-ref-kind? k) (not (memq k na-prim-kinds)))
+;; A String[]'s kind. The constructors hand out this one string (na-name-kind is
+;; seeded with it, na-head-kind answers it), so the store check's common case is
+;; an eq?; a kind spelled elsewhere still matches by string=?.
+(define na-string-kind "java.lang.String")
+
+;; na-kind-class-name (the JVM array class name for a kind) is protocols.ss's,
+;; which the class tags of an array need on every host.
+(define (na-array-class-name arr) (na-kind-class-name (jolt-array-kind arr)))
+
+;; An array has no toString of its own, so str is Object.toString: the class name
+;; and the identity hash ("[J@1b6d3586"). With no str arm it fell through to the
+;; printer and came back as the whole #object[...] form.
+(register-str-render! jolt-array?
+  (lambda (a) (string-append (na-array-class-name a) "@" (jolt-identity-hex a))))
+
 
 ;; …and the matching seq flavor. The JVM gives an array's seq its own class per
 ;; element type (ArraySeq$ArraySeq_int for an int[], plain ArraySeq for an
@@ -37,10 +64,32 @@
 (define na-prim-type-kinds
   '(("int" . int) ("long" . long) ("short" . short) ("double" . double)
     ("float" . float) ("boolean" . boolean) ("byte" . byte) ("char" . char)))
+;; A reference type is its component class name (see na-kind-class-name), taken
+;; through the interner so a simple name and a deftype's registered spelling land
+;; on the one JVM name its values report; Object is the plain 'object kind.
 (define (na-type-kind t)
-  (let* ((n (cond ((string? t) t) ((jclass? t) (jclass-name t)) (else #f)))
-         (hit (and n (assoc n na-prim-type-kinds))))
-    (if hit (cdr hit) 'object)))
+  (cond ((string? t) (if (assoc t na-prim-type-kinds) (na-name-kind t) (na-name-kind (jclass-name (jolt-class-for t)))))
+        ((jclass? t) (na-name-kind (jclass-name t)))
+        (else 'object)))
+;; A class NAME's array kind. The JVM spelling is jch-munge-segments of the name,
+;; a pure function of the string, so each name's answer is computed once: every
+;; into-array / make-array asks, and the munge walk cost them 2x. Reads are the
+;; bare hashtable-ref; only a first-ever name takes the lock to publish.
+(define na-name-kind-tbl (make-hashtable string-hash string=?))
+(define na-name-kind-mu (make-mutex))
+(hashtable-set! na-name-kind-tbl na-string-kind na-string-kind)
+(define (na-name-kind n)
+  (or (hashtable-ref na-name-kind-tbl n #f)
+      (let* ((hit (assoc n na-prim-type-kinds))
+             (k (if hit
+                    (cdr hit)
+                    (let ((jvm (jch-munge-segments n)))
+                      (if (or (string=? jvm "java.lang.Object") (string=? jvm "Object")) 'object jvm)))))
+        (jolt-with-mutex na-name-kind-mu (hashtable-set! na-name-kind-tbl n k))
+        k)))
+;; The kind of an array whose elements are arrays of KIND — make-array's outer
+;; dimensions, and (class (make-array String 1 1)) is String[][].
+(define (na-array-of-kind k) (na-kind-class-name k))
 ;; The JVM's zero for an element kind: an int/long/short/byte array reads 0 (not
 ;; 0.0), a double/float 0.0, a boolean false, a char NUL, a reference array nil.
 (define (na-zero-of kind)
@@ -51,7 +100,58 @@
     ((char) #\nul)
     (else jolt-nil)))
 
-(define (na-idx i) (if (and (number? i) (not (exact? i))) (exact (floor i)) (jolt-need-num i)))
+;; An index that is not a fixnum, as RT.intCast's longCast reads it: a double
+;; truncates, NaN is 0 ((long) NaN), and one past the long range is the
+;; IllegalArgumentException "Value out of range for long: 1.0E19"; a ratio
+;; truncates. What is left past the int range is the caller's to refuse
+;; (index-int-check!, on its out-of-bounds branch). (aget a ##NaN) raised Chez's
+;; exact error and (aget a 1/2) the backing's own range condition.
+(define (na-idx i)
+  (cond ((fixnum? i) i)
+        ((flonum? i)
+         (cond ((not (fl= i i)) 0)
+               ((or (fl> i 9.223372036854775807e18) (fl< i -9.223372036854775808e18))
+                (index-int-check! i))
+               (else (exact (fltruncate i)))))
+        ((and (number? i) (exact? i) (not (integer? i))) (truncate i))
+        ((and (number? i) (not (exact? i))) (exact (truncate i)))
+        (else (jolt-need-num i))))
+;; A constructor's size, (double-array n) and its siblings: Numbers.T_array
+;; reads it with Number.intValue, which keeps the low 32 bits of an integer and
+;; saturates a double, so (double-array 4294967296) is empty and
+;; (double-array Long/MAX_VALUE) is NegativeArraySizeException -1 on the JVM.
+;; jolt took the whole value and tried to allocate it (an OutOfMemoryError, or
+;; make-flvector's own error past its length limit).
+(define (na-size n) (or (num-key-index n) (na-idx n)))
+
+;; The character a value denotes when it is STORED into a char array, or #f when
+;; no character does — the test that decides whether a char array can keep its
+;; string backing. A character is itself; an integer is the char it denotes,
+;; which is aset-char's own rule on the JVM ((aset-char chars 0 65) puts \A
+;; there). Reference Clojure's generic (aset chars 0 65) is an
+;; IllegalArgumentException rather than that store, and (char-array [65]) a
+;; ClassCastException; jolt accepts both as the character, here as it already
+;; did in the char-array constructor, and this keeps the two spellings agreeing.
+;;
+;; A LONE SURROGATE (#xD800-#xDFFF) answers #f, and that is the one real gap
+;; between the two representations. A JVM char is a UTF-16 CODE UNIT, so half a
+;; surrogate pair is a legal char[] element; a Chez string holds Unicode SCALAR
+;; values and integer->char refuses exactly that range. So an array that is
+;; handed one falls back to a boxed vector (ja-promote-chars!) and goes on
+;; holding the raw integer, which is what it did before char arrays had a string
+;; backing. Nothing regresses — that case simply does not get the fast backing.
+(define (na-char-scalar? n)
+  (and (fixnum? n) (fx<=? 0 n #x10FFFF) (not (fx<=? #xD800 n #xDFFF))))
+(define (na-char-of v)
+  (cond ((char? v) v)
+        ((na-char-scalar? v) (integer->char v))
+        ;; a non-fixnum real truncates toward zero first, which is what the char
+        ;; array constructor has always done with one ((char-array [65.0]) is
+        ;; (\A)); a bignum or an out-of-range value answers #f and boxes.
+        ((and (number? v) (real? v))
+         (let ((n (guard (e (#t #f)) (exact (truncate v)))))
+           (and (na-char-scalar? n) (integer->char n))))
+        (else #f)))
 
 ;; --- backings ---------------------------------------------------------------
 ;; An element kind picks the Chez vector type that holds its elements UNBOXED:
@@ -100,26 +200,47 @@
     ((_ b) (let ((v b))
              (cond ((fxvector? v) (fxvector-length v))
                    ((vector? v) (vector-length v))
+                   ((string? v) (string-length v))
                    ((bytevector? v) (bytevector-length v))
                    (else (flvector-length v)))))))
 (define (ja-len a) (ja-backing-len (jolt-array-vec a)))
-;; alength in call position (op registry): the count of any array-like, but nil
-;; is the NullPointerException the JVM raises rather than 0.
-;; The message names what was read, as the reference's helpful NPE does
-;; ("Cannot read the array length because \"xs\" is null"). An empty one reported
-;; as "Unhandled exception (NullPointerException): " and stopped. Note that an
-;; empty message is CORRECT for the NoSuchElementException sites elsewhere — the
-;; JVM's is genuinely null there — so this is not a blanket rule.
+;; alength in call position (op registry): an array's length. nil is 0, as
+;; (count nil) is: array reads pun nil like collection reads (aget nil is nil,
+;; aclone nil is nil). The JVM raises NullPointerException; a :permissive
+;; divergence in known-divergences.edn. A write (aset) on nil still raises.
+;; Anything else that is not an array (a vector, string, map, list) is the
+;; IllegalArgumentException the JVM's reflective RT.alength call raises. It used
+;; to answer jolt-count, so code relying on alength to reject a non-array got a
+;; plausible number instead (#1677). Every jolt array is a jolt-array record.
 (define (jolt-alength a)
-  (if (jolt-nil? a)
-      (throw-jvm 'NullPointerException "Cannot read the array length because the array is null")
-      (jolt-count a)))
+  (cond ((jolt-array? a) (ja-len a))
+        ((jolt-nil? a) 0)
+        (else (throw-jvm 'IllegalArgumentException
+                         "No matching method alength found taking 1 args"))))
+;; A reference array of component class cls (a JVM name string) over the
+;; elements of xs, a Scheme list or any seqable. The interop methods the JVM
+;; answers with a typed array (getStackTrace, File.list, Class.getInterfaces...)
+;; return one, so alength and .isArray see an array there as they do on the JVM.
+;; host/gambit/rt-core.ss has its own, a vector: that host has no arrays.
+(define (jolt-ref-array xs cls)
+  (make-jolt-array (list->vector (if (list? xs) xs (seq->list xs))) cls))
+;; (alength a) on a hinted array (the numeric pass's :v-alength). A hint is a
+;; contract (the :type-hint-model divergence), so nil here does not pun as the
+;; unhinted jolt-alength does: it is the JVM's NullPointerException, as every
+;; other read through an array hint is (the ^doubles param binding, jolt-vaget).
+;; A lying non-array hint keeps jolt-alength's IllegalArgumentException.
+(define (jolt-valength a)
+  (cond ((jolt-array? a) (ja-len a))
+        ((jolt-nil? a)
+         (throw-jvm 'NullPointerException "Cannot read the array length because the array is null"))
+        (else (jolt-alength a))))
 ;; An out-of-range index on the generic aget/aset path throws the typed JVM
 ;; exception with the JVM message. The proven ^doubles fast path (jolt-flaget/
 ;; jolt-flaset below) and the unboxed jolt-vaget/jolt-vaset skip this pre-check —
 ;; they rely on the backing primitive's own range check, and its condition
 ;; classifies at inspection time instead (host-faults.ss array-index-whos).
 (define (na-oob-throw i n)
+  (index-int-check! i)                  ; RT.intCast refuses it first (collections.ss)
   (jolt-throw (jolt-host-throwable "java.lang.ArrayIndexOutOfBoundsException"
                                    (format "Index ~a out of bounds for length ~a" i n))))
 ;; The bounds test takes the BACKING its caller already read: jolt-array-vec is a
@@ -135,12 +256,17 @@
     ((_ b k) (let ((v b) (i k))
                (cond ((fxvector? v) (fxvector-ref v i))
                      ((vector? v) (vector-ref v i))
+                     ((string? v) (string-ref v i))
                      ((bytevector? v) (bytevector-s8-ref v i))
                      (else (flvector-ref v i)))))))
 (define (ja-ref a i)
   (let ((v (jolt-array-vec a)))
     (ja-check v i)
-    (ja-backing-ref v i)))
+    (let ((x (ja-backing-ref v i)))
+      (if (flonum? x) (na-fl-elem a x) x))))
+;; An element of a double or float array, as the array answers it: a float[]
+;; element is a java.lang.Float (a jfloat over the flonum the flvector holds).
+(define (na-fl-elem a x) (if (eq? (jolt-array-kind a) 'float) (make-jfloat x) x))
 ;; Widen an fxvector backing to a boxed vector, in place, and answer the new one.
 ;; THE one place an array's representation changes after construction: jolt's
 ;; integers promote to bignums past Chez's 2^60 fixnum ceiling (that is the whole
@@ -152,11 +278,35 @@
   (let* ((v (jolt-array-vec a)) (n (fxvector-length v)) (w (make-vector n 0)))
     (do ((i 0 (fx+ i 1))) ((fx=? i n)) (vector-set! w i (fxvector-ref v i)))
     (jolt-array-vec-set! a w)
+    ;; the fxvector is garbage now; a pin would hold it for the array's life
+    (when (na-large-backing? v) (sa-unpin-for-owner! a))
+    w))
+;; The char backing's counterpart to ja-promote!, and it exists for the same
+;; reason: a Chez string holds CHARACTERS, and jolt cannot stop a program from
+;; storing something else in a char[]. The JVM cannot either — (aset chars 0 65)
+;; compiles, because 65 is an int and int->char is a widening store — so this is
+;; not a corner the type system rules out. A char store keeps the string; anything
+;; else swaps in a boxed vector and the array behaves exactly as it did before
+;; char arrays got a string backing.
+;;
+;; An INTEGER is the common non-char store and is NOT promoted: it is the JVM's
+;; own char store, so it is narrowed to the character it denotes and the string
+;; backing is kept. Promotion is for values a char[] could never hold on the JVM
+;; at all (nil, a string, a record), which jolt tolerates rather than refuses.
+(define (ja-promote-chars! a)
+  (let* ((v (jolt-array-vec a)) (n (string-length v)) (w (make-vector n #\nul)))
+    (do ((i 0 (fx+ i 1))) ((fx=? i n)) (vector-set! w i (string-ref v i)))
+    (jolt-array-vec-set! a w)
     w))
 (define (ja-set! a i x)
   (let ((v (jolt-array-vec a)))
     (ja-check v i)
     (cond ((vector? v) (vector-set! v i x))
+          ((string? v)
+           (if (char? x)
+               (string-set! v i x)
+               (let ((c (na-char-of x)))
+                 (if c (string-set! v i c) (vector-set! (ja-promote-chars! a) i x)))))
           ((fxvector? v)
            (if (fixnum? x) (fxvector-set! v i x) (vector-set! (ja-promote! a) i x)))
           ;; -128..127, whatever magnitude the caller spelled: na-byte-of is the
@@ -165,7 +315,7 @@
           ;; na-byte-of's truncate/mask/fold is three operations to answer itself.
           ((bytevector? v)
            (bytevector-s8-set! v i (if (and (fixnum? x) (fx<=? -128 x 127)) x (na-byte-of x))))
-          (else (flvector-set! v i (if (flonum? x) x (exact->inexact x)))))))
+          (else (flvector-set! v i (if (flonum? x) x (jolt-double x)))))))
 ;; Element-wise equality over two arrays — java.util.Arrays/equals. Same backing
 ;; type on both sides is one `equal?` over the backing (a bytevector or fxvector
 ;; comparison is a block compare); a promoted array meeting an unpromoted one is
@@ -175,6 +325,7 @@
   (let ((va (jolt-array-vec a)) (vb (jolt-array-vec b)))
     (if (or (and (vector? va) (vector? vb))
             (and (fxvector? va) (fxvector? vb))
+            (and (string? va) (string? vb))
             (and (bytevector? va) (bytevector? vb))
             (and (flvector? va) (flvector? vb)))
         (equal? va vb)
@@ -188,37 +339,142 @@
   (let ((v (jolt-array-vec a)))
     (cond ((vector? v) (vector->list v))
           ((fxvector? v) (fxvector->list v))
+          ((string? v) (string->list v))
+          ((flvector? v) (let loop ((i (fx- (flvector-length v) 1)) (acc '()))
+                           (if (fx<? i 0) acc (loop (fx- i 1) (cons (na-fl-elem a (flvector-ref v i)) acc)))))
           (else (let loop ((i (fx- (ja-backing-len v) 1)) (acc '()))
                   (if (fx<? i 0) acc (loop (fx- i 1) (cons (ja-backing-ref v i) acc))))))))
+;; ---- char[] as characters ---------------------------------------------------
+;; A char[] is its CHARACTERS to every JVM overload that takes one — Writer.write,
+;; PrintStream.print, StringBuilder.append/insert, String.valueOf — where a
+;; rendering would put "#object[[C]" in the buffer. These are the one conversion
+;; all of those arms share (writer-piece in host-static-classes.ss, sb-piece in
+;; string-builder.ss, String/valueOf in host-static-methods.ss).
+;;
+;; A char array's backing IS a Chez string, so a region is one block copy of its
+;; bytes rather than a walk — which is what keeps (.append sb buf 0 65536) off
+;; the element-at-a-time path. The boxed-vector arm is the older promoted
+;; backing, where an element may be an int the JVM would widen to a char.
+;; char-array-arg? and char-array-chunk's bounds report (jvm-range-check) are
+;; string-builder.ss's, the shared file every target loads.
+(define (char-array-region x off cnt)
+  (let ((v (jolt-array-vec x)))
+    (cond
+      ((and (string? v) (fx=? off 0) (fx=? cnt (string-length v))) (string-copy v))
+      ((string? v)
+       (let ((out (make-string cnt)))
+         (sa-string-copy-range! out 0 v off (fx+ off cnt))
+         out))
+      ;; A boxed backing may hold surrogate units (a jsurr, or the raw int of
+      ;; one): a high unit and the low one after it are the astral character
+      ;; they spell, and a unit left unpaired is U+FFFD (values.ss).
+      (else
+       (let loop ((i 0) (acc '()))
+         (if (fx=? i cnt)
+             (list->string (reverse acc))
+             (let ((u (char-elem->unit (ja-ref x (fx+ off i)))))
+               (cond
+                 ((char? u) (loop (fx+ i 1) (cons u acc)))
+                 ((and (fx<? u #xDC00) (fx<? (fx+ i 1) cnt)
+                       (let ((v (char-elem->unit (ja-ref x (fx+ off i 1)))))
+                         (and (fixnum? v) (fx>=? v #xDC00) v)))
+                  => (lambda (lo) (loop (fx+ i 2) (cons (surrogates->char u lo) acc))))
+                 (else (loop (fx+ i 1) (cons jolt-replacement-char acc)))))))))))
+;; A char[] element as a char, or as the fixnum of the surrogate unit it is.
+(define (char-elem->unit c)
+  (cond ((char? c) c)
+        ((jsurr? c) (jsurr-unit c))
+        (else (let ((n (jnum->exact c)))
+                (if (and (fixnum? n) (fx>=? n #xD800) (fx<=? n #xDFFF)) n (integer->char n))))))
+(define (char-array->string x) (char-array-region x 0 (ja-len x)))
+(define (char-array-chunk x off cnt who)
+  (jvm-range-check who (ja-len x) off (+ off cnt))
+  (char-array-region x off cnt))
+;; A fresh byte backing of N bytes, all FILL. From 64KB up it is one the collector
+;; never copies (sa-make-large-bytevector): copied, a live 8MB byte array cost a
+;; full collection ~1ms instead of ~100us, depending only on where its segments
+;; landed (#1225). Below that a copy costs microseconds, and pinning small ones
+;; would only fragment the heap.
+(define na-large-bytes 65536)
+(define (na-new-bytes n fill)
+  ;; < not fx<?: a size past the fixnum range must reach make-bytevector's own error
+  (if (< n na-large-bytes)
+      (make-bytevector n fill)
+      (let ((bv (sa-make-large-bytevector n)))
+        (unless (fx=? fill 0) (bytevector-fill! bv fill))
+        bv)))
+;; A long, int or double array's backing (an fxvector or flvector) of 64KB and up
+;; is pinned to its array for the array's life (sa-pin-for-owner!), for the reason
+;; a byte array of that size is immobile: Chez has no immobile fxvector or flvector
+;; to allocate instead, and a mobile one in a mostly free chunk is copied at every
+;; full collection -- a 64KB fxvector in a bare Chez heap is, every time (#1227). A
+;; huge one (2MB up) is pinned by Chez itself only when it took fresh segments.
+;; Pinning instead of a bytevector backing keeps the typed-array hot paths on
+;; fxvector and flvector ops.
+;; 8192 elements is na-large-bytes of 8-byte slots, written out in make-jolt-array.
+(define (na-large-backing? v)
+  (or (and (fxvector? v) (fx>=? (fxvector-length v) 8192))
+      (and (flvector? v) (fx>=? (flvector-length v) 8192))))
+(define (na-pin-large! a v) (sa-pin-for-owner! a v))
+(define (na-bytes-copy bv)
+  (let ((n (bytevector-length bv)))
+    (if (fx<? n na-large-bytes)
+        (bytevector-copy bv)
+        (let ((r (sa-make-large-bytevector n)))
+          (bytevector-copy! bv 0 r 0 n)
+          r))))
 ;; A fresh backing holding the same elements — aclone's copy, and the one
 ;; java.util.Arrays hands its copyOf results.
 (define (ja-copy a)
   (let ((v (jolt-array-vec a)))
     (cond ((vector? v) (vector-copy v))
           ((fxvector? v) (fxvector-copy v))
-          ((bytevector? v) (bytevector-copy v))
+          ((string? v) (string-copy v))
+          ((bytevector? v) (na-bytes-copy v))
           (else (let* ((n (flvector-length v)) (r (make-flvector n 0.0)))
                   (do ((i 0 (fx+ i 1))) ((fx=? i n) r) (flvector-set! r i (flvector-ref v i))))))))
 ;; --- building a backing -----------------------------------------------------
 ;; An init value the kind's unboxed backing cannot hold — a bignum for an
 ;; fxvector, anything non-numeric — starts the array boxed rather than raising:
 ;; same rule as promotion, decided once at construction.
+;; A negative length is the JVM's NegativeArraySizeException with the length as
+;; its message, as (double-array -1) raises there, rather than the Chez
+;; constructor's "-1 is not a valid flvector length" surfacing as a
+;; ClassCastException.
+(define (na-check-length n)
+  (when (< n 0) (throw-jvm 'NegativeArraySizeException (number->string n))))
 (define (na-make-backing n kind init)
-  (let ((n (exact n)))
-    (cond ((na-fl-kind? kind) (make-flvector n (if (flonum? init) init (exact->inexact init))))
+  (let ((n (exact n)) (init (na-elem-of kind init)))
+    (na-check-length n)
+    (cond ((na-fl-kind? kind) (make-flvector n init))
           ((na-fx-kind? kind) (if (fixnum? init) (make-fxvector n init) (make-vector n init)))
-          ((eq? kind 'byte) (make-bytevector n (na-byte-of init)))
+          ((eq? kind 'byte) (na-new-bytes n (na-byte-of init)))
+          ;; A char array is a Chez STRING: the elements are characters and a
+          ;; string is the carrier that holds them unboxed, exactly as an
+          ;; fxvector holds an int array's. It also removes a conversion at
+          ;; every seam a char[] actually meets — a reader fills one straight
+          ;; from the port, (String. chars) is a substring of it — where a
+          ;; boxed vector made each of those a per-character copy. An init the
+          ;; backing cannot hold starts the array boxed, the same rule the
+          ;; fxvector arm above follows.
+          ((eq? kind 'char) (let ((c (na-char-of init)))
+                              (if c (make-string n c) (make-vector n init))))
           (else (make-vector n init)))))
 (define (na-list->backing lst kind)
+  (na-list->backing* (if (na-coerced-kind? kind) (map (lambda (x) (na-elem-of kind x)) lst) lst) kind))
+(define (na-list->backing* lst kind)
   (cond ((na-fl-kind? kind)
          (let* ((n (length lst)) (fv (make-flvector n 0.0)))
            (let loop ((i 0) (l lst))
-             (if (null? l) fv (begin (flvector-set! fv i (exact->inexact (car l))) (loop (+ i 1) (cdr l)))))))
+             (if (null? l) fv (begin (flvector-set! fv i (car l)) (loop (+ i 1) (cdr l)))))))
         ((and (na-fx-kind? kind) (for-all fixnum? lst)) (list->fxvector lst))
+        ;; every element coercible to a character, or the array starts boxed
+        ((and (eq? kind 'char) (for-all (lambda (c) (na-char-of c)) lst))
+         (list->string (map na-char-of lst)))
         ;; every element narrowed on the way in, so the seq of a byte array
         ;; agrees with what a raw-byte consumer reads out of it
         ((eq? kind 'byte)
-         (let* ((n (length lst)) (bv (make-bytevector n)))
+         (let* ((n (length lst)) (bv (na-new-bytes n 0)))
            (let loop ((i 0) (l lst))
              (if (null? l) bv (begin (bytevector-s8-set! bv i (na-byte-of (car l))) (loop (+ i 1) (cdr l)))))))
         (else (list->vector lst))))
@@ -226,13 +482,28 @@
 ;; Copy n elements from SRC at soff into DST at doff — the region move behind
 ;; System/arraycopy, a ByteBuffer bulk get/put and a heap slice. Two bytevector
 ;; backings are one block move (memmove-shaped, so an overlapping region inside
-;; one byte array is correct without the backwards walk); everything else steps,
-;; descending when the regions overlap forwards in the SAME backing, which is
-;; what gives arraycopy's "as if through a temporary" without the temporary.
+;; one byte array is correct without the backwards walk). The element-wise
+;; fallback walks backwards for a forward overlap in the same backing.
 (define (ja-copy-range! src soff dst doff n)
   (let ((sv (jolt-array-vec src)) (dv (jolt-array-vec dst)))
     (cond
       ((and (bytevector? sv) (bytevector? dv)) (bytevector-copy! sv soff dv doff n))
+      ;; Two unboxed backings of one kind are a block move too: no element is
+      ;; converted between them, and flvector-copy! / fxvector-copy! handle an
+      ;; overlap as memmove does. Element by element through ja-ref/ja-set! a
+      ;; double cost ~15ns and a boxed flonum. Different kinds (a long-array
+      ;; into an int-array) still take the walk, which narrows.
+      ((and (flvector? sv) (flvector? dv) (eq? (jolt-array-kind src) (jolt-array-kind dst)))
+       (flvector-copy! sv soff dv doff n))
+      ((and (fxvector? sv) (fxvector? dv) (eq? (jolt-array-kind src) (jolt-array-kind dst)))
+       (fxvector-copy! sv soff dv doff n))
+      ;; string-copy! is specified to act as if through a temporary, so an
+      ;; overlapping region inside one char array is correct without the
+      ;; descending walk below — the same reason the bytevector arm is here.
+      ((and (string? sv) (string? dv)) (sa-string-copy-range! dv doff sv soff (+ soff n)))
+      ;; Plain Object[] has a vector backing and accepts every reference.
+      ((and (eq? (jolt-array-kind src) 'object) (eq? (jolt-array-kind dst) 'object))
+       (vector-copy! sv soff dv doff n))
       ((and (eq? sv dv) (< soff doff))
        (let loop ((i (- n 1)))
          (when (>= i 0) (ja-set! dst (+ doff i) (ja-ref src (+ soff i))) (loop (- i 1)))))
@@ -262,15 +533,165 @@
         (do ((i 0 (fx+ i 1))) ((fx=? i n))
           (vector-set! v (fx+ off i) (na-u8->byte (bytevector-u8-ref bv (fx+ bvoff i))))))))
 
+;; --- the java.nio buffer seam ------------------------------------------------
+;; java/byte-buffer.ss is shared with Gambit, which has no arrays; these are the
+;; array operations it asks the host for (rt-core.ss answers them there).
+;;
+;; A heap ByteBuffer reads and writes the OCTETS of the byte array it wraps, so
+;; a write through either is visible to the other. A byte array restored from an
+;; image older than the bytevector backing still holds a boxed vector; it moves
+;; onto a bytevector here, once, which every ja-* accessor reads the same way.
+(define (nb-host-bytes a)
+  (and (jolt-array? a) (eq? (jolt-array-kind a) 'byte)
+       (let ((v (jolt-array-vec a)))
+         (if (bytevector? v)
+             v
+             (let ((bv (make-bytevector (vector-length v))))
+               (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)))
+                 (bytevector-s8-set! bv i (na-byte-of (vector-ref v i))))
+               (jolt-array-vec-set! a bv)
+               bv)))))
+(define (nb-host-new-bytes n) (make-jolt-array (na-new-bytes n 0) 'byte))
+(define (nb-host-array? a kind) (and (jolt-array? a) (eq? (jolt-array-kind a) kind)))
+(define (nb-host-array-len a) (ja-len a))
+(define (nb-host-array-ref a i) (ja-ref a i))
+(define (nb-host-array-set! a i v) (ja-set! a i v))
+;; One char of a char array: a string backing (every char array that only ever
+;; held chars) is one string-ref/-set!; anything else takes ja-ref/ja-set!,
+;; which also raises the out-of-range index.
+(define (nb-host-char-ref a i)
+  (let ((v (jolt-array-vec a)))
+    (if (and (string? v) (fixnum? i) (fx>=? i 0) (fx<? i (string-length v)))
+        (string-ref v i)
+        (ja-ref a i))))
+(define (nb-host-char-set! a i c)
+  (let ((v (jolt-array-vec a)))
+    (if (and (string? v) (char? c) (fixnum? i) (fx>=? i 0) (fx<? i (string-length v)))
+        (string-set! v i c)
+        (ja-set! a i c))))
+(define (nb-host-char-string a)          ; the string a char array holds, or #f
+  (let ((v (jolt-array-vec a))) (and (string? v) v)))
+(define (nb-host-chars->string a from to)   ; a char array's [from, to) as a string
+  (let ((v (jolt-array-vec a)))
+    (if (string? v)
+        (substring v from to)
+        (char-array-region a from (fx- to from)))))
+(define (nb-host-new-array kind n)
+  (make-jolt-array (na-make-backing n kind (case kind ((float double) 0.0) ((char) #\nul) (else 0))) kind))
+
 ;; A byte array's elements are signed-byte-folded by na-list->backing, the same
 ;; coercion aset applies through na-elem-of — so (into-array Byte/TYPE …) stores
 ;; bytes rather than whatever magnitude it was handed.
+;; (T-array coll) from a vector or another array has a count and indexed
+;; elements, so a double/float/long/int/short array is filled straight from
+;; them, coercing each element on the way in. The general route builds the seq,
+;; drains it to a list, maps a second list of coerced elements and only then
+;; fills — 3x the walk for a vector, and ~60ns an element for an array, whose seq
+;; steps through the generic first/next. The answer is the one the general route
+;; packs: an flvector for the float kinds; an fxvector for the integer kinds while
+;; every coerced element is a fixnum, and otherwise #f, so a value that needs the
+;; boxed backing goes the general way and is decided there.
+;; The two indexed sources, walked as (walk src (i e) body): BODY runs per
+;; element with I its index and E the element, and answers #f to stop the walk,
+;; which then answers #f; a finished walk answers #t. A vector is walked a leaf
+;; at a time — one descent per 32 elements, not one per element.
+(define-syntax na-walk-pvec
+  (syntax-rules ()
+    ((_ p0 (i e) body)
+     (let* ((p p0) (n (pvec-count p)))
+       (let chunk ((base 0))
+         (if (fx>=? base n)
+             #t
+             (let-values (((c off) (pv-leaf-for p base)))
+               (let ((m (fxmin (fx- (vector-length c) off) (fx- n base))))
+                 (let run ((j 0))
+                   (cond ((fx=? j m) (chunk (fx+ base m)))
+                         ((let ((i (fx+ base j)) (e (vector-ref c (fx+ off j)))) body)
+                          (run (fx+ j 1)))
+                         (else #f)))))))))))
+(define-syntax na-walk-backing
+  (syntax-rules ()
+    ((_ v0 (i e) body)
+     (let* ((v v0) (n (ja-backing-len v)))
+       (let run ((i 0))
+         (cond ((fx=? i n) #t)
+               ((let ((e (ja-backing-ref v i))) body) (run (fx+ i 1)))
+               (else #f)))))))
+
+(define-syntax na-indexed-backing
+  (syntax-rules ()
+    ((_ n0 kind0 walk src)
+     (let ((n n0) (kind kind0))
+       (cond
+         ((na-fl-kind? kind)
+          ;; A double element into a double array is stored as it is; asking
+          ;; na-elem-of (a case over the kinds) per element was half the fill.
+          (let ((fv (make-flvector n 0.0)) (dbl? (eq? kind 'double)))
+            (walk src (i e)
+                  (begin (flvector-set! fv i (if (and dbl? (flonum? e)) e (na-elem-of kind e)))
+                         #t))
+            fv))
+         ((na-fx-kind? kind)
+          (let ((xv (make-fxvector n 0)))
+            (and (walk src (i e)
+                       (let ((x (na-elem-of kind e)))
+                         (and (fixnum? x) (begin (fxvector-set! xv i x) #t))))
+                 xv)))
+         (else #f))))))
+
+(define (na-from-indexed x kind)
+  (and (or (na-fl-kind? kind) (na-fx-kind? kind))
+       (cond
+         ((pvec? x) (na-indexed-backing (pvec-count x) kind na-walk-pvec x))
+         ((jolt-array? x)
+          (let ((v (jolt-array-vec x)))
+            (na-indexed-backing (ja-backing-len v) kind na-walk-backing v)))
+         (else #f))))
+
 (define (na-from-seq x kind)
-  (make-jolt-array (na-list->backing (seq->list (jolt-seq x)) kind) kind))
+  (make-jolt-array (or (na-from-indexed x kind)
+                       (na-list->backing (seq->list (jolt-seq x)) kind))
+                   kind))
+
+;; (T-array size init) has TWO forms on the JVM, and Numbers.T_array picks between
+;; them with an instanceof: an init that is the element's own scalar type fills
+;; every slot, and ANYTHING ELSE is a seq that fills a PREFIX, the tail staying at
+;; the element default. jolt only ever had the first, so (int-array 3 [1 2]) built
+;; three slots each holding the vector [1 2] instead of [1 2 0] — an int array whose
+;; elements are not ints. na-scalar-init? is that instanceof, per kind: Number for
+;; the numeric kinds, Character for char, Boolean for boolean.
+;;
+;; 'object is deliberately exempt and keeps the fill it has always done: the JVM
+;; gives object-array no 2-arity at all (it raises ArityException), so there is no
+;; reference behaviour to match and nothing to be wrong about — narrowing it to a
+;; prefix fill would be jolt inventing a second rule, not adopting the JVM's.
+(define (na-scalar-init? kind v)
+  (cond ((na-ref-kind? kind) #t)
+        ((eq? kind 'char) (char? v))
+        ((eq? kind 'boolean) (boolean? v))
+        (else (number? v))))
+
+;; The seq form. Routed through na-list->backing rather than a per-kind store loop
+;; so the prefix is packed by exactly the rule the (T-array coll) constructor packs
+;; by — byte narrowing, the flvector/fxvector choice, and the boxing fallback for
+;; an element the backing cannot hold are all decided in one place.
+;;
+;; A nil init seqs to nothing, which lands on an all-default array: that is the
+;; JVM's answer too (RT.seq(null) is null, so its fill loop runs zero times).
+(define (na-init-prefix-backing n kind init default)
+  (let* ((n (let ((n (exact n))) (na-check-length n) n))
+         (taken (let loop ((i 0) (l (seq->list (jolt-seq init))) (acc '()))
+                  (if (or (fx=? i n) (null? l))
+                      (reverse acc)
+                      (loop (fx+ i 1) (cdr l) (cons (car l) acc))))))
+    (na-list->backing (append taken (make-list (- n (length taken)) default)) kind)))
+
 ;; (T-array size) | (T-array size init) | (T-array seq)
 (define (na-num-array a rest init kind)
   (if (number? a)
-      (make-jolt-array (na-make-backing (na-idx a) kind (if (pair? rest) (car rest) init)) kind)
+      (if (and (pair? rest) (not (na-scalar-init? kind (car rest))))
+          (make-jolt-array (na-init-prefix-backing (na-size a) kind (car rest) init) kind)
+          (make-jolt-array (na-make-backing (na-size a) kind (if (pair? rest) (car rest) init)) kind))
       (na-from-seq a kind)))
 
 ;; numeric tower: array element defaults / narrowed bytes / count are
@@ -293,11 +714,51 @@
 (define (na-byte-of v)
   (if (fixnum? v)
       (na-u8->byte (fxand v #xff))
-      (na-u8->byte (bitwise-and (exact (truncate v)) #xff))))
-;; Narrow a value being STORED into an array to its element kind. Only 'byte has a
-;; range jolt must maintain (the u8 <-> s8 bridge above depends on it); the other
-;; kinds hold whatever integer/flonum they are given, as they always have.
-(define (na-elem-of kind v) (if (eq? kind 'byte) (na-byte-of v) v))
+      (let ((b (na-integral-of v 8)))
+        (if (fixnum? b) b (jolt-num-cast-throw v)))))
+
+;; What a value becomes when it is STORED in a primitive array: Number's
+;; xxxValue, which is how Numbers.T_array fills one from a seq or an init and how
+;; the JVM narrows a primitive. An int[] holds (int) of what it is given — 1.7 is
+;; 1, 1/2 is 0, 1.5M is 1 — a double saturates at the int range first, and a
+;; short[] or byte[] keeps the low bits of that; a long[] wraps a bignum to 64
+;; bits; a double[] holds the double value and a float[] the nearest float.
+;; A value the JVM would refuse (a string into an int[], its ClassCastException)
+;; is stored as it is, as before: the superset, and the backing widens to hold
+;; it. A byte[] alone refuses, as its bytevector backing has nowhere to put it.
+(define (na-coerced-kind? kind) (memq kind '(int long short byte double float)))
+(define (na-elem-of kind v)
+  (case kind
+    ((int) (if (and (fixnum? v) (fx<=? -2147483648 v 2147483647)) v (na-integral-of v 32)))
+    ((long) (if (fixnum? v) v (na-integral-of v 64)))
+    ((short) (if (and (fixnum? v) (fx<=? -32768 v 32767)) v (na-integral-of v 16)))
+    ((byte) (if (and (fixnum? v) (fx<=? -128 v 127)) v (na-byte-of v)))
+    ((double) (if (flonum? v) v (jolt-double v)))
+    ((float) (flsingle (if (flonum? v) v (jolt-double v))))
+    (else v)))
+;; Two's-complement BITS-wide fold of an exact integer.
+(define (na-wrap n bits)
+  (let ((m (bitwise-bit-field n 0 bits)))
+    (if (bitwise-bit-set? m (- bits 1)) (- m (expt 2 bits)) m)))
+;; The JLS narrowing of a double: NaN is 0, a long saturates at 64 bits, and an
+;; int and anything narrower saturates at 32 before keeping its low bits.
+(define (na-double->integral d bits)
+  (if (nan? d)
+      0
+      (let ((w (if (= bits 64) 64 32)))
+        (na-wrap (cond ((>= d (expt 2.0 (- w 1))) (- (expt 2 (- w 1)) 1))
+                       ((<= d (- (expt 2.0 (- w 1)))) (- (expt 2 (- w 1))))
+                       (else (exact (truncate d))))
+                 bits))))
+(define (na-integral-of v bits)
+  (cond ((and (number? v) (exact? v)) (na-wrap (if (integer? v) v (truncate v)) bits))
+        ((flonum? v) (na-double->integral v bits))
+        ((jfloat? v) (na-double->integral (jfloat-fl v) bits))
+        ;; a code point: the JVM's char widens to int in a primitive store
+        ((char? v) (na-wrap (char->integer v) bits))
+        ;; BigDecimal.intValue/longValue: truncate, then the low bits
+        ((jolt-num-slow? v) (na-wrap (jolt-cast-truncate-slow v) bits))
+        (else v)))
 
 ;; --- constructors -----------------------------------------------------------
 (define (na-object-array a . rest)  (na-num-array a rest jolt-nil 'object))
@@ -312,17 +773,50 @@
 ;; dispatchers below — io/reader (extended here) and str/slurp consume the seq.
 (define (na-char-array a . rest)
   (cond
-    ((string? a) (make-jolt-array (list->vector (string->list a)) 'char))
-    ((number? a) (make-jolt-array (make-vector (exact (na-idx a)) #\nul) 'char))
-    (else (make-jolt-array
-           (list->vector (map (lambda (c) (if (char? c) c (integer->char (exact (truncate c)))))
-                              (seq->list (jolt-seq a)))) 'char))))
+    ;; .toCharArray is now a COPY OF THE STRING, not a walk over it: the backing
+    ;; and the source are the same representation, so one string-copy replaces a
+    ;; character-at-a-time fill (and, before that, a cons per character plus a
+    ;; second walk over the list).
+    ((string? a) (make-jolt-array (string-copy a) 'char))
+    ;; (char-array n) — make-string rather than make-vector. This is the whole of
+    ;; the ~140x allocation gap: a boxed vector of n characters is n POINTERS the
+    ;; collector must trace on every major GC, while a string of n characters is
+    ;; a flat, untraced block half the size. It still initializes every element
+    ;; (Chez has no lazily-zeroed allocation the way the JVM's new char[n] gets
+    ;; zero pages from the OS), so parity is not the claim — but the cost falls
+    ;; to what filling a string costs.
+    ;; The init went unread until jolt-6g1: every sibling constructor threaded
+    ;; `rest` through na-num-array and this one dropped it on the floor, so
+    ;; (char-array 3 \.) answered three NULs. It takes the same route as the others
+    ;; now, which also gives it the seq form ((char-array 3 "ab") is [\a \b \nul]).
+    ;; The 1-arg case is unchanged and still bottoms out in (make-string n #\nul)
+    ;; — na-make-backing's char arm — so the flat, untraced backing described
+    ;; above is what it still allocates.
+    ((number? a) (na-num-array a rest #\nul 'char))
+    ;; (char-array coll) coerces STRICTLY, and keeps doing so: a character is
+    ;; itself, a number is the character at that code point, and anything else
+    ;; raises out of truncate — which is what this constructor has always done
+    ;; and what the JVM does (a ClassCastException). That is deliberately NOT
+    ;; na-list->backing's rule: into-array is the lenient door and boxes instead,
+    ;; also as before. Routing this through na-list->backing would silently turn
+    ;; (char-array [:k]) from an error into a boxed array holding :k.
+    ;; A surrogate unit (a jsurr, or an int in that range) is a char[] element
+    ;; on the JVM but no Chez char, so an array holding one takes the boxed
+    ;; backing, as ja-set! promotes to for the same store.
+    (else
+     (let ((cs (map (lambda (c) (cond ((char? c) c)
+                                      ((jsurr? c) c)
+                                      (else (jolt-char (exact (truncate c))))))
+                    (seq->list (jolt-seq a)))))
+       (if (for-all char? cs)
+           (make-jolt-array (list->string cs) 'char)
+           (make-jolt-array (list->vector cs) 'char))))))
 ;; Chez bytevector -> jolt byte-array. The inbound half of the raw-bytes seam:
 ;; every producer of a byte-array from raw bytes — .getBytes, stream reads,
 ;; Files/readAllBytes, Base64, FFI — funnels through here. One block copy now
 ;; that the two carriers agree on representation; the copy stays because the
 ;; caller's bytevector is usually a buffer it goes on writing into.
-(define (na-bv->bytearray bv) (make-jolt-array (bytevector-copy bv) 'byte))
+(define (na-bv->bytearray bv) (make-jolt-array (na-bytes-copy bv) 'byte))
 ;; INTERNAL ownership transfer: BV must be fresh, exclusively owned storage.
 ;; The producer relinquishes every mutable alias; the returned byte array is
 ;; its sole owner. Never use this for borrowed buffers or public constructors.
@@ -332,7 +826,13 @@
 ;; UTF-8 bytes, so bytevector and byte-array interconvert across interop seams.
 (define (na-byte-array a . rest)
   (cond
-    ((number? a) (make-jolt-array (na-make-backing (na-idx a) 'byte (if (pair? rest) (car rest) 0)) 'byte))
+    ;; na-num-array, not na-make-backing directly: byte-array keeps its own cond
+    ;; for the bytevector/string doors below, but the size+init door is the same
+    ;; one every other constructor uses and needs the same seq form — before
+    ;; jolt-6g1 (byte-array 3 [1 2]) died in na-byte-of trying to narrow the vector
+    ;; itself to a byte, where the JVM answers [1 2 0]. An out-of-range scalar
+    ;; still narrows exactly as before (na-make-backing's byte arm).
+    ((number? a) (na-num-array a rest 0 'byte))
     ((bytevector? a) (na-bv->bytearray a))
     ((string? a) (na-bv->bytearray (string->utf8 a)))
     (else (na-from-seq a 'byte))))
@@ -342,26 +842,88 @@
   (let* ((n (ja-len arr)) (bv (make-bytevector n)))
     (ja-bytes->bv! arr 0 bv 0 n)
     bv))
-(define (na-make-array a . rest)    ; (make-array len) | (make-array type len ...)
+;; (make-array len) | (make-array type len & more-dims). Each extra dimension is
+;; an array of the inner arrays, as Array.newInstance(type, dims...) builds: the
+;; outer kind is the inner array's class, so (make-array String 2 3) is a
+;; String[][] of two String[3]s.
+(define (na-make-array a . rest)
   (let* ((typed? (not (number? a)))
          (kind (if typed? (na-type-kind a) 'object))
-         (len (exact (na-idx (if typed? (car rest) a)))))
-    (make-jolt-array (na-make-backing len kind (na-zero-of kind)) kind)))
+         (dims (if typed? rest (list a))))
+    (let build ((kind kind) (dims dims))
+      (if (null? (cdr dims))
+          (make-jolt-array (na-make-backing (exact (na-idx (car dims))) kind (na-zero-of kind)) kind)
+          (let* ((n (exact (na-idx (car dims)))) (v (begin (na-check-length n) (make-vector n))))
+            (do ((i 0 (fx+ i 1))) ((fx=? i n))
+              (vector-set! v i (build kind (cdr dims))))
+            (make-jolt-array v (let wrap ((k kind) (n (length (cdr dims))))
+                                 (if (fx=? n 0) k (wrap (na-array-of-kind k) (fx- n 1))))))))))
 ;; (into-array coll) | (into-array type coll). The typed form honors its element
-;; type, so (into-array Integer/TYPE …) is an int[] — it used to build an Object[]
-;; and report [Ljava.lang.Object; where the JVM says [I.
-;; NOTE the untyped form stays an Object[] while the JVM infers the element class
-;; from the first element ((into-array [1 2]) is a Long[] there); that follows from
-;; jolt modelling reference arrays as one kind, same as the typed reference case.
+;; type, so (into-array Integer/TYPE …) is an int[] and (into-array String …) a
+;; String[]. The untyped form takes the class of the first element, as
+;; RT.seqToTypedArray does ((into-array ["a"]) is a String[]; an empty or
+;; nil-headed seq is an Object[]).
+;;
+;; Each element is checked against the component class as Array.set checks it,
+;; and one that cannot be stored is the JVM's IllegalArgumentException "array
+;; element type mismatch". The check is na-ref-storable?'s, so it refuses only
+;; what the class model can definitely place outside the component class.
+(define (na-check-elements! kind xs)
+  (for-each (lambda (x)
+              (unless (na-ref-storable? kind x)
+                (throw-jvm 'IllegalArgumentException "array element type mismatch")))
+            xs))
+(define (na-ref-array-of kind x)
+  (let ((xs (seq->list (jolt-seq x))))
+    (when (string? kind) (na-check-elements! kind xs))
+    (make-jolt-array (list->vector xs) kind)))
+;; The array kind the untyped into-array takes from its first element: the
+;; common heads by their Scheme type (the class arms cost more than the array),
+;; anything else through its class name.
+(define (na-head-kind head)
+  (cond ((jolt-nil? head) 'object)
+        ((fixnum? head) "java.lang.Long")
+        ((string? head) na-string-kind)
+        ((keyword-t? head) "clojure.lang.Keyword")
+        ((flonum? head) "java.lang.Double")
+        ((symbol-t? head) "clojure.lang.Symbol")
+        ((char? head) "java.lang.Character")
+        ((boolean? head) "java.lang.Boolean")
+        (else (let ((n (jolt-class-name head)))
+                ;; a boxed head names its wrapper class, never a primitive kind
+                (let ((k (if (string? n) (na-name-kind n) 'object)))
+                  (if (na-ref-kind? k) k 'object))))))
 (define (na-into-array a . rest)
   (if (pair? rest)
-      (na-from-seq (car rest) (na-type-kind a))
-      (na-from-seq a 'object)))
+      (let ((kind (na-type-kind a)))
+        (if (na-ref-kind? kind)
+            (na-ref-array-of kind (car rest))
+            (na-from-seq (car rest) kind)))
+      (let* ((xs (seq->list (jolt-seq a)))
+             (kind (if (null? xs) 'object (na-head-kind (car xs)))))
+        ;; The rest of the seq is checked against the head's class only when that
+        ;; class is one of the final value classes jolt names by Scheme type — a
+        ;; head named through the class arms is jolt's report of its class, and a
+        ;; more specific report than the JVM's would refuse elements the JVM takes.
+        (when (and (string? kind) (na-head-checked? (car xs)))
+          (na-check-elements! kind (cdr xs)))
+        ;; a reference array's backing is a plain vector (na-list->backing's else)
+        (make-jolt-array (list->vector xs) kind))))
+(define (na-head-checked? h)
+  (or (fixnum? h) (string? h) (keyword-t? h) (flonum? h) (symbol-t? h) (char? h) (boolean? h)))
 (define (na-to-array coll)          (na-from-seq coll 'object))
+;; aclone of nil is nil, an array read punning nil like alength and aget (the
+;; JVM raises NullPointerException; :permissive in known-divergences.edn).
 (define (na-aclone arr)
-  (if (jolt-array? arr)
-      (make-jolt-array (ja-copy arr) (jolt-array-kind arr))
-      (na-from-seq arr 'object)))
+  (cond ((jolt-array? arr) (make-jolt-array (ja-copy arr) (jolt-array-kind arr)))
+        ((jolt-nil? arr) jolt-nil)
+        (else (na-from-seq arr 'object))))
+;; (aclone a) on a hinted array (the numeric pass's :v-aclone): a read through
+;; the hint, so nil is the JVM's NullPointerException, as jolt-valength's is.
+(define (jolt-vaclone arr)
+  (if (jolt-nil? arr)
+      (throw-jvm 'NullPointerException "Cannot invoke \"clone()\" because the array is null")
+      (na-aclone arr)))
 
 ;; --- typed aset (return the stored value) -----------------------------------
 ;; Through na-array-set! (below), so a byte array narrows what it is handed rather
@@ -371,66 +933,87 @@
 ;; invariant intact (aget / seq / (String. bytes) all agree) where a raw store
 ;; would break it.
 (define (na-aset! arr i v) (na-array-set! arr i v))
-(define (na-aset-int arr i v)     (na-aset! arr i v))
-(define (na-aset-long arr i v)    (na-aset! arr i v))
-(define (na-aset-short arr i v)   (na-aset! arr i v))
-(define (na-aset-double arr i v)  (na-aset! arr i v))
-(define (na-aset-float arr i v)   (na-aset! arr i v))
-(define (na-aset-char arr i v)    (na-aset! arr i v))
-(define (na-aset-boolean arr i v) (na-aset! arr i v))
-(define (na-aset-byte arr i v)
-  (let ((b (na-byte-of v)))
-    (ja-set! arr (exact (na-idx i)) b) b))
+;; aset-int and its siblings are clojure.core's def-aset: the value goes through
+;; the checked cast of its type ((aset-int a 0 1e10) is out of range, as (int
+;; 1e10) is) and the call returns the value it was handed, not the stored one.
+;; The store is java.lang.reflect.Array.setInt and its siblings, which take only
+;; a primitive array: a reference array (Object[], String[]) is their
+;; IllegalArgumentException, raised after the cast, as def-aset casts first.
+;; More indices walk down through aget first, def-aset's second arity.
+(define (na-typed-aset cast)
+  (letrec ((store
+            (case-lambda
+              ((arr i v)
+               (let ((x (cast v)))
+                 (when (and (jolt-array? arr) (na-ref-kind? (jolt-array-kind arr)))
+                   (throw-jvm 'IllegalArgumentException "Argument is not an array of primitive type"))
+                 (na-aset! arr i x)
+                 v))
+              ((arr i i2 . more) (apply store (jolt-nth arr i) i2 more)))))
+    store))
+;; aset-int's value arrives boxed, so the JVM casts it with RT.intCast(Object):
+;; a double goes through longCast first, and one past the int range is the
+;; ArithmeticException "integer overflow", not the IllegalArgumentException a
+;; primitive (int 1e10) raises.
+(define na-aset-int
+  (na-typed-aset (lambda (v) (jolt-int-cast (if (flonum? v) (jolt-long-cast v) v)))))
+(define na-aset-long    (na-typed-aset jolt-long-cast))
+(define na-aset-short   (na-typed-aset jolt-short-cast))
+(define na-aset-byte    (na-typed-aset jolt-byte-cast))
+(define na-aset-double  (na-typed-aset jolt-double))
+(define na-aset-float   (na-typed-aset jolt-float))
+(define na-aset-char    (na-typed-aset jolt-char))
+(define na-aset-boolean (na-typed-aset jolt-boolean))
 
 ;; --- coercions (identity on arrays; byte/short are masked scalar casts) ------
-(define (na-bytes x) (if (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) x (na-byte-array x)))
+;; (bytes nil) is nil, as the other array casts and the JVM's cast are
+(define (na-bytes x)
+  (cond ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) x)
+        ((jolt-nil? x) jolt-nil)
+        (else (na-byte-array x))))
 (define (na-bytes? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
 (define (na-identity x) x)
 (define (na-byte x) (jolt-byte-cast x))
 (define (na-short x) (jolt-short-cast x))
 
-;; --- chunked seqs -----------------------------------------------------------
-;; The chunked-seq accessors (chunked-seq? / chunk-first / chunk-rest / chunk-next)
-;; live in seq.ss with the cseq core they read; here we only bind them plus the
-;; chunk-builder API (clojure.lang.ChunkBuffer + chunk-cons). chunk-buffer collects
-;; appended items, chunk seals them into a pvec chunk, and chunk-cons prepends that
-;; chunk onto a rest seq as a real ChunkedCons (cseq-chunked) — empty chunk == just
-;; the rest, like clojure.core/chunk-cons.
-;; The buffer is a vector sized by cap (32 everywhere in core) + a fill count, so
-;; an append is one vector-set! — it was a per-item (append items (list x)) list
-;; copy, O(n^2) over a chunk's life with cap ignored (`make chunkscaling` gates
-;; the shape). Appends past cap grow the vector: the JVM ChunkBuffer throws
-;; there, and growing is the documented jolt superset (test/chez/unit.edn
-;; "chunk-builder overflow"). Sealing copies, so the buffer stays appendable
-;; after chunk — matching the list implementation, where the JVM nulls it.
-(define-record-type jolt-chunkbuf (fields (mutable vec) (mutable cnt)) (nongenerative jolt-chunkbuf-v2))
-(define (na-chunk-buffer cap)
-  (make-jolt-chunkbuf (make-vector (if (and (fixnum? cap) (fx>? cap 0)) cap 32)) 0))
-(define (na-chunk-append b x)
-  (let ((v (jolt-chunkbuf-vec b)) (n (jolt-chunkbuf-cnt b)))
-    (let ((v (if (fx=? n (vector-length v))
-                 (let ((w (make-vector (fx* 2 n))))
-                   (let copy ((i 0)) (when (fx<? i n) (vector-set! w i (vector-ref v i)) (copy (fx+ i 1))))
-                   (jolt-chunkbuf-vec-set! b w)
-                   w)
-                 v)))
-      (vector-set! v n x)
-      (jolt-chunkbuf-cnt-set! b (fx+ n 1))))
-  b)
-(define (na-chunk b)
-  (let* ((n (jolt-chunkbuf-cnt b)) (v (jolt-chunkbuf-vec b)) (out (make-vector n)))
-    (let copy ((i 0)) (when (fx<? i n) (vector-set! out i (vector-ref v i)) (copy (fx+ i 1))))
-    (make-pvec out)))
-(define (na-chunk-cons chunk rest)
-  (if (fx=? 0 (pvec-count chunk)) rest (cseq-chunked chunk 0 rest)))
-;; the buffer is clojure.lang.ChunkBuffer, a Counted: count reads its fill
-(register-class-arm! jolt-chunkbuf? (lambda (b) "clojure.lang.ChunkBuffer"))
-(register-count-arm! jolt-chunkbuf? (lambda (b) (jolt-chunkbuf-cnt b)))
+;; (The chunked-seq builder API — chunk-buffer / chunk-append / chunk /
+;; chunk-cons and the accessor bindings — lives in natives-transduce.ss: it is
+;; seq machinery, not arrays, and that file is shared with the Gambit boot.)
 
 ;; --- extend the collection dispatchers to see a jolt-array ------------------
 (register-count-arm! jolt-array? (lambda (c) (ja-len c)))
-(register-seq-arm! jolt-array?
-  (lambda (c) (list->cseq/k (ja->list c) (na-seq-kind c))))
+;; An array's seq is clojure.lang.ArraySeq: O(1) to make, each element read on
+;; demand, counted from its index. Walking the whole backing into a list first
+;; made (first big-array) or (take 4 bytes) allocate ~100 bytes per element of
+;; the array (#1548). Same shape as str->seq (seq.ss); the tail is one more
+;; ArraySeq of the same flavor. A cell's head is the array itself, under an
+;; sk-array-cells kind: cseq-first (seq.ss) reads the array on every first, at the
+;; length less the cell's count, so a later aset is seen by any cell at that index,
+;; as the JVM's is.
+(define (arr->seq a i)
+  (let ((n (ja-len a)))
+    (if (fx>=? i n) jolt-nil
+        (make-cseqn a (make-lazy-src lz-array-seq a i) (na-cells-kind a) jolt-nil (fx- n i)))))
+(define (na-cells-kind a) (fx+ (na-seq-kind a) (fx- sk-array-cells-seq sk-array-seq)))
+(define lz-array-seq
+  (register-lazy-src! 'array-seq (lambda (a i) (arr->seq a (fx+ i 1)))))
+(define (array-cells-index a cnt) (fx- (ja-len a) cnt))
+;; reduce over an array seq from the cell with CNT left: the elements straight off
+;; the array, reduced honored and unwrapped, as reduce-seq's own loop does
+(define (array-seq-reduce f acc a cnt)
+  (let ((direct? (procedure? f)))
+    (let rec ((acc acc) (i (array-cells-index a cnt)))
+      (cond ((jolt-reduced? acc) (jolt-reduced-val acc))
+            ((fx>=? i (ja-len a)) acc)
+            (else (let ((x (ja-ref a i)))
+                    (rec (if direct? (jolt-site-kept (f acc x)) (jolt-invoke2 f acc x)) (fx+ i 1))))))))
+;; first's read: in range by construction (a cell's count is 1..length), so the
+;; backing is read once and indexed without ja-ref's bounds check
+(define (array-cells-first a cnt)
+  (let* ((v (jolt-array-vec a)) (x (ja-backing-ref v (fx- (ja-backing-len v) cnt))))
+    (if (flonum? x) (na-fl-elem a x) x)))
+(set-array-cells-ops! array-cells-first array-seq-reduce)
+(register-seq-arm! jolt-array? (lambda (c) (arr->seq c 0)))
 (define %na-nth jolt-nth)
 ;; RT.nth tests Indexed first and returns; this is the OUTERMOST jolt-nth
 ;; wrapper (natives-array loads last of the set! chain), so a pvec receiver
@@ -439,18 +1022,32 @@
 ;; arm. pvec first; pvec-nth!/pvec-nth-d are the same shared reads the base
 ;; definition's own pvec arms call, so semantics move nowhere. pvec is
 ;; disjoint from every type the chain below intercepts (each is its own
-;; record type), so reordering cannot shadow them.
+;; record type), so reordering cannot shadow them. A string goes straight to
+;; the base definition too: none of the wraps between intercepts one, and their
+;; probes were most of what nth on a string cost.
+;;
+;; The in-range fixnum read of either is answered right here, with no further
+;; call: (nth v i) in a loop, and a reader walking a string by index
+;; (tools.reader's string-reader), are this case and nothing else. Anything
+;; else -- nil, a flonum or out-of-range index, a notFound -- takes the reads
+;; the definitions below own, so every refusal is still theirs.
+(define-syntax string-ref-or
+  (syntax-rules ()
+    ((_ s0 i0 miss)
+     (let ((s s0) (i i0))
+       (if (and (fixnum? i) (fx>=? i 0) (fx<? i (string-length s))) (string-ref s i) miss)))))
 (set! jolt-nth
   (case-lambda
-    ((c i)   (if (pvec? c)
-                 (pvec-nth! c i)
-                 (if (jolt-array? c) (ja-ref c (exact (na-idx i))) (%na-nth c i))))
+    ((c i)   (cond ((pvec? c) (pvec-ref-or c i (pvec-nth! c i)))
+                   ((string? c) (string-ref-or c i (jolt-nth-base c i)))
+                   ((jolt-array? c) (ja-ref c (exact (na-idx i))))
+                   (else (%na-nth c i))))
     ((c i d) (if (pvec? c)
-                 (begin (jolt-nth-nil-idx! i) (pvec-nth-d c i d))
-                 (if (jolt-array? c)
+                 (pvec-ref-or c i (begin (jolt-nth-nil-idx! i) (pvec-nth-cast-d c i d)))
+                 (if (string? c) (string-ref-or c i (jolt-nth-base c i d)) (if (jolt-array? c)
                      (let ((j (exact (na-idx i))))
-                       (if (and (>= j 0) (< j (ja-len c))) (ja-ref c j) d))
-                     (%na-nth c i d))))))
+                       (if (and (>= j 0) (< j (ja-len c))) (ja-ref c j) (begin (index-int-check! j) d)))
+                     (%na-nth c i d)))))))
 (def-var! "jolt.host" "array-value?" (lambda (x) (if (jolt-array? x) #t jolt-nil)))
 ;; jolt-get on arrays stays as a set!-wrap rather than register-get-arm! because
 ;; the arm dispatch (collections.ss jolt-get-dispatch) already handles the common
@@ -459,10 +1056,36 @@
 ;; itself has a count-arm registry) so arrays get the same nth semantics without
 ;; re-entering the get arm loop. This is the documented fast-path exception.
 (define %na-get jolt-get)
+;; The outermost jolt-get wrapper: map, vector and string receivers are answered
+;; here, calling what the wrapped definition's own arms call (jolt-get-dispatch).
+;; All three callees are in get-fast-probes, so no registered get arm may claim
+;; one of those types. A vector's or a string's in-range fixnum key is read
+;; inline, as nth's is.
 (set! jolt-get
   (case-lambda
-    ((c k)   (if (jolt-array? c) (jolt-nth c k jolt-nil) (%na-get c k)))
-    ((c k d) (if (jolt-array? c) (jolt-nth c k d) (%na-get c k d)))))
+    ((c k)   (cond ((pmap? c) (pmap-fast-get c k jolt-nil))
+                   ((pvec? c) (pvec-ref-or c k (pvec-get c k jolt-nil)))
+                   ((string? c) (string-ref-or c k (jolt-get-base c k jolt-nil)))
+                   ((jolt-array? c) (ja-get c k jolt-nil))
+                   (else (%na-get c k))))
+    ((c k d) (cond ((pmap? c) (pmap-fast-get c k d))
+                   ((pvec? c) (pvec-ref-or c k (pvec-get c k d)))
+                   ((string? c) (string-ref-or c k (jolt-get-base c k d)))
+                   ((jolt-array? c) (ja-get c k d))
+                   (else (%na-get c k d))))))
+;; get on an array is RT.getFrom's: any Number key, by intValue; anything else
+;; is the default.
+(define (ja-get c k d)
+  (let ((j (num-key-index k)))
+    (if (and j (fx>=? j 0) (fx<? j (ja-len c))) (ja-ref c j) d)))
+;; contains? on an array, as on a string: a Number key by intValue (RT.contains).
+(register-contains-arm! jolt-array?
+  (lambda (c k)
+    (if (number? k)
+        (let ((j (num-key-index k))) (and (fx>=? j 0) (fx<? j (ja-len c))))
+        (throw-jvm 'IllegalArgumentException
+                   (string-append "contains? not supported on type: "
+                                  (guard (e (#t "?")) (jolt-class-name c)))))))
 ;; aset (overlay) writes through jolt.host/ref-put! — mutate the slot, return arr.
 ;; count/nth/seq/get above are NATIVE-OPS (inlined at call sites), so aget/alength/
 ;; array-seq/vec already use the set!-extended globals; ref-put! is a host var
@@ -473,14 +1096,158 @@
 ;; The index takes the fixnum-first route jolt-vaget/jolt-flaget take: (exact
 ;; (na-idx k)) on a fixnum is two procedure calls to answer k itself, 9ns of an
 ;; untyped store.
+;;
+;; A typed reference array (a kind that is a STRING, see na-prim-kinds) checks
+;; what it is handed against its component class, as the JVM's aastore does:
+;; na-ref-store-check! below. A primitive or Object[] kind is a symbol, so
+;; neither pays more than the string? test.
+;;
+;; na-store-ok-fast? is the check's hit path spelled inline, since three calls
+;; deep it cost a String[] store a third of its time: a String into a String[]
+;; (eq? on the kind the constructors hand out), nil, or the value's class
+;; matching the last yes the slow path kept (na-store-memo). A miss is not a
+;; no — it goes on to na-ref-store-check!, which asks the class model.
+(define na-store-memo (vector #f #f))
+(define-syntax na-store-key-fast
+  (syntax-rules ()
+    ((_ x) (cond ((flonum? x) 'flonum) ((fixnum? x) 'fixnum) ((string? x) 'string)
+                 (else (instance-kind-key x))))))
+(define-syntax na-store-ok-fast?
+  (syntax-rules ()
+    ((_ kind v)
+     (let ((k kind) (x v))
+       (or (and (string? x) (eq? k na-string-kind))
+           (let ((m na-store-memo))
+             ;; the memo is always the two-slot vector built here, so the
+             ;; reads skip vector-ref's type and bounds checks
+             (and (eq? (sa-uvector-ref m 0) k) (eq? (sa-uvector-ref m 1) (na-store-key-fast x))))
+           (jolt-nil? x))))))
 (define (na-array-set! a k v)
-  (let ((sv (na-elem-of (jolt-array-kind a) v)))
-    (ja-set! a (if (fixnum? k) k (exact (na-idx k))) sv) sv))
+  (let ((kind (jolt-array-kind a))
+        (j (if (fixnum? k) k (exact (na-idx k)))))
+    (if (string? kind)
+        ;; A typed reference array has its own arm: no narrowing to do (its
+        ;; na-elem-of is the identity, reached after six kind compares) and a
+        ;; plain-vector backing, so a checked store is one vector-set! — which is
+        ;; what pays for the check.
+        (let ((bk (jolt-array-vec a)))
+          (unless (na-store-ok-fast? kind v) (na-ref-store-check! a j kind v))
+          (if (and (vector? bk) (fixnum? j) (fx<? -1 j (vector-length bk)))
+              (vector-set! bk j v)
+              (ja-set! a j v))
+          v)
+        (let ((sv (na-elem-of kind v)))
+          (ja-set! a j sv)
+          (if (eq? kind 'float) (make-jfloat sv) sv)))))
+;; The same store through reflection — the aset VAR (apply aset …, the
+;; multi-index form) and java.lang.reflect.Array/set — which the JVM routes
+;; through Array.set, whose refusal is the IllegalArgumentException "array
+;; element type mismatch" rather than aastore's ArrayStoreException.
+(define (na-array-set-reflective! a k v)
+  (let ((kind (jolt-array-kind a)))
+    (if (string? kind)
+        (let ((j (if (fixnum? k) k (exact (na-idx k)))))
+          (unless (na-ref-storable? kind v)
+            (ja-check (jolt-array-vec a) j)
+            (throw-jvm 'IllegalArgumentException "array element type mismatch"))
+          (ja-set! a j v)
+          v)
+        (na-array-set! a k v))))
+
+;; --- the component-class check of a typed reference array --------------------
+;; Can a typed reference array whose component class is KIND (a JVM class name)
+;; hold V? nil always; a String in a String[] is the one-compare common case.
+;; Everything else asks the class model, and the rule is that ONLY A DEFINITE NO
+;; refuses: the value's class and the component class must both be classes the
+;; graph models exactly, and neither instance? nor the graph's ancestry may
+;; place the value under the component. A class the model does not know, or a
+;; value whose class jolt cannot name, is stored — the check must never refuse
+;; an array the JVM would fill.
+(define (na-ref-storable? kind v)
+  (or (jolt-nil? v)
+      (and (string? v) (or (eq? kind na-string-kind) (string=? kind na-string-kind)))
+      (na-ref-storable-slow? kind v)))
+;; The refusal of a store at index J of array A: a bad index still raises its own
+;; ArrayIndexOutOfBoundsException first, as aastore checks the bounds before the
+;; type.
+(define (na-ref-store-check! a j kind v)
+  (unless (na-ref-storable? kind v)
+    (ja-check (jolt-array-vec a) j)
+    (throw-jvm 'ArrayStoreException (jolt-class-name v))))
+(define (na-ref-storable-slow? kind v)
+  (if (char=? (string-ref kind 0) #\[)
+      ;; an array of arrays: only an array, and one whose class is assignable
+      (and (jolt-array? v) (na-array-class-assignable? (na-array-class-name v) kind))
+      ;; The answer is a function of the kind and the value's class, so the last
+      ;; yes is kept under instance?'s own memo key for the value (its class-name
+      ;; constant, or a record's descriptor): a loop filling a Number[] with
+      ;; doubles asks the class model once, not per store. One entry, replaced
+      ;; whole; only a yes is kept, so a stale entry can only let a store in.
+      (let ((key (na-store-key-fast v)) (m na-store-memo))
+        (if (and key (eq? (vector-ref m 0) kind) (eq? (vector-ref m 1) key))
+            #t
+            (let ((ok (or (instance-check kind v)
+                          (na-num-collapsed? kind v)
+                          (let ((cn (jolt-class-name v)))
+                            (or (not (string? cn)) (na-class-assignable? cn kind))))))
+              (when (and ok key)
+                (let ((e (vector kind key)))
+                  (memory-order-release)
+                  (set! na-store-memo e)))
+              ok)))))
+;; The memo key (na-store-key-fast): the three commonest values by their Scheme
+;; type, each exactly one class (a fixnum is a Long, a flonum a Double), anything
+;; else by instance?'s key, which is #f for a value whose class can vary per
+;; instance — never kept.
+;; jolt keeps fewer number representations than the JVM: every exact integer in
+;; long range is one fixnum, whether it came from (byte 1), (int 1), a
+;; BigInteger or a Long, and a float a host API hands back may be a flonum. So
+;; an exact integer is never refused by an integral wrapper class, nor a flonum
+;; by Float — jolt cannot tell that the JVM would have refused it.
+(define (na-num-collapsed? kind v)
+  (cond ((and (number? v) (exact? v) (integer? v))
+         (member kind '("java.lang.Long" "java.lang.Integer" "java.lang.Short" "java.lang.Byte"
+                        "java.math.BigInteger" "clojure.lang.BigInt")))
+        ((flonum? v) (string=? kind "java.lang.Float"))
+        (else #f)))
+;; Is class FROM assignable to class TO, as far as the model can say? Unknown to
+;; the model on either side reads as yes, by the rule above.
+(define (na-class-assignable? from to)
+  (or (string=? from to)
+      (string=? to "java.lang.Object")
+      (not (jch-known-exact? from))
+      (not (jch-known-exact? to))
+      (jch-isa? from to)))
+;; Array class names ("[I", "[Ljava.lang.String;", "[[D"): assignable when equal,
+;; to Object[] from any reference array, or component-wise between two arrays of
+;; references (String[][] to Object[][], String[] to CharSequence[]).
+(define (na-array-class-assignable? from to)
+  (or (string=? from to)
+      (let ((fl (string-length from)) (tl (string-length to)))
+        (and (fx>? fl 1) (fx>? tl 1)
+             (let ((f (string-ref from 1)) (t (string-ref to 1)))
+               (cond ((and (char=? t #\L) (string=? to "[Ljava.lang.Object;"))
+                      (or (char=? f #\L) (char=? f #\[)))
+                     ((and (char=? f #\[) (char=? t #\[))
+                      (na-array-class-assignable? (substring from 1 fl) (substring to 1 tl)))
+                     ((and (char=? f #\L) (char=? t #\L))
+                      (na-class-assignable? (substring from 2 (fx- fl 1)) (substring to 2 (fx- tl 1))))
+                     (else #f)))))))
+;; The kind's name as HotSpot's arraycopy messages print an element class:
+;; Object[]'s is java.lang.Object, an array component its binary name.
+(define (na-kind-element-name kind)
+  (if (string? kind) kind "java.lang.Object"))
+
 (define %na-ref-put! jolt-ref-put!)
+;; A write has nothing to pun: aset on nil is the JVM's NullPointerException
+;; (it was ref-put!'s "not a host table" RuntimeException). Every aset path —
+;; the 1-dim native op, the core var's multi-dim walk, RT/aset — writes here.
 (set! jolt-ref-put!
   (lambda (t k v)
-    (if (jolt-array? t) (begin (na-array-set! t k v) t)
-        (%na-ref-put! t k v))))
+    (cond ((jolt-array? t) (na-array-set-reflective! t k v) t)
+          ((jolt-nil? t)
+           (throw-jvm 'NullPointerException "Cannot store to array because the array is null"))
+          (else (%na-ref-put! t k v)))))
 (def-var! "jolt.host" "ref-put!" jolt-ref-put!)
 ;; native-op target for the 1-dim (aset arr i v): write through the array-aware
 ;; seam and return the stored value (JVM aset returns the val, not the array).
@@ -511,7 +1278,13 @@
 ;; unboxed write target for (aset ^doubles a i v): direct flvector-set!, returning
 ;; the stored flonum (JVM aset returns the val). Same fixnum-first index path.
 (define (jolt-flaset a i v)
-  (let ((fv (if (flonum? v) v (exact->inexact v))))
+  (let ((fv (if (flonum? v) v (jolt-double v))))
+    (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv))
+
+;; The ^floats store: jolt-flaset rounded to single precision, answering the
+;; double it stored (the back end makes the Float when one is wanted).
+(define (jolt-flaset-float a i v)
+  (let ((fv (flsingle (if (flonum? v) v (jolt-double v)))))
     (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv))
 
 ;; The NON-flvector counterparts, for (aget ^longs a i) / (aset ^ints a i v) /
@@ -551,15 +1324,46 @@
                            (vector-ref v j)
                            (na-oob-throw j (vector-length v))))
           ((bytevector? v) (bytevector-s8-ref v j))
+          ;; A char array has a STRING backing and no hint of its own (:chars is
+          ;; not a boxed-akind), so reaching here means a LYING hint — ^objects
+          ;; on a char[]. Take the checked generic path rather than a raw
+          ;; string-ref, whose range condition host-faults.ss cannot tell from
+          ;; any other string operation's.
+          ((string? v) (ja-ref a j))
           (else (flvector-ref v j)))))
+;; The store narrows to the array's kind first, as the untyped aset does
+;; (na-elem-of): an ^ints store of 3000000000 keeps its low 32 bits and an
+;; ^longs store of 1.5 is 1, rather than the hint letting the raw value in. It
+;; answers what it stored, as the JVM's aset does.
+;; A fixnum already in the kind's range is the common store and goes straight
+;; in; an fxvector backs only long, int and short.
 (define (jolt-vaset a i v)
-  (let ((bk (jolt-array-vec a)) (j (if (fixnum? i) i (exact (na-idx i)))))
-    (if (fxvector? bk)
-        (if (fixnum? v) (fxvector-set! bk j v) (vector-set! (ja-promote! a) j v))
-        (if (and (fixnum? j) (fx<? -1 j (vector-length bk)))
-            (vector-set! bk j v)
-            (na-oob-throw j (vector-length bk))))
-    v))
+  (let ((bk (jolt-array-vec a)))
+    (if (and (fixnum? v) (fxvector? bk) (fixnum? i)
+             (let ((k (jolt-array-kind a)))
+               (or (eq? k 'long)
+                   (if (eq? k 'int) (fx<=? -2147483648 v 2147483647) (fx<=? -32768 v 32767)))))
+        (begin (fxvector-set! bk i v) v)
+        (jolt-vaset-coerce a bk i v))))
+(define (jolt-vaset-coerce a bk i v)
+  (let* ((j (if (fixnum? i) i (exact (na-idx i))))
+         (kind (jolt-array-kind a))
+         ;; ^objects over a typed reference array checks as the untyped aset
+         ;; does, and skips na-elem-of, the identity on any reference kind
+         (x (if (string? kind)
+                (begin (unless (na-store-ok-fast? kind v) (na-ref-store-check! a j kind v)) v)
+                (na-elem-of kind v))))
+    (cond ((fxvector? bk)
+           (if (fixnum? x) (fxvector-set! bk j x) (vector-set! (ja-promote! a) j x)))
+          ((vector? bk)
+           (if (and (fixnum? j) (fx<? -1 j (vector-length bk)))
+               (vector-set! bk j x)
+               (na-oob-throw j (vector-length bk))))
+          ;; a lying hint over a string-backed char array — see jolt-vaget. The
+          ;; else arm used to assume a boxed vector and would read
+          ;; (vector-length bk) off a string.
+          (else (ja-set! a j x)))
+    x))
 
 ;; (aset ^bytes a i v) — the byte kind's own store target, split from jolt-vaset
 ;; rather than folded into it because a byte array is the one kind whose store
@@ -614,9 +1418,10 @@
   (lambda (type-sym val)
     (let ((tname (cond ((string? type-sym) type-sym)
                        ((symbol-t? type-sym) (symbol-t-name type-sym))
+                       ((jclass? type-sym) (jclass-name type-sym))
                        (else #f))))
       (if (and tname (> (string-length tname) 0) (char=? (string-ref tname 0) #\[))
-          (and (jolt-array? val) (string=? (na-array-class-name val) tname))
+          (and (jolt-array? val) (jclass-name-assignable? tname (na-array-class-name val)))
           'pass))))
 
 ;; clojure.java.io/reader over a char-array reads its chars (the JVM char[] branch).
@@ -625,12 +1430,19 @@
 ;; element values ((line-seq (io/reader (.getBytes "a\nb"))) was ("971098")).
 ;; Every other array kind goes to jolt-io-reader, whose byte[] arm decodes it and
 ;; which refuses the rest the way the JVM does.
+;; A char[] is characters already, so :encoding has nothing to decode -- but the
+;; options are still checked, as io/reader checks them for any source.
 (def-var! "clojure.java.io" "reader"
-  (lambda (x)
+  (lambda (x . opts)
     (if (and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
-        (host-new "StringReader"
-                  (apply string-append (map jolt-str-render-one (seq->list (jolt-seq x)))))
-        (jolt-io-reader x))))
+        (begin
+          (io-opts-check! opts)
+          ;; a BufferedReader over the chars on the JVM
+          (let ((r (host-new "StringReader"
+                             (apply string-append (map jolt-str-render-one (seq->list (jolt-seq x)))))))
+            (vector-set! (jhost-state r) 3 #t)
+            r))
+        (apply jolt-io-reader x opts))))
 
 ;; --- bind into clojure.core -------------------------------------------------
 (for-each (lambda (p) (def-var! "clojure.core" (car p) (cdr p)))
@@ -650,11 +1462,7 @@
     (cons "bytes" na-bytes) (cons "bytes?" na-bytes?)
     (cons "booleans" na-identity) (cons "ints" na-identity) (cons "longs" na-identity)
     (cons "shorts" na-identity) (cons "doubles" na-identity) (cons "floats" na-identity)
-    (cons "chars" na-identity) (cons "byte" na-byte) (cons "short" na-short)
-    (cons "chunk-buffer" na-chunk-buffer) (cons "chunk-append" na-chunk-append)
-    (cons "chunk" na-chunk) (cons "chunk-cons" na-chunk-cons)
-    (cons "chunk-first" na-chunk-first) (cons "chunk-rest" na-chunk-rest)
-    (cons "chunk-next" na-chunk-next) (cons "chunked-seq?" na-chunked-seq?)))
+    (cons "chars" na-identity) (cons "byte" na-byte) (cons "short" na-short)))
 
 ;; --- clojure.java.io/copy ---------------------------------------------------
 ;; Copy src -> dst, JVM-style. Raw bytes (byte-array / bytevector / string) and a
@@ -704,9 +1512,14 @@
                                   (na-make-array component len))))
         (cons "getLength" (lambda (arr) (->num (ja-len (na-need-array arr)))))
         (cons "get" (lambda (arr i) (ja-ref (na-need-array arr) (na-idx i))))
-        (cons "set" (lambda (arr i v) (na-array-set! (na-need-array arr) (na-idx i) v) jolt-nil)))))
+        (cons "set" (lambda (arr i v) (na-array-set-reflective! (na-need-array arr) (na-idx i) v) jolt-nil)))))
   (register-class-statics! "Array" statics)
   (register-class-statics! "java.lang.reflect.Array" statics))
+
+;; RT.EMPTY_ARRAY is a single zero-length Object[], including through reflection.
+(let ((fields (list (cons "EMPTY_ARRAY" (na-object-array 0)))))
+  (register-class-statics! "RT" fields)
+  (register-class-statics! "clojure.lang.RT" fields))
 
 ;; java.lang.reflect.Field over the modeled class registry: getDeclaredFields on
 ;; a Class naming a deftype/defrecord returns its declared fields, each
@@ -828,6 +1641,8 @@
 ;; procedure as well as the name, and pairing them here is one table walk instead
 ;; of a walk plus a lookup per hit.
 (define (class-static-members cls want-methods?)
+  ;; reflection reads the registries a lazy host shim fills when it loads
+  (lazy-shims-class! cls)
   (let ((h (lookup-class class-statics-tbl cls)))
     (if (not h) '()
         (let-values (((ks vs) (hashtable-entries h)))
@@ -864,7 +1679,8 @@
                                         (static-field-names-of cls)))
                        (statics (map (lambda (p) (class-static-field-obj cls (car p)))
                                      (class-static-members cls #f))))
-                  (make-jolt-array (list->vector (append declared registered statics)) 'objects))))
+                  (make-jolt-array (list->vector (append declared registered statics))
+                                   "java.lang.reflect.Field"))))
         (cons "getDeclaredField"
               (lambda (self name)
                 (cond ((lookup-static-field (jclass-name self) name)
@@ -978,12 +1794,12 @@
               (lambda (self)
                 (make-jolt-array
                  (make-vector (reflect-method-arity self) (jolt-class-for "java.lang.Object"))
-                 'objects)))
+                 "java.lang.Class")))
         ;; jolt's registries carry no return or throws signature; Object and empty
         ;; are the honest answers, and they are what the JVM reports for an
         ;; Object-returning method with no checked exceptions anyway.
         (cons "getReturnType" (lambda (self) (jolt-class-for "java.lang.Object")))
-        (cons "getExceptionTypes" (lambda (self) (make-jolt-array (vector) 'objects)))
+        (cons "getExceptionTypes" (lambda (self) (make-jolt-array (vector) "java.lang.Class")))
         ;; public, plus static for a class-statics entry — the bit clojure.reflect
         ;; renders as :static and every "is this a static method" filter reads.
         (cons "getModifiers" (lambda (self) (->num (if (reflect-method-static? self) 9 1))))
@@ -995,11 +1811,7 @@
         ;; caller spelling out arguments passes them straight through.
         (cons "invoke"
               (lambda (self target . args)
-                (let ((as (if (and (= 1 (length args)) (jolt-array? (car args)))
-                              (ja->list (car args))
-                              (if (and (= 1 (length args)) (jolt-nil? (car args)))
-                                  '()
-                                  args))))
+                (let ((as (reflect-varargs args)))
                   (if (reflect-method-static? self)
                       (apply (reflect-method-fn self) as)
                       (apply (reflect-method-fn self) target as)))))
@@ -1019,6 +1831,7 @@
 ;; tag -> (proto -> (method-name -> fn)); a name declared by two protocols
 ;; surfaces once per declaration, as it does on the JVM for two interfaces.
 (define (class-method-array cls)
+  (lazy-shims-class! (jclass-name cls))
   (let* ((nm (jclass-name cls))
          (fqn (jch-fqn-of-simple nm))
          (ti (or (hashtable-ref type-registry nm #f)
@@ -1026,25 +1839,35 @@
          (acc '()))
     (define (add! owner name f static?)
       (set! acc (cons (make-jhost "reflect-method" (vector owner name f static?)) acc)))
+    ;; The protocol registry's methods — but only the ones the type DECLARES.
+    ;; An extend/extend-type/extend-protocol implementation is filed in the same
+    ;; registry and is not a member of the class: the JVM's extend writes the
+    ;; protocol's method table and leaves the class alone, so reflection over a
+    ;; type that was merely extended reports nothing new (and never either of
+    ;; the bookkeeping marks jolt files beside those methods).
     (when ti
       (let-values (((protos impls) (hashtable-entries ti)))
         (vector-for-each
          (lambda (proto pi)
-           (let-values (((names fns) (hashtable-entries pi)))
-             (vector-for-each (lambda (n f) (add! nm n f #f)) names fns)))
+           (unless (extend-impl-table? pi)
+             (let-values (((names fns) (hashtable-entries pi)))
+               (vector-for-each
+                (lambda (n f)
+                  (unless (or (string=? n extend-mark) (string=? n inline-mark))
+                    (add! nm n f #f)))
+                names fns))))
          protos impls)))
     ;; the shim's instance methods, for a class a jhost tag models. Two tags can
     ;; name one class, so both are walked; a name registered under both surfaces
-    ;; twice, as an interface method inherited twice does on the JVM.
+    ;; twice, as an interface method inherited twice does on the JVM. A tag's
+    ;; entries include what it inherits (derive-host-methods!), an override once,
+    ;; as getMethods lists a superclass's public methods on the JVM.
     (for-each
      (lambda (tag)
-       (let ((h (hashtable-ref host-methods-tbl tag #f)))
-         (when h
-           (let-values (((names fns) (hashtable-entries h)))
-             (vector-for-each (lambda (n f) (add! nm n f #f)) names fns)))))
+       (for-each (lambda (e) (add! nm (car e) (cdr e) #f)) (host-method-entries tag)))
      (jhost-tags-for-fqn fqn))
     (for-each (lambda (p) (add! nm (car p) (cdr p) #t)) (class-static-members nm #t))
-    (make-jolt-array (list->vector (reverse acc)) 'objects)))
+    (make-jolt-array (list->vector (reverse acc)) "java.lang.reflect.Method")))
 
 ;; ---- Reflector/getMethods (SCI's reflective lookup) -------------------------
 ;; SCI's interpreter (sci.impl.reflector) resolves a method call by asking
@@ -1083,3 +1906,267 @@
 (register-class-statics!
  "clojure.lang.Reflector"
  (list (cons "getMethods" reflect-get-methods)))
+
+;; --- native regions (stdlib/jolt/native) ------------------------------------
+;; A region call (the backend's :native-region lowering) passes each argument
+;; through one of these before C runs, so a linked region and a JIT'd one see
+;; the same coerced values and fail the same way. A ^long or
+;; ^double parameter converts as clojure.core/long and double do; a ^boolean
+;; one must be a boolean; a ^doubles one must be a double-array whose backing
+;; is still an flvector. jolt widens a double-array's backing to a plain vector
+;; when a non-number is stored into it, and C reads the argument as raw flvector
+;; memory, so that case is refused here rather than read.
+(define (jolt-native-arg-long x) (if (fixnum? x) x (jolt-long-cast x)))
+(define (jolt-native-arg-double x) (if (flonum? x) x (jolt-double x)))
+;; What a refused argument is, for the message: its class, or nil.
+(define (jolt-native-arg-what x)
+  (if (jolt-nil? x) "nil" (jolt-class-name x)))
+(define (jolt-native-arg-bool x)
+  (if (boolean? x)
+      x
+      (throw-jvm 'ClassCastException
+                 (string-append "native region: a ^boolean parameter got "
+                                (jolt-native-arg-what x)))))
+;; Each array check answers the backing it tested, which the call site hands C:
+;; read once, since another thread's store can widen the array's backing to a
+;; plain vector, and a second read after the check would pass that to C.
+(define (jolt-native-arg-doubles a)
+  (if (not (and (jolt-array? a) (eq? (jolt-array-kind a) 'double)))
+      (throw-jvm 'ClassCastException
+                 (string-append "native region: a ^doubles parameter got "
+                                (jolt-native-arg-what a)))
+      (let ((v (jolt-array-vec a)))
+        (if (flvector? v)
+            v
+            (throw-jvm 'IllegalArgumentException
+                       "native region: this double-array holds a value that is not a double")))))
+;; A ^longs parameter: a long-array still backed by an fxvector, which C reads
+;; and writes as fixnums. jolt widens the backing to a plain vector once a value
+;; leaves the fixnum range (or a non-number is stored); that array is refused.
+(define (jolt-native-arg-longs a)
+  (if (not (and (jolt-array? a) (eq? (jolt-array-kind a) 'long)))
+      (throw-jvm 'ClassCastException
+                 (string-append "native region: a ^longs parameter got "
+                                (jolt-native-arg-what a)))
+      (let ((v (jolt-array-vec a)))
+        (if (fxvector? v)
+            v
+            (throw-jvm 'IllegalArgumentException
+                       "native region: this long-array holds a value outside the fixnum range")))))
+;; A ^bytes parameter: a byte-array, whose backing is always a bytevector of
+;; signed bytes, which C reads in place and never writes.
+(define (jolt-native-arg-bytes a)
+  (let ((v (and (jolt-array? a) (eq? (jolt-array-kind a) 'byte) (jolt-array-vec a))))
+    (if (bytevector? v)
+        v
+        (throw-jvm 'ClassCastException
+                   (string-append "native region: a ^bytes parameter got "
+                                  (jolt-native-arg-what a))))))
+;; An owned array result arrives as the region's malloc'd buffer PTR, which the
+;; stub copies into a fresh Scheme array and frees. Until the copy has freed
+;; it, a failure (the Scheme heap out of room for the array) frees it first.
+(define (jolt-native-holding ptr free thunk)
+  (guard (e (#t (free ptr) (raise e))) (thunk)))
+;; An owned double-array result: C copies the buffer in and frees it.
+(define (jolt-native-wrap-doubles n ptr copy-out free)
+  (let ((fv (jolt-native-holding ptr free (lambda () (make-flvector n)))))
+    (copy-out fv ptr n)
+    (make-jolt-array fv 'double)))
+;; An owned long-array result: C fills an fxvector and frees its buffer, or,
+;; when a value is past the fixnum range, answers that index and leaves the
+;; buffer; the array is then built through jolt's own store, which widens.
+(define (jolt-native-wrap-longs n ptr copy-out elem free)
+  (let* ((fx (jolt-native-holding ptr free (lambda () (make-fxvector n 0))))
+         (bad (copy-out fx ptr n)))
+    (if (fx= bad -1)
+        (make-jolt-array fx 'long)
+        (let ((a (jolt-native-holding ptr free
+                   (lambda ()
+                     (let ((a (na-long-array n)))
+                       (do ((i 0 (fx+ i 1))) ((fx= i n)) (jolt-aset3 a i (elem ptr i)))
+                       a)))))
+          (free ptr)
+          a))))
+
+;; Every region whose call site has loaded, sym -> C source, for jolt build to
+;; compile and link and for the JIT. Registered when the site's top-level form
+;; loads, so a build served from the AOT cache sees the same set as one that
+;; macroexpanded. Kept for the life of the process, as the JIT's code is: a
+;; program that makes regions at runtime (native-fn) holds each distinct one.
+;; The table answers a lookup; the list keeps the order they loaded in.
+(define jolt-native-regions '())
+(define jolt-native-region-table (make-hashtable string-hash string=?))
+(define jolt-native-regions-mutex (make-mutex))
+;; A name is a hash of the C, so the same name with other C is a collision:
+;; raised, since the second region would otherwise run the first one's code.
+(define (jolt-native-register! sym src)
+  (let ((clash
+         (jolt-with-mutex jolt-native-regions-mutex
+           (let ((had (hashtable-ref jolt-native-region-table sym #f)))
+             (cond
+               ((not had)
+                (hashtable-set! jolt-native-region-table sym src)
+                (set! jolt-native-regions (cons (cons sym src) jolt-native-regions))
+                #f)
+               (else (not (string=? had src))))))))
+    (when clash
+      (throw-jvm 'IllegalStateException
+                 (string-append "native region " sym
+                                ": another region's C has the same name (a hash collision);"
+                                " change either region")))))
+(define (jolt-native-registered)
+  (jolt-with-mutex jolt-native-regions-mutex (reverse jolt-native-regions)))
+(define (jolt-native-source sym)
+  (jolt-with-mutex jolt-native-regions-mutex
+    (hashtable-ref jolt-native-region-table sym #f)))
+
+;; --- the JIT ------------------------------------------------------------------
+;; A region not linked into this process (the REPL, jolt run, the build process
+;; itself) is compiled here by MIR's C compiler (host/chez/stub/jolt_mir.c), from
+;; the same C a build links, the first time its call site loads. The release
+;; jolt links MIR in; anything else loads the object JOLT_MIR_LIB names, which
+;; bin/jolt points at the checkout's target/mir/libjoltmir (make mirlib). There
+;; is no default path: one relative to the working directory would let a binary
+;; jolt build made (which carries no MIR, every region its program loads being
+;; linked into it) load whatever library sits under target/mir where it runs.
+(define (jolt-mir-object-path)
+  (let ((env (getenv "JOLT_MIR_LIB")))
+    (and env (not (string=? env "")) env)))
+
+;; #(compile lookup error resolver-entry cpu-features feature-name) once MIR is
+;; found, 'none when it is not
+(define jolt-mir-procs #f)
+(define jolt-mir-mutex (make-mutex))
+(define (jolt-mir-find!)
+  (unless (sa-foreign-entry? "jolt_mir_compile")
+    (let ((path (jolt-mir-object-path)))
+      (when (and path (file-exists? path))
+        (guard (e (#t #f)) (sa-load-shared-object path)))))
+  (if (sa-foreign-entry? "jolt_mir_compile")
+      ;; by address, not by name: a named foreign reference is a load-time
+      ;; relocation on Windows, which aborts the boot when the symbol is absent
+      (vector (sa-foreign-procedure (sa-foreign-entry-address "jolt_mir_compile") (string uptr) uptr)
+              (sa-foreign-procedure (sa-foreign-entry-address "jolt_mir_lookup") (uptr string) uptr)
+              (sa-foreign-procedure (sa-foreign-entry-address "jolt_mir_error") () string)
+              ;; java/ffi.ss, which loads after this file and before any region runs
+              (jolt-mir-resolver-entry)
+              (sa-foreign-procedure (sa-foreign-entry-address "jolt_mir_cpu_features") () integer-64)
+              (sa-foreign-procedure (sa-foreign-entry-address "jolt_mir_feature_name") (integer-64) string))
+      'none))
+
+;; base sym -> MIR module address, or a string: why the region has no code
+;; here. A failure is kept with the library set it failed against
+;; (jolt-mir-libraries): a region whose C calls a defextern no library defined
+;; yet compiles again once ffi/load-library (or a :jolt/native) has opened
+;; another, rather than failing for the rest of the process.
+(define jolt-mir-modules (make-hashtable string-hash string=?))
+(define jolt-mir-failed-at (make-hashtable string-hash string=?))
+
+;; How many native libraries this process has opened (java/ffi.ss, which loads
+;; after this file): the set only grows, so its size says when it changed.
+(define (jolt-mir-libraries)
+  (length (or (vector-ref ffi-native-handles 0) '())))
+
+(define (jolt-mir-module base)
+  (jolt-with-mutex jolt-mir-mutex
+    (let ((had (hashtable-ref jolt-mir-modules base #f)))
+      (if (and had (not (and (string? had)
+                             (not (eqv? (hashtable-ref jolt-mir-failed-at base #f)
+                                        (jolt-mir-libraries))))))
+          had
+          (let ((libs (jolt-mir-libraries))
+                (m (jolt-mir-compile base)))
+            (hashtable-set! jolt-mir-modules base m)
+            (if (string? m)
+                (hashtable-set! jolt-mir-failed-at base libs)
+                (hashtable-delete! jolt-mir-failed-at base))
+            m)))))
+
+(define (jolt-mir-compile base)
+  (let ((src (jolt-native-source base)))
+    (if src
+        (jolt-mir-compile-source src)
+        "its C source was never registered")))
+
+;; SRC, C, compiled by MIR: the module, whose functions jolt-mir-lookup finds,
+;; or a string, why there is none. Called under jolt-mir-mutex; the native gate
+;; (test/chez/native-test.clj) calls it directly, from one thread.
+(define (jolt-mir-compile-source src)
+  (unless jolt-mir-procs (set! jolt-mir-procs (jolt-mir-find!)))
+  (if (eq? jolt-mir-procs 'none)
+      (string-append "it is not linked into this binary, and this process has no JIT"
+                     (let ((path (jolt-mir-object-path)))
+                       (if path
+                           (string-append " (MIR: " path " not found)")
+                           " (no MIR linked in, and JOLT_MIR_LIB is unset)")))
+      ;; interrupts off across the call: the resolver re-enters Scheme with C
+      ;; frames on the stack, where no fiber may switch out
+      (let ((m (begin (disable-interrupts)
+                      (let ((m ((vector-ref jolt-mir-procs 0) src (vector-ref jolt-mir-procs 3))))
+                        (enable-interrupts)
+                        m))))
+        (if (eqv? m 0)
+            (string-append "the JIT could not compile it: " ((vector-ref jolt-mir-procs 2)))
+            m))))
+
+;; The address of the function NAME in MODULE, or #f.
+(define (jolt-mir-lookup m name)
+  (let ((p ((vector-ref jolt-mir-procs 1) m name)))
+    (and (not (eqv? p 0)) p)))
+
+;; The C entry's address: linked into this process (a jolt build binary), else
+;; JIT-compiled, else #f, when the call site raises jolt-native-unavailable.
+;; Resolved once per site, when its top-level form loads.
+(define (jolt-native-entry sym)
+  (cond
+    ((sa-foreign-entry? sym) (sa-foreign-entry-address sym))
+    ((< (string-length sym) 19) #f)
+    (else
+     (let ((m (jolt-mir-module (substring sym 0 19))))
+       (and (not (string? m)) (jolt-mir-lookup m sym))))))
+
+;; jolt.native/jit?: whether this process can compile a region (it has MIR).
+(define (jolt-native-jit?)
+  (jolt-with-mutex jolt-mir-mutex
+    (unless jolt-mir-procs (set! jolt-mir-procs (jolt-mir-find!)))
+    (not (eq? jolt-mir-procs 'none))))
+
+;; jolt.native/cpu-features: the C macro of each CPU feature the JIT defines
+;; when it compiles a region here (jolt_mir.c), as a jolt vector of strings;
+;; empty without a JIT.
+(define (jolt-native-cpu-features)
+  (if (jolt-native-jit?)
+      (let ((bits ((vector-ref jolt-mir-procs 4))) (name (vector-ref jolt-mir-procs 5)))
+        (make-pvec
+         (list->vector
+          (let loop ((k 0) (acc '()))
+            (let ((m (name k)))
+              (cond ((not m) (reverse acc))
+                    ((logbit? k bits) (loop (+ k 1) (cons m acc)))
+                    (else (loop (+ k 1) acc))))))))
+      (make-pvec (vector))))
+
+;; A region call whose entry did not resolve.
+(define (jolt-native-unavailable sym)
+  (let ((m (jolt-with-mutex jolt-mir-mutex (hashtable-ref jolt-mir-modules sym #f))))
+    (throw-jvm 'UnsupportedOperationException
+               (string-append "native region " sym " has no native code here: "
+                              (if (string? m) m "its entry did not resolve")))))
+
+;; jolt.native/linked-regions: each loaded region as [sym how], how being
+;; "linked" (compiled into this binary), "jit" (compiled in this process), or
+;; nil, as a jolt vector of vectors (a Scheme list does not cross into jolt as
+;; a seq).
+(define (jolt-native-linked)
+  (make-pvec (list->vector
+              (map (lambda (r)
+                     (let ((sym (car r)))
+                       (make-pvec (vector sym
+                                          (cond ((sa-foreign-entry? sym) "linked")
+                                                ((jolt-native-entry sym) "jit")
+                                                (else jolt-nil))))))
+                   (jolt-native-registered)))))
+
+;; records-interop.ss jolt-checkcast-kind: an array's element kind, for the
+;; cast a resolved call emits on a primitive array parameter.
+(set! jolt-array-kind-of (lambda (x) (and (jolt-array? x) (jolt-array-kind x))))

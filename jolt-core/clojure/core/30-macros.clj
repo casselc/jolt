@@ -1,3 +1,8 @@
+;;   Portions of this file are from Clojure's src/clj/clojure/core.clj,
+;;   Copyright (c) Rich Hickey. All rights reserved.
+;;   The use and distribution terms for that software are covered by the
+;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
+
 ;; clojure.core — macro tier. Macros expressed in Clojure (defmacro + syntax-quote).
 ;; Loaded after the fn tiers, so a macro here may use any already-frozen core
 ;; fn/macro.
@@ -100,12 +105,21 @@
 ;; A symbol naming a PROTOCOL passes its ns-qualified key instead of the bare
 ;; name, so (instance? Shape x) asks about the Shape of THIS namespace — the JVM
 ;; resolves the same symbol to one specific generated interface.
+;; A type argument that is not a class name the macro resolves itself -- a local,
+;; an expression, a protocol's var (ns/P, or a bare P naming it; its value is the
+;; protocol's map), any non-symbol -- is cast to Class at run time, as the JVM's
+;; isInstance does (jolt.host/class-arg). A protocol's INTERFACE, the dotted
+;; my.ns.P, is a class name.
 (defmacro instance? [t x]
-  (let [local? (or (seq? t) (contains? &env t))
-        pkey (when (and (symbol? t) (not local?)) (jolt.host/protocol-key-of t))]
+  (let [local? (or (seq? t) (contains? &env t) (not (symbol? t)))
+        pkey (when (and (symbol? t) (not local?)) (jolt.host/protocol-key-of t))
+        pvar? (and pkey (or (namespace t) (not (some #(= % \.) (name t)))))]
     (cond
-      local? `(instance-check ~t ~x)
+      (or local? pvar?) `(instance-check (jolt.host/class-arg ~t) ~x)
       pkey `(instance-check ~pkey ~x)
+      ;; an array class symbol (String/1, long/2) evaluates to its Class
+      (and (symbol? t) (namespace t) (contains? #{"1" "2" "3" "4" "5" "6" "7" "8" "9"} (name t)))
+      `(instance-check ~t ~x)
       (and (symbol? t)
            (when-let [v (clojure.core/resolve t)]
              ;; resolve hands back the class itself for a class mapping; a var
@@ -127,7 +141,9 @@
 ;; became the recur TARGET: (loop [] (locking o (recur))) spun forever instead of
 ;; being refused.
 (defmacro locking [x & body]
-  `(jolt.host/with-monitor ~x (fn* [] (try ~@body))))
+  ;; the thunk is no class of the reference's (it has a let and a try), so it
+  ;; names nothing (jolt.analyzer *objx*)
+  `(jolt.host/with-monitor ~x (~(with-meta 'fn* {:jolt/same-objx true}) [] (try ~@body))))
 
 ;; STM macros over the host transaction seams (refs.ss). sync keeps the
 ;; reference's (sync flags & body) shape — flags are ignored, like the JVM.
@@ -377,11 +393,21 @@
 ;; Dynamic binding: install a thread-binding frame of var->value (array-map keeps
 ;; var-get happy, unlike a phm), restore on exit.
 (defmacro binding [bindings & body]
-  (let [pairs (reduce (fn [acc p] (conj (conj acc `(var ~(first p))) (second p)))
-                      [] (partition 2 bindings))]
-    `(let* [frame# (array-map ~@pairs)]
-       (push-thread-bindings frame#)
-       (try (do ~@body) (finally (pop-thread-bindings))))))
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (even? (count bindings)) "an even number of forms in binding vector")
+  (if (= 2 (count bindings))
+    ;; one var: pushed without the frame map (dyn-binding.ss jolt-push-binding1!).
+    ;; let*, not do: a top-level do is split into separate top-level forms, which
+    ;; would drop the record of this expansion an error report names
+    `(let* []
+       (jolt.host/push-binding1! (var ~(first bindings)) ~(second bindings))
+       (try (do ~@body) (finally (pop-thread-bindings))))
+    (let [pairs (reduce (fn [acc p] (conj (conj acc `(var ~(first p))) (second p)))
+                        [] (partition 2 bindings))]
+      `(let* [frame# (array-map ~@pairs)]
+         (push-thread-bindings frame#)
+         (try (do ~@body) (finally (pop-thread-bindings)))))))
 
 ;; condp: clauses are test-expr result-expr, or test-expr :>> result-fn (calls
 ;; result-fn on the truthy (pred test-expr value)); a lone trailing expr is the
@@ -427,6 +453,79 @@
               (conj (pop acc) (conj (peek acc) x))))
           [] items))
 
+;; deftype, defrecord and reify read their specs as the reference's parse-impls
+;; does: into a map from each interface or protocol head, as written, to the
+;; methods after it. A head named twice keeps the LAST run of methods, in the
+;; first one's place, and the earlier run is gone, every method of it.
+(defn- impl-groups [items]
+  (reduce (fn [acc g]
+            (let [i (loop [i 0]
+                      (cond (= i (count acc)) nil
+                            (= (first (nth acc i)) (first g)) i
+                            :else (recur (inc i))))]
+              (if i (assoc acc i g) (conj acc g))))
+          [] (group-by-head items)))
+
+;; The descriptor a class file gives a method parameter or return of this hint, as
+;; the JVM's ClassFormatError prints it: a primitive's letter, else the class with
+;; dots. No hint is Object.
+(defn- method-type-descriptor [tag]
+  (let [t (when tag (str tag))
+        prims {"long" "J" "double" "D" "int" "I" "boolean" "Z" "float" "F"
+               "short" "S" "byte" "B" "char" "C" "void" "V"}]
+    (cond
+      (nil? t) "Ljava.lang.Object;"
+      (get prims t) (get prims t)
+      (some #{\.} t) (str "L" t ";")
+      :else (str "Ljava.lang." t ";"))))
+
+;; A method's parameter descriptors, the receiver left out.
+(defn- method-param-descriptors [argv]
+  (apply str (map (fn [p] (method-type-descriptor (:tag (meta p)))) (rest argv))))
+
+;; deftype, defrecord and reify merge every method body sharing a NAME into one
+;; multi-arity fn, which dispatches by argument count alone. Two methods of one
+;; name, arity and parameter types are one method declared twice, which the JVM
+;; refuses when it loads the class (ClassFormatError); jolt refuses it with the
+;; JVM's message as the macro expands. Two that differ in a parameter's TYPE are
+;; overloads the JVM tells apart -- gvec's Vec has Collection's (remove [_ o])
+;; and List's (remove [_ ^int i]) -- and jolt cannot: the first declared answers
+;; every call of that count (known-divergences :host-model), and the later one is
+;; dropped here rather than emitted as a second same-arity clause the analyzer
+;; rejects in a hand-written fn*.
+;;
+;; specs are method specs, (name [params] body*); the result maps each name to
+;; the specs kept for it, in order. class-file names the class as the JVM's
+;; message does.
+(defn- merge-method-specs [class-file specs]
+  (reduce (fn [m spec]
+            (let [nm (name (first spec))
+                  argv (nth spec 1)
+                  prev (get m nm [])
+                  same-count (filter (fn [s] (= (count (nth s 1)) (count argv))) prev)
+                  sig (method-param-descriptors argv)]
+              (cond
+                (empty? same-count) (assoc m nm (conj prev spec))
+                (some (fn [s] (= sig (method-param-descriptors (nth s 1)))) same-count)
+                (throw (ex-info (str "Duplicate method name \"" nm "\" with signature \"("
+                                     sig ")"
+                                     (method-type-descriptor
+                                       (or (:tag (meta (first spec)))
+                                           (get {"toString" "String" "hashCode" "int"
+                                                 "equals" "boolean"} nm)))
+                                     "\" in class file " class-file)
+                                {:jolt.error/kind :analyze/duplicate-method
+                                 :jolt.error/type :analysis-error}))
+                :else m)))
+          {} specs))
+
+;; The class file a deftype in the current namespace is written to, as the JVM's
+;; message names it: the namespace munged into a package path, the type's name as
+;; written.
+(defn- type-class-file [tname]
+  (str (apply str (map (fn [c] (cond (= c \-) \_ (= c \.) \/ :else c)) (str *ns*)))
+       "/" (name tname)))
+
 ;; clojure.core/maybe-destructured, for deftype/defrecord method params: a param
 ;; that is not a symbol becomes a gensym, destructured in a let the caller wraps
 ;; the body in. Returns [param-vector let-bindings]. core.logic's Substitutions
@@ -442,6 +541,15 @@
           (recur (next ps) (conj nps g) (conj (conj lets (first ps)) g))))
       [nps lets])))
 
+;; deftype/defrecord rename each _ param to a fresh symbol so two of them don't
+;; collide on the field binds, but _ is still a binding the body can read: on the
+;; JVM it names the last _ param, as (fn [_ _] _) does. PARAMS is the method's
+;; params as written, RENAMED the same vector after renaming.
+(declare keep)
+(defn- underscore-rebind [params renamed body]
+  (let [g (last (keep (fn [[p r]] (when (= p (quote _)) r)) (map vector params renamed)))]
+    (if g (list (list* 'clojure.core/let [(quote _) g] body)) body)))
+
 ;; Every symbol a destructuring pattern binds (a superset: an :or default's own
 ;; symbols come along, which only makes the mutable-field live-read rewrite skip
 ;; a name it would have rewritten). Used to shadow those names against the fields.
@@ -451,6 +559,252 @@
     (vector? x) (vec (mapcat pattern-syms x))
     (map? x) (vec (mapcat pattern-syms (vals x)))
     :else []))
+
+;; deftype's own reader-meta strip: the reader yields a (with-meta sym m) form
+;; for e.g. (deftype ^{:doc …} Foo …), so (name …) must see the bare symbol.
+(defn- strip-with-meta-form [x]
+  (if (and (seq? x) (symbol? (first x)) (= "with-meta" (name (first x))))
+    (second x) x))
+
+;; per-field TYPE HINT: ^Vec3 origin -> "Vec3" (a record type
+;; name), ^:num x -> "num", else nil. Lets the inference know a field's
+;; exact type up front, so reading it back carries that type (not :any) —
+;; the key to fast nested-record code.
+(defn- deftype-field-tag [f]
+  (let [mt (meta f)]
+    (cond (and mt (:tag mt)) (name (:tag mt))   ; symbol or string -> string
+          (and mt (:num mt)) "num"
+          :else nil)))
+
+;; per-field MUTABILITY: ^:unsynchronized-mutable / ^:volatile-
+;; mutable marks a field set!-able. A type with any mutable field opts out
+;; of the immutable shape-rec layout and uses the mutable table form, so
+;; set! can mutate it (the ctor reads this vector).
+(defn- deftype-field-mutable? [f]
+  (let [mt (meta f)]
+    (if (and mt (or (:unsynchronized-mutable mt)
+                    (:volatile-mutable mt)))
+      true false)))
+
+;; The name of a non-empty list form's symbol head, else nil.
+(defn- form-head-name [form]
+  (when (and (seq? form) (seq form) (symbol? (first form)))
+    (name (first form))))
+
+;; A deftype method's read or write of its own field FLD, at PLACE ([index
+;; field-count]): (__deftype-slot inst :f i n) for an immutable field,
+;; (__deftype-mutable-slot inst :f i n) for a live read of a mutable one -- not a
+;; pure call, so nothing moves it across a set! -- and (__deftype-slot-set! inst
+;; :f i n v).
+;; The field is still named, so anything that cannot use the place (an instance
+;; of an older definition of the type, a call that is not open-coded) finds it by
+;; name; the place lets the back end read the slot directly (backend_scheme.clj
+;; emit-deftype-slot-read).
+(defn- deftype-slot-form [op inst fld place more]
+  (list* (symbol "clojure.core" op) inst (keyword (name fld)) (nth place 0) (nth place 1) more))
+
+;; True when x names a mutable field no local shadows. mplace answers a mutable
+;; field's place in the type, [index field-count], and nil for anything else.
+(defn- live-field? [mplace shadowed x]
+  (and (symbol? x) (mplace x) (not (contains? shadowed x))))
+
+;; rewrite a method body: (set! mut-field v) -> an in-place slot write
+;; (__deftype-slot-set!), and a READ of a mutable field -> a slot read
+;; (__deftype-mutable-slot) so it observes the live value after a set! (the
+;; double-checked-locking idiom re-reads a field after taking a lock). Both
+;; carry the field's place, which the back end reads the slot by. Immutable
+;; fields stay let-bound (captured once is correct and cheaper). Tracks lexical
+;; shadowing through let/loop/fn/letfn so a same-named local wins over a field.
+;; mplace gives a mutable field of the type being defined its place.
+(declare rewrite-field-access)
+
+;; let/loop-style vector-binding forms: rewrite inits, then shadow the
+;; bound names in the body.
+(defn- rewrite-binding-form [mplace inst shadowed form]
+  (let [rw (fn [sh x] (rewrite-field-access mplace inst sh x))
+        bv (second form) n (count bv)
+        bv' (loop [i 0 acc []]
+              (if (< i n)
+                (recur (+ i 2)
+                       (let [a (conj acc (nth bv i))]
+                         (if (< (inc i) n) (conj a (rw shadowed (nth bv (inc i)))) a)))
+                acc))
+        sh (loop [i 0 acc shadowed]
+             (if (< i n)
+               (recur (+ i 2) (if (symbol? (nth bv i)) (conj acc (nth bv i)) acc))
+               acc))]
+    (cons (first form) (cons bv' (map (fn [x] (rw sh x)) (drop 2 form))))))
+
+;; fn/fn*: shadow each arity's params in its body.
+(defn- rewrite-fn-form [mplace inst shadowed form]
+  (let [head (first form) tail (rest form)
+        named? (and (seq tail) (symbol? (first tail)))
+        fname (when named? (first tail))
+        arts (if named? (rest tail) tail)
+        psyms (fn [pv] (loop [p (seq pv) acc shadowed]
+                         (if p
+                           (recur (next p)
+                                  (if (and (symbol? (first p)) (not= (name (first p)) "&"))
+                                    (conj acc (first p)) acc))
+                           acc)))
+        do-art (fn [ar] (cons (first ar) (map (fn [x] (rewrite-field-access mplace inst (psyms (first ar)) x))
+                                              (rest ar))))
+        arts' (if (vector? (first arts)) (do-art arts) (map do-art arts))]
+    (concat (list head) (when named? (list fname)) arts')))
+
+;; A rewritten list keeps the reader position of the list it replaces, so a
+;; method body's calls report their own lines in a backtrace, and the runtime
+;; specializer has the positions to give an inlined copy (#1861). Rebuilt by
+;; map, every list lost it.
+(declare rewrite-field-access*)
+(defn- rewrite-field-access [mplace inst shadowed form]
+  (let [r (rewrite-field-access* mplace inst shadowed form)
+        m (when (seq? form) (meta form))]
+    (if (and m (:line m) (seq? r) (not (identical? r form)))
+      (with-meta (apply list r) (merge m (meta r)))
+      r)))
+
+(defn- rewrite-field-access* [mplace inst shadowed form]
+  (let [rw (fn [x] (rewrite-field-access mplace inst shadowed x))
+        h (form-head-name form)]
+    (cond
+      (and (= "set!" h) (live-field? mplace shadowed (second form)))
+      (deftype-slot-form "__deftype-slot-set!" inst (second form) (mplace (second form))
+                         (list (rw (nth form 2))))
+      (and (contains? #{"let" "let*" "loop" "binding" "when-let" "if-let"
+                        "when-some" "if-some"} h)
+           (vector? (second form)))
+      (rewrite-binding-form mplace inst shadowed form)
+      (contains? #{"fn" "fn*"} h)
+      (rewrite-fn-form mplace inst shadowed form)
+      ;; (. obj member args*) / (. obj (method args*)): the member position
+      ;; names a field or method, it is not a value — rewrite the object and
+      ;; argument positions only. Without this a member named like a mutable
+      ;; field ((. this v)) had its member symbol rewritten into a field
+      ;; read, producing (. this (.-v this)).
+      (and (= "." h) (>= (count form) 3) (symbol? (nth form 2)))
+      (concat (list (first form) (rw (second form)) (nth form 2))
+              (map rw (drop 3 form)))
+      (and (= "." h) (= 3 (count form)) (seq? (nth form 2)) (symbol? (first (nth form 2))))
+      (list (first form) (rw (second form))
+            (cons (first (nth form 2))
+                  (map rw (rest (nth form 2)))))
+      ;; a bare read of a mutable field -> live field access
+      (live-field? mplace shadowed form)
+      (deftype-slot-form "__deftype-mutable-slot" inst form (mplace form) nil)
+      (seq? form) (map rw form)
+      (vector? form) (mapv rw form)
+      :else form)))
+
+;; build one method clause (argv + field-bound body) from a method spec.
+;; The clause is DATA, not a syntax-quote: a body that is itself a syntax-
+;; quote would have its ~unquotes consumed a level early if re-spliced.
+;; Every name a method body could mean by a bare symbol, so a deftype or
+;; defrecord method binds only the fields its body mentions (#1713). Each field
+;; binding is a guarded slot read (a record's a get) on every call, and a method
+;; that names one field of four paid for all four -- rewrite-clj's node methods
+;; (tag, length, string) each touch one at most. Over-approximate by design:
+;; every symbol anywhere in the body counts, quoted or nested in a fn, so a field
+;; the body can reach is never left unbound.
+;;
+;; A macro's expansion can name a field the body never spells -- (defmacro
+;; use-x [] 'x) called as (use-x) -- and on the JVM every field is in scope for
+;; it. So a body that calls a macro from outside clojure.core binds every field
+;; (nil here); clojure.core's macros only pass on the symbols they are handed.
+(defn- foreign-macro-call? [x]
+  (and (seq? x) (symbol? (first x))
+       (let [v (resolve (first x))]
+         (and (var? v) (:macro (meta v))
+              (not= "clojure.core" (str (:ns (meta v))))))))
+(defn- body-sym-names [forms]
+  (let [walk (fn walk [acc x]
+               (cond (nil? acc) nil
+                     (symbol? x) (conj acc (name x))
+                     (foreign-macro-call? x) nil
+                     (coll? x) (reduce walk acc x)
+                     :else acc))]
+    (reduce walk #{} forms)))
+
+;; A recur in a deftype, defrecord or reify method body passes the method's
+;; arguments WITHOUT `this`, as on the JVM, where the method is the recur target
+;; and this is not one of its locals to rebind. The method is a fn taking this
+;; first, so the body goes inside a loop over the other parameters, which is
+;; the target the recur then finds. Only when the body can hold a recur (USED is
+;; the body's symbol names, nil when a foreign macro hides them) and every
+;; parameter is a plain symbol: a method without one compiles as before.
+(defn- method-recur-body [argv used body]
+  (if (and (or (nil? used) (contains? used "recur"))
+           (every? (fn [p] (and (symbol? p) (not= p (quote &)))) argv))
+    (list (list* 'clojure.core/loop (vec (mapcat (fn [p] [p p]) (rest argv))) body))
+    body))
+
+(defn- deftype-method-clause [fields mplace spec]
+  ;; fresh-name each _ param so two _ params don't collide on the
+  ;; field binds / live-read instance (see defrecord's mk-clause).
+  (let [raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
+        dp (destructured-params raw)
+        argv (nth dp 0)
+        dlets (nth dp 1)
+        inst (first argv)
+        ;; A method param shadows a same-named field (Clojure
+        ;; semantics): don't let-bind a field the param already
+        ;; provides, and treat those params as shadowing so a
+        ;; mutable field's live-read rewrite doesn't override them.
+        ;; A destructured param's own bindings shadow too — hence
+        ;; the destructuring let sits INSIDE the field binds.
+        dsyms (vec (mapcat pattern-syms dlets))
+        shadowed (set (concat argv dsyms))
+        pnames (set (map name shadowed))
+        ;; let-bind only immutable fields; mutable ones are read live
+        ;; via rewrite-field-access so a set! within the method is observed.
+        ;; The read is the DECLARED-SLOT one, not get: a type
+        ;; declaring clojure.lang.ILookup answers get through its
+        ;; own valAt, so binding fields with get would re-enter
+        ;; that valAt on every method entry — including valAt's
+        ;; own — and never come back. It is also the cheaper read
+        ;; (straight to the slot, no type cascade).
+        nf (count fields)
+        used (body-sym-names (drop 2 spec))
+        binds (loop [i 0 fs (seq fields) acc []]
+                (if fs
+                  (let [f (first fs)]
+                    (recur (inc i) (next fs)
+                           (if (or (mplace f) (contains? pnames (name f))
+                                   (and used (not (contains? used (name f)))))
+                             acc
+                             (conj acc f (deftype-slot-form "__deftype-slot" inst f [i nf] nil)))))
+                  acc))
+        mbody (map (fn [bf] (rewrite-field-access mplace inst shadowed bf)) (drop 2 spec))
+        mbody (if (seq dlets) (list (list* 'clojure.core/let dlets mbody)) mbody)
+        mbody (underscore-rebind (nth spec 1) raw mbody)]
+    (list* argv (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
+
+;; A type's inline method clause, its arglist marked so the analyzer knows it is
+;; a method of the class rather than a fn: the reference's NewInstanceMethod has
+;; no 20-param limit (jolt.analyzer.hints/arglist-type-method?).
+(defn- type-method-clause [clause]
+  (cons (vary-meta (first clause) assoc :jolt/type-method true
+                   ;; the class it is a method of, which names a reify inside it
+                   ;; (jolt.analyzer *objx*)
+                   :jolt/objx (str (munge (str *ns*)) "." (name (:jolt/type-name (meta (first clause))))))
+        (rest clause)))
+
+;; inline impls register for dispatch but are NOT extenders of the
+;; protocol (the JVM compiles them into the class) — register-inline-method,
+;; not extend-type. One registration per protocol group, then one per method
+;; name in it, each the merged fn by-name holds for that name.
+(declare distinct) ; 40-lazy.clj; a defmacro body may reach ahead, a defn may not
+(defn- inline-impl-registrations [tname by-name groups]
+  (mapcat (fn [g]
+            (let [proto (protocol-key (first g))
+                  names (distinct (map (fn [spec] (name (first spec))) (rest g)))]
+              (cons `(register-inline-protocol! ~(name tname) ~proto)
+                    (map (fn [nm]
+                           `(register-inline-method ~(name tname) ~proto ~nm
+                                                    (fn ~@(map (fn [c] (type-method-clause (cons (vary-meta (first c) assoc :jolt/type-name (name tname)) (rest c))))
+                                                               (get by-name nm)))))
+                         names))))
+          groups))
 
 ;; deftype is sugar over make-deftype-ctor (a ctx-capturing clojure.core fn that
 ;; bakes the ns-qualified type tag at def time) plus extend-type for any inline
@@ -463,148 +817,26 @@
   `(def ~name (create-struct ~@keys)))
 
 (defmacro deftype [tname fields & body]
-  ;; strip ^meta off the type name and fields (the reader yields a (with-meta sym m)
-  ;; form for e.g. (deftype ^{:doc …} Foo …)), so (name …) sees a bare symbol.
-  (let [unwrap (fn [x] (if (and (seq? x) (symbol? (first x)) (= "with-meta" (name (first x))))
-                         (second x) x))
-        tname (unwrap tname)
-        fields (map unwrap fields)
+  ;; strip ^meta off the type name and fields, so (name …) sees a bare symbol.
+  (let [tname (strip-with-meta-form tname)
+        fields (map strip-with-meta-form fields)
         arrow (symbol (str "->" (name tname)))
         ;; a seq of field keywords; spliced into a vector LITERAL below ([~@…]) so
         ;; the analyzer sees a vector form, not a runtime pvec value.
         field-kws (map (fn [f] (keyword (name f))) fields)
-        ;; per-field TYPE HINT: ^Vec3 origin -> "Vec3" (a record type
-        ;; name), ^:num x -> "num", else nil. Lets the inference know a field's
-        ;; exact type up front, so reading it back carries that type (not :any) —
-        ;; the key to fast nested-record code. Spliced as a vector literal too.
-        field-tags (map (fn [f] (let [mt (meta f)]
-                                  (cond (and mt (:tag mt)) (name (:tag mt))   ; symbol or string -> string
-                                        (and mt (:num mt)) "num"
-                                        :else nil)))
-                        fields)
-        ;; per-field MUTABILITY: ^:unsynchronized-mutable / ^:volatile-
-        ;; mutable marks a field set!-able. A type with any mutable field opts out
-        ;; of the immutable shape-rec layout and uses the mutable table form, so
-        ;; set! can mutate it (the ctor reads this vector). Spliced as a literal.
-        field-muts (map (fn [f] (let [mt (meta f)]
-                                  (if (and mt (or (:unsynchronized-mutable mt)
-                                                  (:volatile-mutable mt)))
-                                    true false)))
-                        fields)
+        ;; field hints and mutability, spliced as vector literals too.
+        field-tags (map deftype-field-tag fields)
+        field-muts (map deftype-field-mutable? fields)
         ;; mutable field symbols (^:unsynchronized-mutable / ^:volatile-mutable):
-        ;; (set! field v) in a method body lowers to (set! (.-field inst) v), the
-        ;; in-place field write the analyzer compiles to jolt-set-field!.
+        ;; (set! field v) in a method body lowers to (__deftype-slot-set! inst
+        ;; :field i n v), the in-place write of the field's slot.
         mutable-syms (map first (filter second (map vector fields field-muts)))
-        mutable? (fn [s] (boolean (some (fn [m] (= m s)) mutable-syms)))
-        ;; rewrite a method body: (set! mut-field v) -> an in-place (.-field inst)
-        ;; write, and a READ of a mutable field -> (.-field inst) so it observes the
-        ;; live value after a set! (the double-checked-locking idiom re-reads a field
-        ;; after taking a lock). Immutable fields stay let-bound (captured once is
-        ;; correct and cheaper). Tracks lexical shadowing through let/loop/fn/letfn so
-        ;; a same-named local wins over a field.
-        rewrite-body
-        (fn rw [inst shadowed form]
-          (cond
-            (and (seq? form) (seq form) (symbol? (first form))
-                 (= "set!" (name (first form)))
-                 (symbol? (second form)) (mutable? (second form))
-                 (not (contains? shadowed (second form))))
-            (list 'set! (list (symbol (str ".-" (name (second form)))) inst)
-                  (rw inst shadowed (nth form 2)))
-            ;; let/loop-style vector-binding forms: rewrite inits, then shadow the
-            ;; bound names in the body.
-            (and (seq? form) (seq form) (symbol? (first form))
-                 (contains? #{"let" "let*" "loop" "binding" "when-let" "if-let"
-                              "when-some" "if-some"} (name (first form)))
-                 (vector? (second form)))
-            (let [bv (second form) n (count bv)
-                  bv' (loop [i 0 acc []]
-                        (if (< i n)
-                          (recur (+ i 2)
-                                 (let [a (conj acc (nth bv i))]
-                                   (if (< (inc i) n) (conj a (rw inst shadowed (nth bv (inc i)))) a)))
-                          acc))
-                  sh (loop [i 0 acc shadowed]
-                       (if (< i n)
-                         (recur (+ i 2) (if (symbol? (nth bv i)) (conj acc (nth bv i)) acc))
-                         acc))]
-              (cons (first form) (cons bv' (map (fn [x] (rw inst sh x)) (drop 2 form)))))
-            ;; fn/fn*: shadow each arity's params in its body.
-            (and (seq? form) (seq form) (symbol? (first form))
-                 (contains? #{"fn" "fn*"} (name (first form))))
-            (let [head (first form) tail (rest form)
-                  named? (and (seq tail) (symbol? (first tail)))
-                  fname (when named? (first tail))
-                  arts (if named? (rest tail) tail)
-                  psyms (fn [pv] (loop [p (seq pv) acc shadowed]
-                                   (if p
-                                     (recur (next p)
-                                            (if (and (symbol? (first p)) (not= (name (first p)) "&"))
-                                              (conj acc (first p)) acc))
-                                     acc)))
-                  do-art (fn [ar] (cons (first ar) (map (fn [x] (rw inst (psyms (first ar)) x)) (rest ar))))
-                  arts' (if (vector? (first arts)) (do-art arts) (map do-art arts))]
-              (concat (list head) (when named? (list fname)) arts'))
-            ;; (. obj member args*) / (. obj (method args*)): the member position
-            ;; names a field or method, it is not a value — rewrite the object and
-            ;; argument positions only. Without this a member named like a mutable
-            ;; field ((. this v)) had its member symbol rewritten into a field
-            ;; read, producing (. this (.-v this)).
-            (and (seq? form) (seq form) (symbol? (first form)) (= "." (name (first form)))
-                 (>= (count form) 3) (symbol? (nth form 2)))
-            (concat (list (first form) (rw inst shadowed (second form)) (nth form 2))
-                    (map (fn [x] (rw inst shadowed x)) (drop 3 form)))
-            (and (seq? form) (seq form) (symbol? (first form)) (= "." (name (first form)))
-                 (= 3 (count form)) (seq? (nth form 2)) (symbol? (first (nth form 2))))
-            (list (first form) (rw inst shadowed (second form))
-                  (cons (first (nth form 2))
-                        (map (fn [x] (rw inst shadowed x)) (rest (nth form 2)))))
-            ;; a bare read of a mutable field -> live field access
-            (and (symbol? form) (mutable? form) (not (contains? shadowed form)))
-            (list (symbol (str ".-" (name form))) inst)
-            (seq? form) (map (fn [x] (rw inst shadowed x)) form)
-            (vector? form) (mapv (fn [x] (rw inst shadowed x)) form)
-            :else form))
-        ;; inline impls register for dispatch but are NOT extenders of the
-        ;; protocol (the JVM compiles them into the class) — register-inline-method,
-        ;; not extend-type.
-        ;; build one method clause (argv + field-bound body) from a method spec.
-        ;; The clause is DATA, not a syntax-quote: a body that is itself a syntax-
-        ;; quote would have its ~unquotes consumed a level early if re-spliced.
-        mk-clause (fn [spec]
-                    ;; fresh-name each _ param so two _ params don't collide on the
-                    ;; field binds / live-read instance (see defrecord's mk-clause).
-                    (let [raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
-                          dp (destructured-params raw)
-                          argv (nth dp 0)
-                          dlets (nth dp 1)
-                          inst (first argv)
-                          ;; A method param shadows a same-named field (Clojure
-                          ;; semantics): don't let-bind a field the param already
-                          ;; provides, and treat those params as shadowing so a
-                          ;; mutable field's live-read rewrite doesn't override them.
-                          ;; A destructured param's own bindings shadow too — hence
-                          ;; the destructuring let sits INSIDE the field binds.
-                          dsyms (vec (mapcat pattern-syms dlets))
-                          shadowed (set (concat argv dsyms))
-                          pnames (set (map name shadowed))
-                          ;; let-bind only immutable fields; mutable ones are read live
-                          ;; via rewrite-body so a set! within the method is observed.
-                          ;; The read is the DECLARED-SLOT one, not get: a type
-                          ;; declaring clojure.lang.ILookup answers get through its
-                          ;; own valAt, so binding fields with get would re-enter
-                          ;; that valAt on every method entry — including valAt's
-                          ;; own — and never come back. It is also the cheaper read
-                          ;; (straight to the slot, no type cascade).
-                          binds (vec (mapcat (fn [f] [f (list (symbol "clojure.core" "__deftype-field")
-                                                              inst (keyword (name f)))])
-                                             (filter (fn [f] (and (not (mutable? f))
-                                                                  (not (contains? pnames (name f)))))
-                                                     fields)))
-                          mbody (map (fn [bf] (rewrite-body inst shadowed bf)) (drop 2 spec))
-                          mbody (if (seq dlets) (list (list* 'let dlets mbody)) mbody)]
-                      (list argv (list* 'let binds mbody))))
-        groups (group-by-head (drop-type-opts body))
+        ;; a mutable field's place in the type, [index field-count], else nil
+        nf (count fields)
+        mplace (fn [s] (when (some (fn [m] (= m s)) mutable-syms)
+                         (loop [i 0 fs (seq fields)]
+                           (when fs (if (= (first fs) s) [i nf] (recur (inc i) (next fs)))))))
+        groups (impl-groups (drop-type-opts body))
         ;; merge clauses by method NAME across ALL protocols into one multi-arity
         ;; fn, so a name appearing in two interfaces with different arities
         ;; (data.priority-map's seq is in Seqable [this] AND Sorted [this asc])
@@ -612,72 +844,176 @@
         ;; (Within one protocol, distinct arities like Indexed's nth merge the same
         ;; way.) Each (protocol, name) registers the merged fn, so dispatch by name
         ;; and satisfies? by protocol both hold.
-        by-name (reduce (fn [m spec]
-                          (let [nm (name (first spec))]
-                            (assoc m nm (conj (get m nm []) (mk-clause spec)))))
-                        {} (mapcat rest groups))]
+        by-name (reduce-kv (fn [m nm specs]
+                             (assoc m nm (mapv (fn [spec] (deftype-method-clause fields mplace spec))
+                                               specs)))
+                           {} (merge-method-specs (type-class-file tname) (mapcat rest groups)))]
     `(do
        (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts]))
        (def ~arrow ~tname)
-       ~@(mapcat (fn [g]
-                   (let [proto (protocol-key (first g))
-                         names (distinct (map (fn [spec] (name (first spec))) (rest g)))]
-                     (cons `(register-inline-protocol! ~(name tname) ~proto)
-                           (map (fn [nm]
-                                  `(register-inline-method ~(name tname) ~proto ~nm
-                                                           (fn ~@(get by-name nm))))
-                                names))))
-                 groups)
+       ~@(inline-impl-registrations tname by-name groups)
        ~tname)))
 
 ;; The protocol value is built by make-protocol (a fn call) rather than an embedded
-;; tagged map literal: the interpreter would otherwise self-evaluate such a struct
-;; instead of evaluating its fields. methods is a {kw {:name str}} map (only :name
-;; is consulted). Each method is a thin dispatch fn over protocol-dispatch.
+;; tagged map literal: a map carrying :jolt/type is not a map FORM (host-contract.ss
+;; hc-map?), so the analyzer would read such a literal as a live value it cannot
+;; spell instead of evaluating its fields. methods is a {kw {:name str}} map (only
+;; :name is consulted). The rest of the value is Clojure's protocol map, which tooling
+;; reads to describe a protocol it was handed:
+;;
+;;   :sigs       {kw {:name sym :arglists (..) :doc str-or-nil :tag hint-or-nil}}
+;;               — the public description of the methods. (The JVM resolves :tag
+;;               to a Class; here it is the hint symbol as written.)
+;;   :doc        the protocol's own docstring, and ONLY WHEN IT HAS ONE — the JVM
+;;               leaves the key absent otherwise, so (contains? P :doc) is false
+;;               for an undocumented protocol. Also goes on the var, so (doc P)
+;;               prints it.
+;;   :method-map {kw kw} over the method names, identity on both halves (the JVM
+;;               does not munge either side: :foo-bar maps to :foo-bar).
+;;   :var        the protocol's own var, assoc'd AFTER the def below — it does not
+;;               exist while make-protocol runs. SCI reads this one (sci.core,
+;;               sci.impl.deftype).
+;;
+;; :on / :on-interface / :method-builders are the JVM's generated-interface keys
+;; and are deliberately absent here: jolt generates no interface, dispatching on
+;; the receiver's type tag instead. Every leading keyword OPTION lands on the
+;; value as the reference's parse puts it there (:extend-via-metadata true is
+;; (:extend-via-metadata P) => true), and :extend-via-metadata is also honored:
+;; the method shims then resolve through protocol-resolve-meta, which consults
+;; the receiver's metadata between its type's own impls and extend's
+;; (protocols.ss). See unit.edn's defprotocol-value suite and jolt-2j3.
+;;
+;; Each method is a thin dispatch fn over protocol-dispatch, def'd with the var
+;; metadata the reference gives it — :arglists, :doc, :protocol (the protocol's
+;; own var) and the name's ^hint as :tag — so (doc a-method) prints a signature
+;; and tooling can tell a protocol method from a plain fn. See the method
+;; emission below.
+;; Clojure's defprotocol takes an optional docstring and leading keyword
+;; options (:extend-via-metadata true, honeysql uses it) before the method
+;; signatures. The docstring is kept (it is :doc on the value and on the var);
+;; the options are collected into a map merged onto the value. A string
+;; anywhere in the leading run is the docstring and the last one wins, which
+;; is what the JVM's assoc-in-a-loop parse does. Returns [doc sigs opts].
+(defn- parse-protocol-head [sigs]
+  (loop [d nil o {} s sigs]
+    (cond
+      (string? (first s))  (recur (first s) o (rest s))
+      (keyword? (first s)) (recur d (assoc o (first s) (second s)) (rest (rest s)))
+      :else [d s o])))
+
+;; The value's :sigs map, keyed by method keyword (see the comment above).
+(defn- protocol-sigs-map [sigs]
+  (reduce (fn [m sig]
+            (let [mname (first sig)
+                  args (rest sig)
+                  doc (when (string? (last args)) (last args))]
+              (assoc m (keyword (name mname))
+                     {:tag (:tag (meta mname))
+                      :name (with-meta mname nil)
+                      :arglists (apply list (filter vector? args))
+                      :doc doc})))
+          {} sigs))
+
+;; one fn clause per declared arity. The protocol/method NAMES pass as
+;; strings so the body compiles as a plain invoke (not symbol-as-var). The
+;; common 1/2/3-param arities call positional protocol-dispatchN, which
+;; applies the impl directly — no rest-list cons; 4+ params fall back to the
+;; variadic protocol-dispatch with a vector of the extra args. pn is the
+;; protocol key, mn the method's name and msym its qualified symbol.
+(defn- protocol-dispatch-clause [pn mn msym via-meta? argv]
+  (let [ps (mapv (fn [_] (fresh-sym)) argv)
+        n (count ps)
+        obj (first ps)]
+    (cond
+      via-meta? (list ps (list* (list 'clojure.core/protocol-resolve-meta pn mn (list 'quote msym) obj) ps))
+      (= n 1) (list ps (list 'clojure.core/protocol-dispatch1 pn mn obj))
+      (= n 2) (list ps (list 'clojure.core/protocol-dispatch2 pn mn obj (nth ps 1)))
+      (= n 3) (list ps (list 'clojure.core/protocol-dispatch3 pn mn obj (nth ps 1) (nth ps 2)))
+      :else   (list ps (list 'clojure.core/protocol-dispatch pn mn obj (vec (rest ps)))))))
+
+;; The def of one protocol method sig: its dispatch fn under the var metadata
+;; the reference gives it.
+(defn- protocol-method-def [pname pkey via-meta? sig]
+  (let [pn pkey
+        mnm (first sig)
+        mn (name mnm)
+        arglists (filter vector? (rest sig))
+        mdoc (let [args (rest sig)] (when (string? (last args)) (last args)))
+        ;; the method var's metadata, as the reference sets it:
+        ;; :arglists and :doc (present with a nil value when the
+        ;; method has no docstring, as there), :tag, and :protocol
+        ;; — the protocol's own var, which is what tells tooling a
+        ;; method belongs to a protocol at all. Without these
+        ;; (doc a-method) printed a bare name and no arglists.
+        ;; The values are QUOTED forms: def evaluates the symbol's
+        ;; metadata map, and the arglists' `this` is a symbol, not a
+        ;; reference. :tag is NOT set here — it is the method name's
+        ;; own ^hint, which def already reads and resolves to a Class,
+        ;; the value both hosts put on (defn ^String f ..). The
+        ;; reference's defprotocol keeps a resolved SYMBOL instead;
+        ;; that one difference is a documented divergence.
+        mmeta (assoc (meta mnm)
+                     :doc mdoc
+                     :arglists (list 'quote (when (seq arglists)
+                                              (apply list arglists)))
+                     :protocol (list 'var pname))
+        ;; the method's qualified symbol, the key a value's
+        ;; metadata implements it under
+        msym (symbol (str *ns*) mn)]
+    (if (seq arglists)
+      `(def ~(with-meta mnm mmeta)
+         (fn* ~@(map (fn [argv] (protocol-dispatch-clause pn mn msym via-meta? argv)) arglists)))
+      (if via-meta?
+        `(def ~(with-meta mnm mmeta)
+           (fn* [this# & rest#]
+             (apply (protocol-resolve-meta ~pn ~mn (quote ~msym) this#) this# rest#)))
+        `(def ~(with-meta mnm mmeta)
+           (fn* [this# & rest#] (protocol-dispatch ~pn ~mn this# rest#)))))))
+
 (defmacro defprotocol [pname & sigs]
-  ;; Clojure's defprotocol takes an optional docstring and leading keyword
-  ;; options (:extend-via-metadata true, honeysql uses it) before the method
-  ;; signatures — drop them (metadata extension is a JVM dispatch detail).
-  (let [sigs (loop [s sigs]
-               (cond
-                 (string? (first s))  (recur (rest s))
-                 (keyword? (first s)) (recur (rest (rest s)))
-                 :else s))
+  ;; the docstring and leading options (see parse-protocol-head)
+  (let [parsed (parse-protocol-head sigs)
+        pdoc (first parsed)
+        sigs (second parsed)
+        popts (nth parsed 2)
+        ;; decided here, from the option's form: a literal nil/false (or no
+        ;; option) keeps the plain dispatch path.
+        via-meta? (boolean (get popts :extend-via-metadata))
         methods (reduce (fn [m sig]
                           (assoc m (keyword (name (first sig))) {:name (name (first sig))}))
                         {} sigs)
+        method-map (reduce (fn [m sig]
+                             (let [k (keyword (name (first sig)))]
+                               (assoc m k k)))
+                           {} sigs)
+        sigs-map (protocol-sigs-map sigs)
         ;; the protocol's identity: this namespace plus the name (see protocol-key).
         ;; Baked here so the value, the dispatch shims and every later impl
         ;; registration all key on one string.
         pkey (str *ns* "/" (name pname))]
     `(do
-       (def ~pname (make-protocol ~pkey ~methods))
+       ;; before the def, while a protocol with no var yet (its ns removed, its
+       ;; name unmapped) can still tell itself apart from a re-evaluation: it
+       ;; starts with no extensions (protocols.ss protocol-fresh-def!)
+       (protocol-fresh-def! ~pkey ~(name pname))
+       (def ~(if pdoc (with-meta pname (assoc (meta pname) :doc pdoc)) pname)
+         ;; :sigs is nil, not {}, for a protocol with no methods — the JVM's
+         ;; (when sigs ..) leaves the key present with a nil value.
+         ~(let [mk `(make-protocol ~pkey ~methods (quote ~(when (seq sigs) sigs-map)) ~pdoc ~method-map)]
+            (if (seq popts) `(merge ~mk ~popts) mk)))
+       ;; :var is the protocol's own var, so it can only be attached once the def
+       ;; above has made one. alter-var-root, not a second def: a re-def would
+       ;; drop the metadata just written.
+       (alter-var-root (var ~pname) assoc :var (var ~pname))
        ;; register method var-keys for devirtualization; the inference
        ;; reads this (via infer-unit!) to resolve a protocol call on a known record
        (register-protocol-methods! ~pkey [~@(map (fn [s] (name (first s))) sigs)])
-       ;; one fn clause per declared arity. The protocol/method NAMES pass as
-       ;; strings so the body compiles as a plain invoke (not symbol-as-var). The
-       ;; common 1/2/3-param arities call positional protocol-dispatchN, which
-       ;; applies the impl directly — no rest-list cons; 4+ params fall back to the
-       ;; variadic protocol-dispatch with a vector of the extra args.
-       ~@(map (fn [sig]
-                (let [pn pkey
-                      mn (name (first sig))
-                      arglists (filter vector? (rest sig))
-                      clause (fn [argv]
-                               (let [ps (mapv (fn [_] (fresh-sym)) argv)
-                                     n (count ps)
-                                     obj (first ps)]
-                                 (cond
-                                   (= n 1) (list ps (list 'protocol-dispatch1 pn mn obj))
-                                   (= n 2) (list ps (list 'protocol-dispatch2 pn mn obj (nth ps 1)))
-                                   (= n 3) (list ps (list 'protocol-dispatch3 pn mn obj (nth ps 1) (nth ps 2)))
-                                   :else   (list ps (list 'protocol-dispatch pn mn obj (vec (rest ps)))))))]
-                  (if (seq arglists)
-                    `(def ~(first sig) (fn* ~@(map clause arglists)))
-                    `(def ~(first sig)
-                       (fn* [this# & rest#] (protocol-dispatch ~pn ~mn this# rest#))))))
-              sigs))))
+       ~@(map (fn [sig] (protocol-method-def pname pkey via-meta? sig)) sigs)
+       ;; each method's protocol fn as made here, which a protocol call site
+       ;; compares the var's value against (protocols.ss protocol-fn-of)
+       ~@(map (fn [sig] `(register-protocol-fn! ~(str *ns*) ~(name (first sig)) ~(symbol (str *ns*) (name (first sig))))) sigs)
+       ;; the protocol's name, which is what defprotocol answers on the JVM
+       (quote ~pname))))
 
 ;; Member threading: (.. x f g) => (. (. x f) g); a parenthesized member
 ;; carries args. Canonical Clojure shape, single-arity defmacro.
@@ -695,17 +1031,22 @@
 ;; record name matches its "ns.Name" tag, and a query for a qualified host class
 ;; (java.util.Map) matches the canonical short tag (Map) extend registered it as.
 (defn extends? [protocol atype]
-  (let [want (if (nil? atype) "nil" (if (jolt.host/class-object? atype) (.getName atype) (name atype)))
-        suffix? (fn [long short]
-                  (let [d (str "." short)]
-                    (and (> (count long) (count d))
-                         (= (subs long (- (count long) (count d))) d))))
-        pn-str (some-> protocol :name name)]
-    (boolean (or (some (fn [t]
-                         (let [tn (name t)]
-                           (or (= tn want) (suffix? tn want) (suffix? want tn))))
-                       (extenders protocol))
-                 (and pn-str (jolt.host/type-satisfies? want pn-str))))))
+  (if (jolt.host/retired-class? atype)
+    ;; a redefined type's OLD class, which extenders holds as itself (its name
+    ;; is the new class's, so only identity tells them apart)
+    (boolean (some (fn [t] (identical? t atype)) (extenders protocol)))
+    (let [want (if (nil? atype) "nil" (if (jolt.host/class-object? atype) (.getName atype) (name atype)))
+          suffix? (fn [long short]
+                    (let [d (str "." short)]
+                      (and (> (count long) (count d))
+                           (= (subs long (- (count long) (count d))) d))))
+          pn-str (some-> protocol :name name)]
+      (boolean (or (some (fn [t]
+                           (when-not (jolt.host/class-object? t)
+                             (let [tn (name t)]
+                               (or (= tn want) (suffix? tn want) (suffix? want tn)))))
+                         (extenders protocol))
+                   (and pn-str (jolt.host/type-satisfies? want pn-str)))))))
 
 ;; The canonical name for a protocol-extension type: a symbol/keyword via name, a
 ;; string as-is, nil as "nil" (extends on nil values), and a Class VALUE — e.g.
@@ -796,6 +1137,14 @@
 ;; reify wants one (name [params*] body*) per arity and groups same-named specs
 ;; into a multi-arity fn, so both shapes flatten to the same list here. `this` is
 ;; implicit in a proxy body and explicit in a reify one, hence the cons.
+;; A proxy's supers are classes, named as the namespace names them: a simple
+;; name it imported is that import's class, which is what the class graph knows
+;; it by (java.util.AbstractList, not AbstractList), so what the class inherits
+;; is found. A protocol keeps its key; a name nothing resolves stays as written.
+(defn- proxy-super-key [sym]
+  (or (jolt.host/protocol-key-of sym)
+      (let [c (when (and (symbol? sym) (nil? (namespace sym))) (resolve sym))]
+        (if (class? c) (.getName c) (name sym)))))
 (defn- proxy-arity-specs [m]
   (let [nm (first m)
         arities (if (vector? (second m)) [(rest m)] (rest m))]
@@ -824,14 +1173,25 @@
       `(jolt.host/make-thread-local (fn [] ~@(when init (nnext init)))
                                     ~(= (name (first supers)) "InheritableThreadLocal")))
     ;; group the flattened specs by method name, so several arities of one method
-    ;; become one multi-arity fn — the same shape reify builds.
-    (loop [specs (seq (apply concat (map proxy-arity-specs methods)))
+    ;; become one multi-arity fn — the same shape reify builds. Several arities
+    ;; go in ONE spec, (m ([a] ...) ([a b] ...)); a name given two specs is
+    ;; refused as the reference's proxy refuses it.
+    (loop [specs (do (reduce (fn [seen m]
+                               (let [nm (name (first m))]
+                                 (if (contains? seen nm)
+                                   (throw (new IllegalArgumentException
+                                               (str "Method '" nm "' redefined")))
+                                   (conj seen nm))))
+                             #{} methods)
+                     (seq (apply concat (map proxy-arity-specs methods))))
            clauses {} order []]
       (if (empty? specs)
-        `(make-proxy
+        ;; the defining ns names the generated class (proxy-name), as on the JVM
+        `(jolt.host/make-proxy-in
+           ~(str *ns*)
            ~(reduce (fn [m k] (assoc m k `(fn ~@(get clauses k)))) {} order)
            [~@ctor-args]
-           ~@(vec (map protocol-key supers)))
+           ~(vec (map proxy-super-key supers)))
         (let [spec (first specs)
               k (keyword (name (first spec)))]
           (recur (rest specs)
@@ -842,29 +1202,65 @@
 (defmacro definterface [name-sym & body]
   `(do (def ~name-sym {}) (quote ~name-sym)))
 
-;; make-reified is a fn (clojure.core); the method map {kw (fn* ...)} is an
-;; ordinary map literal that evaluates to {keyword fn}, and the protocol NAME is
-;; passed as a string (not the symbol) so the call compiles as a plain invoke.
+;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
+;; String methods: the macro runs on every host.
+(defn- trim-gen-id [s]
+  (loop [i (- (count s) 2)]
+    (cond (neg? i) s
+          (and (= \_ (nth s i)) (= \_ (nth s (inc i)))) (subs s 0 i)
+          :else (recur (dec i)))))
+;; The enclosing class path and its spelling are the analyzer's (jolt.analyzer
+;; *objx*), the one place every generated class is named.
+(defn- reify-class-name [form]
+  (let [f (resolve 'jolt.analyzer/current-objx-name)
+        spell (resolve 'jolt.analyzer/objx-path-name)
+        id (resolve 'jolt.analyzer/objx-pos-id)
+        o (when f (f))
+        pos (meta form)
+        nsm (munge (str *ns*))]
+    (if (and spell id)
+      (str (cond (= o :top) (str nsm "$eval" (id pos))
+                 (vector? o) (trim-gen-id (spell o))
+                 :else nsm)
+           "$reify__" (id pos))
+      (str nsm "$reify__" (name (gensym ""))))))
+
+;; make-reified-at is a fn (clojure.core). The site's SHAPE — its method names and
+;; protocol keys, as a literal [[name …] [proto …]] of strings — is a constant, so
+;; the compiled site binds it once and every instance hands the runtime the same
+;; object, which is what lets it build the method layout once per site instead of
+;; a table per instance. The method fns follow, in the order the names list.
 (defmacro reify [& forms]
   ;; a reify can implement SEVERAL protocols; collect them all (each bare symbol
   ;; switches the current protocol, like extend-type) and pass every protocol name
   ;; to make-reified so (instance? Proto r)/satisfies? recognise all of them.
   ;; Several bodies for the same method name are distinct arities (clojure.spec
   ;; reifies (specize* [s]) and (specize* [s _])): group them into one multi-arity
-  ;; fn so dispatch picks the clause by arg count.
-  (loop [items (seq forms) protos [] methods {} order []]
-    (if (empty? items)
-      `(make-reified
-         ~(reduce (fn [m k] (assoc m k `(fn ~@(get methods k)))) {} order)
-         ~@(vec (map protocol-key protos)))
-      (let [x (first items)]
-        (if (symbol? x)
-          (recur (rest items) (conj protos x) methods order)
-          (let [k (keyword (name (first x)))
-                clause `(~(nth x 1) ~@(drop 2 x))]
-            (recur (rest items) protos
-                   (assoc methods k (conj (get methods k []) clause))
-                   (if (contains? methods k) order (conj order k)))))))))
+  ;; fn so dispatch picks the clause by arg count. A protocol named twice keeps
+  ;; its last run of methods (impl-groups), and one method declared twice is
+  ;; refused (merge-method-specs).
+  ;;
+  ;; The third element of the shape names the class as Compiler names a reify's:
+  ;; the enclosing fn's class with its trailing __N trimmed (or the namespace),
+  ;; then $reify__N (reify-class-name). Each N comes from where its form sits
+  ;; (file, line, column), so a form compiled into the AOT cache and one expanded
+  ;; fresh in a later process can never share a name; a form with no position
+  ;; takes a gensym. The JVM's N is one global counter instead.
+  (let [cls (reify-class-name &form)
+        ;; methods before any protocol name sit under a nil head
+        groups (impl-groups (if (or (empty? forms) (symbol? (first forms))) forms (cons nil forms)))
+        protos (remove nil? (map first groups))
+        specs (mapcat rest groups)
+        methods (merge-method-specs cls specs)
+        order (distinct (map (fn [x] (name (first x))) specs))]
+    ;; the site's layout is built as its code LOADS, the JVM's compile of the
+    ;; reify class: a protocol redefined after that is not the one the site
+    ;; implements (records-dispatch.ss reify-site-shape)
+    `(make-reified-at
+       (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map protocol-key protos)] ~cls]))
+       ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
+                                  (get methods k))))
+              order))))
 
 (defmacro defrecord [name-sym fields & body]
   (let [tn (name name-sym)
@@ -878,7 +1274,10 @@
         ;; protocol (the JVM compiles them into the class) — register-inline-method,
         ;; not extend-type.
         ;; one clause from a spec; `this` is hinted with the record type so the
-        ;; inference reads its fields bare-index. Clause as DATA (see deftype).
+        ;; inference reads its fields bare-index. Unlike a hint a user writes, this
+        ;; one is a proof -- dispatch only reaches the method with an instance of
+        ;; the record -- and :jolt/proven says so (analyzer parse-params).
+        ;; Clause as DATA (see deftype).
         mk-clause (fn [spec]
                     ;; rename each _ parameter to a fresh symbol so two _ params
                     ;; (the common (m [_ _] …) on a 1-arg protocol method) don't
@@ -889,24 +1288,26 @@
                           argv (nth dp 0)
                           dlets (nth dp 1)
                           inst (first argv)
-                          hinted (assoc argv 0 (vary-meta inst assoc :tag (name name-sym)))
+                          hinted (assoc argv 0 (vary-meta inst assoc :tag (name name-sym) :jolt/proven true))
                           ;; a method param shadows a same-named field (Clojure
                           ;; semantics), so don't rebind a field the param provides —
                           ;; including a name a destructured param binds, whose let
                           ;; sits inside the field binds.
                           pnames (set (map name (concat argv (mapcat pattern-syms dlets))))
+                          used (body-sym-names (drop 2 spec))
                           binds (vec (mapcat (fn [f] [f `(get ~inst ~(keyword (name f)))])
-                                             (remove (fn [f] (contains? pnames (name f))) fields)))
+                                             (remove (fn [f] (or (contains? pnames (name f))
+                                                                 (and used (not (contains? used (name f))))))
+                                                     fields)))
                           mbody (drop 2 spec)
-                          mbody (if (seq dlets) (list (list* 'let dlets mbody)) mbody)]
-                      (list hinted (list* 'let binds mbody))))
-        groups (group-by-head (drop-type-opts body))
+                          mbody (if (seq dlets) (list (list* 'clojure.core/let dlets mbody)) mbody)
+                          mbody (underscore-rebind (nth spec 1) raw mbody)]
+                      (list* hinted (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
+        groups (impl-groups (drop-type-opts body))
         ;; merge clauses by name across protocols into one multi-arity fn (see
         ;; deftype's by-name).
-        by-name (reduce (fn [m spec]
-                          (let [nm (name (first spec))]
-                            (assoc m nm (conj (get m nm []) (mk-clause spec)))))
-                        {} (mapcat rest groups))]
+        by-name (reduce-kv (fn [m nm specs] (assoc m nm (mapv mk-clause specs)))
+                           {} (merge-method-specs (type-class-file name-sym) (mapcat rest groups)))]
     `(do
        ;; deftype already defines ->name (= the ctor); no (name. …) interop needed,
        ;; so defrecord compiles too. map->name builds via that ctor.
@@ -915,17 +1316,28 @@
        (register-record-type! (quote ~name-sym))
        ;; build via the positional ctor for declared fields, then carry any
        ;; remaining keys as extension fields (JVM keeps them on the record).
+       ;; One pass over the map carries the extensions, skipping the field keys
+       ;; by identity: no dissoc copy of the map, and no separate test for
+       ;; whether there are any (a count plus a contains? per field cost a map
+       ;; that HAS extensions 1.2-1.3x what the copy did).
        (def ~mapf (fn* [~m]
-                    (reduce-kv assoc
-                               (~arrow ~@(map (fn [f] `(get ~m ~(keyword (name f)))) fields))
-                               (dissoc ~m ~@(map (fn [f] (keyword (name f))) fields)))))
+                    ~(let [r (gensym "r") k (gensym "k") v (gensym "v")
+                           ctor `(~arrow ~@(map (fn [f] `(get ~m ~(keyword (name f)))) fields))]
+                       (if (seq fields)
+                         `(reduce-kv (fn* [~r ~k ~v]
+                                       (case ~k
+                                         ~(apply list (map (fn [f] (keyword (name f))) fields)) ~r
+                                         (assoc ~r ~k ~v)))
+                                     ~ctor ~m)
+                         `(reduce-kv assoc ~ctor ~m)))))
        ~@(mapcat (fn [g]
                    (let [proto (protocol-key (first g))
                          names (distinct (map (fn [spec] (name (first spec))) (rest g)))]
                      (cons `(register-inline-protocol! ~(name name-sym) ~proto)
                            (map (fn [nm]
                                   `(register-inline-method ~(name name-sym) ~proto ~nm
-                                                           (fn ~@(get by-name nm))))
+                                                           (fn ~@(map (fn [c] (type-method-clause (cons (vary-meta (first c) assoc :jolt/type-name (name name-sym)) (rest c))))
+                                                                      (get by-name nm)))))
                                 names))))
                  groups))))
 
@@ -950,3 +1362,31 @@
   [name & decl]
   (let [[pre-args [args expr]] (split-with (comp not vector?) decl)]
     `(defn ~name ~@pre-args ~args ~(apply (eval (list `fn args expr)) args))))
+
+;; --- eduction ---------------------------------------------------------------
+;; Here rather than with transduce (22-coll) because Eduction is a deftype.
+;; Eduction — a REDUCIBLE and seqable view applying xform to coll, matching
+;; clojure.core.Eduction. Reducing one drives the transducer straight into the
+;; accumulator (the IReduceInit path, which jolt-reduce honors via iface-method)
+;; with no seq cells — which is why (reduce f init (eduction …)) beats the
+;; equivalent transduce; seq realizes lazily through `sequence`, so an infinite
+;; or expensive source is not forced.
+;;
+;; It was previously just (sequence xform coll) — a plain lazy seq — so reduce
+;; allocated a cell per element and walked it: 152ms where transduce over the
+;; same xform and source took 58ms, against the JVM's 9.2ms.
+;;
+;; Interfaces follow the JVM: Sequential (so sequential? is true) but NOT
+;; IPersistentCollection (coll? false) and NOT ISeq (seq? false), and count
+;; throws — the value is reducible and seqable, not counted.
+(deftype Eduction [xform coll]
+  clojure.lang.IReduceInit
+  (reduce [_ f init] (transduce xform (completing f) init coll))
+  clojure.lang.Sequential
+  clojure.lang.Seqable
+  (seq [_] (seq (sequence xform coll)))
+  (count [_] (throw (UnsupportedOperationException.
+                     "count not supported on this type: Eduction"))))
+
+(defn eduction [& args]
+  (->Eduction (apply comp (butlast args)) (last args)))

@@ -10,19 +10,20 @@ empty map returns the identical seed without calling `proc`. Exceptions
 propagate immediately: no later callback runs. The helper does not interpret
 `reduced` and accepts neither transient maps nor arbitrary map-like records.
 
-Array maps follow their slot/insertion order. HAMT children are visited from
-the first slot to the last, recursively; a full-hash collision bucket is
-visited from the end of its stored list to the beginning. These are the
-inverse of `pmap-fold`'s visits because `pmap-view-seq` fills its entry vector
-backward. This is an agreement with the actual sequence, not a new promise
-that hash-map order stays stable between runtime versions.
+Array maps follow their slot/insertion order; a hash map follows the trie's
+iteration order, collision buckets included. Since Jolt 0.8.32 that walk is
+upstream's own `pmap-fold-fwd` (`node-fold-fwd` in `collections.ss`), and
+`pmap-fold-seq-order` is an alias for it, kept because consumers
+capability-check the name. On the 0.8.6 line the two differed, and this helper
+carried its own traversal. This is an agreement with the actual sequence, not a
+promise that hash-map order stays stable between runtime versions.
 
 Callbacks execute in sequence order; the helper does not call them backward
 and reverse their results afterward. It creates no full-map entry sequence,
 entry vector or replacement entry pairs. Traversal takes O(entry count), with
 stack space proportional to HAMT depth plus the largest collision bucket;
 this is not a claim of zero allocation or constant stack for adversarial
-full-hash collisions. Existing `pmap-fold` and `pmap-fold-fwd` are unchanged.
+full-hash collisions.
 
 Consumers using `jolt.scheme/proc` must capability-check the helper name on
 older runtimes and retain a portable fallback. It is a runtime representation

@@ -22,3 +22,6 @@ test/_*.janet
 # generated gambit profile boots (host/gambit/boot.ss is the source of order)
 host/gambit/boot-*.ss
 .jolt/
+/remint.log
+metrics-report.md
+metrics-report.edn

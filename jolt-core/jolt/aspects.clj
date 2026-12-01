@@ -568,6 +568,9 @@
   (reset! (:aspects unit) (vec (or (:aspects config) [])))
   (reset! (:aspect-build-identity unit) (or (:identity config) "plain"))
   (reset! (:aspect-matches unit) {})
+  ;; Every `jolt build` configures its unit here, with or without aspects:
+  ;; that is what makes its effect evidence strict (jolt.passes.effects).
+  (when-let [strict (:effect-strict? unit)] (reset! strict true))
   nil)
 
 (defn provider-namespaces [config]

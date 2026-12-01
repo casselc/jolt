@@ -109,6 +109,13 @@
   (check "nth vector" (jolt-nth (jolt-vector 10 20 30) 1) 20)
   (check "nth list" (jolt-nth (jolt-list 5 6 7) 2) 7)
   (check "nth string" (jolt-nth "abc" 1) #\b)
+  ;; subs's in-range arm is a block copy through sa-string-copy-range!
+  ;; (converters.ss); a Chez-ordered string-copy! here returned a blank span and
+  ;; wrote it back over the source.
+  (check "subs cuts the span and leaves the source alone"
+    (let ((src (string-copy "hello world")))
+      (list (jolt-subs src 6 11) (jolt-subs src 6) (jolt-subs src 0 0) src))
+    (list "world" "world" "" "hello world"))
   (check "nth out of range -> not-found" (jolt-nth (jolt-vector 10 20) 5 99) 99)
   (check-true "nth out of range raises jolt-throw"
     (guard (e (#t (jolt-throw-condition? e)))
@@ -295,8 +302,29 @@
 (test-vars)
 (test-equality)
 
+;; converters.ss's keyword-split-index under Gambit's unhygienic syntax-rules:
+;; its operand runs once, and sees the caller's bindings of the names the macro
+;; uses inside; jolt-keyword splits by it. test/chez/transient-test.ss runs the
+;; same rows on Chez.
+(define (test-keyword-split)
+  (printf "== keyword-split-index operand ==\n")
+  (for-each
+    (lambda (row)
+      (let ((s (car row)) (a 'a) (loop 'loop) (i 'i) (evals 0))
+        (let* ((got (keyword-split-index
+                      (begin (set! evals (+ evals 1))
+                             (if (equal? (list a loop i) '(a loop i)) s "captured/x"))))
+               (k (jolt-keyword s))
+               (ns (keyword-t-ns k)))
+          (check (string-append "keyword split: " s)
+              (list got evals (if (string? ns) ns #f) (keyword-t-name k))
+              (cons (cadr row) (cons 1 (if (cadr row) (cddr row) (list #f s))))))))
+    '(("" #f "") ("/" #f "/") ("//" #f "//") ("/a" #f "/a") ("a/" #f "a/")
+      ("a//" 1 "a" "/") ("a/b/c" 1 "a" "b/c") ("é/😀" 1 "é" "😀") ("n/ " 1 "n" " "))))
+(test-keyword-split)
+
 ;; Forcing a lazy cell once a thread exists takes seq.ss's claim path
-;; (force-claimed!), which the single-threaded rows above never reach: every
+;; (cell-force-claimed! for a cell, force-claimed! for a node), which the single-threaded rows above never reach: every
 ;; shim that path needs on this host has to be present, and two threads on the
 ;; same unforced cell must still run its thunk once.
 (define (test-threaded-force)
@@ -311,7 +339,7 @@
     (check "two threads forcing one cell and one node ran each thunk once" runs 2)
     (check "the cell's tail is published" (seq-first (seq-more cell)) 1)
     (check "the node's value is published" (seq-first (force-lazyseq node)) 2)
-    (check "no claim is left behind" (list (cseq-lock cell) (jolt-lazyseq-lock node)) '(#f #f))))
+    (check "no claim is left behind" (list (tail-claim? (cseq-tail cell)) (jolt-lazyseq-lock node)) '(#f #f))))
 (test-threaded-force)
 
 (printf "\nkernel-test: ~a failure(s)\n" failures)

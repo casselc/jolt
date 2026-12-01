@@ -1,8 +1,8 @@
 ;; source-registry.ss — map emitted procedures back to Clojure source for native
 ;; stack traces, and render an uncaught throwable.
 ;;
-;; A direct-linked def compiles to (define jv$ns$name <fn>); the back end also
-;; emits (jolt-register-source! "jv$ns$name" ns name file line) once per such def
+;; A direct-linked def compiles to (define jv$ns/name <fn>); the back end also
+;; emits (jolt-register-source! "jv$ns/name" ns name file line) once per such def
 ;; — at definition time, so there is zero per-call cost. On an uncaught error we
 ;; walk Chez's native continuation frames, read each frame's procedure name, and
 ;; look it up here to print a Clojure backtrace.
@@ -16,7 +16,7 @@
 
 ;; Keyed by the procedure name Chez actually reports for a frame — the SHORT
 ;; munged fn name (the letrec self-binding emit-fn uses), e.g. "deepest", not the
-;; jv$ns$name global. Two vars in different namespaces can share a short name; an
+;; jv$ns/name global. Two vars in different namespaces can share a short name; an
 ;; 'ambiguous marker then keeps the frame name in the trace but drops the
 ;; (now-uncertain) ns/file:line, so a trace is never misattributed.
 (define source-registry (make-hashtable string-hash string=?))
@@ -70,6 +70,24 @@
        => (lambda (c) (and (continuation-condition? c) (condition-continuation c))))
       (else #f))))
 
+;; An anonymous fn inside a def is emitted as jfn$<ns>/<def>$<n>: (ns def n) when
+;; nm is one and the def is registered, else #f. The JVM names the same fn
+;; ns$def$fn__n, which is what a StackTraceElement reports for it.
+(define (srcreg-jfn-parts nm)
+  (and (fx>? (string-length nm) 4)
+       (string=? (substring nm 0 4) "jfn$")
+       (let* ((body (substring nm 4 (string-length nm)))
+              (n (string-length body))
+              (dollar (let loop ((i (fx- n 1)))
+                        (cond ((fx<? i 0) #f)
+                              ((char=? (string-ref body i) #\$) i)
+                              (else (loop (fx- i 1))))))
+              (fqn (if dollar (substring body 0 dollar) body))
+              (rec (srcreg-record-for-fqn fqn)))
+         (and (vector? rec)
+              (list (vector-ref rec 0) (vector-ref rec 1)
+                    (if dollar (substring body (fx+ dollar 1) n) "0"))))))
+
 ;; A frame inspector's procedure name as a string, or #f for a non-frame / unnamed.
 (define (srcreg-frame-name io)
   (and (guard (e (#t #f)) (eq? (io 'type) 'continuation))
@@ -97,13 +115,6 @@
                 ;; no Clojure meaning in a trace
                 "record-method-dispatch" "protocol-resolve" "devirt-resolve"
                 "list->cseq" "host-static-call" "host-call"
-                ;; the reader's own recursive descent. A read error used to print
-                ;; ten of these — rdr-read-form, rdr-read-seq, rdr-read-form … —
-                ;; above the one line that said what was wrong. They name the
-                ;; parser's shape, never anything in the program being read.
-                "rdr-read-form" "rdr-read-seq" "rdr-read-top" "rdr-make-map"
-                "rdr-make-set" "rdr-read-string" "rdr-read-keyword"
-                "rdr-read-token" "rdr-read-dispatch" "rdr-read-anon-fn"
                 ;; the CLI's own entry frames: every trace ended with these, and
                 ;; they say only that jolt was started, which the reader knows.
                 ;; run-script! is the one that loads a FILE (a script, a `run
@@ -124,10 +135,18 @@
 ;; So this is load-bearing beyond tidiness: narrowing the prefix rule, or letting
 ;; a scheduler procedure be named without the prefix, puts carrier internals back
 ;; into every go-block trace.
+;;
+;; The reader's own procedures (reader.ss, every one rdr-) are plumbing by the
+;; same kind of rule. A read error used to print ten of them — rdr-read-form,
+;; rdr-read-seq, rdr-read-form … — above the one line that said what was wrong;
+;; they name the parser's shape, never anything in the program being read. A
+;; list of them went stale the first time a raise moved out of tail position in
+;; a helper nobody had listed.
 (define (srcreg-plumbing-name? nm)
   (or (hashtable-ref srcreg-plumbing-names nm #f)
       (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\$))
-      (and (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "jolt-"))))
+      (and (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "jolt-"))
+      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))))
 
 ;; An inspector message that may return ZERO values (e.g. 'source-path when a
 ;; frame carries no source) — read it as one value or #f. `guard` alone cannot
@@ -174,14 +193,48 @@
 ;; eval registry (jolt-eval-source-line). #f when the frame carries no source or
 ;; no marker precedes its offset — the renderer then falls back to the defn line.
 ;; Exception-proof: the reporter runs while an error is being reported.
-(define (srcreg-frame-entry-from-source-pair io)
+(define (srcreg-source-pair-entry pair ns)
   (guard (e (#t #f))
-    (let ((pair (srcreg-frame-source-pair io)))
-      (and pair
-           (let ((name (car pair)) (offset (cdr pair)))
-             (if (jolt-eval-source-name? name)
-                 (jolt-eval-source-entry name offset)
-                 (jolt-marker-entry-in-file name offset)))))))
+    (and pair
+         (let ((name (car pair)) (offset (cdr pair)))
+           (cond
+             ((jolt-eval-source-name? name) (jolt-eval-source-entry name offset))
+             ((jolt-baked-marker-table ns) => (lambda (t) (jolt-marker-line-from-table t offset)))
+             (else (jolt-marker-entry-in-file name offset)))))))
+
+;; The logical frames one physical frame stands for, innermost first, or '() for
+;; a frame a trace leaves out: unnamed, or plumbing that maps to no jolt fn. nm
+;; is the frame's procedure name and source-pair a thunk answering its
+;; (source-name . offset); only a mapped frame reads it, since only a mapped
+;; frame prints a line. Error traces and the sampler both resolve through this.
+(define (srcreg-logical-frames nm source-pair)
+  (let ((src (and nm (hashtable-ref source-registry nm #f))))
+    (if (not (and nm (or src (not (srcreg-plumbing-name? nm)))))
+        '()
+        (let* ((parts (and (not src) (srcreg-jfn-parts nm)))
+               (entry (and (or src parts)
+                           (srcreg-source-pair-entry
+                             (source-pair)
+                             (cond ((vector? src) (vector-ref src 0))
+                                   ((pair? parts) (car parts))
+                                   (else #f))))))
+          (srcreg-entry-frames nm src entry)))))
+
+;; --- marker tables a built binary carries ------------------------------------
+;; A built binary's app code was compiled from unit files in its build directory,
+;; one per namespace, and a frame's line comes from the markers in that file. Read
+;; off the disk, the answer depended on the directory still being there: a binary
+;; copied elsewhere, or one whose .build dir was cleaned, reported its frames at
+;; their defn lines and lost every spliced frame, and so did one assembled from
+;; build-cache units, which name the directory of the build that first compiled
+;; them. So each unit carries its own table and registers it here as it loads,
+;; under the namespaces it holds (build.ss bld-append-marker-table!); a frame's
+;; namespace is its fn's, which the walk already has.
+(define jolt-baked-marker-tables (make-hashtable string-hash string=?))   ; ns -> table
+(define (jolt-register-marker-table! nses table)
+  (for-each (lambda (ns) (hashtable-set! jolt-baked-marker-tables ns table)) nses))
+(define (jolt-baked-marker-table ns)
+  (and (string? ns) (hashtable-ref jolt-baked-marker-tables ns #f)))
 
 
 ;; The logical frames a marker/site entry stands for, innermost first, as
@@ -220,6 +273,126 @@
 ;; INSIDE it, from the R1/R2 marker lookup on its source object — the caller's
 ;; call site — so a rendered frame points at where it was when the error hit, not
 ;; where its fn was defined.
+;; --- jolt.debug: a frame's locals ---------------------------------------------
+;; While jolt-debug-frame-rows walks a continuation this holds an eq table, and
+;; jolt-frame-records puts each frame's locals in it, keyed by the logical frame
+;; vector the trace pipeline then carries through (gap fills add frames of their
+;; own, which have none). #f the rest of the time, so a trace pays nothing.
+(define jolt-debug-locals-sink (make-thread-parameter #f))
+
+;; The Clojure name back-end munge-name made IDENT from, or #f when munge-name
+;; cannot have made it: one of the back end's own temporaries (_ss$12, _dr$3),
+;; whose $ begins no escape, or a named-let label (loop12, fnrec3).
+(define (jolt-debug-demunge ident)
+  (let* ((s (if (and (fx>? (string-length ident) 2) (string=? (substring ident 0 2) "$R"))
+                (substring ident 2 (string-length ident))
+                ident))
+         (n (string-length s))
+         (label? (lambda (prefix)
+                   (let ((p (string-length prefix)))
+                     (and (fx>? n p) (string=? (substring s 0 p) prefix)
+                          (let digits ((i p))
+                            (or (fx=? i n)
+                                (and (char<=? #\0 (string-ref s i) #\9) (digits (fx+ i 1))))))))))
+    (and (fx>? n 0)
+         (not (label? "loop")) (not (label? "fnrec"))
+         (let loop ((i 0) (acc '()))
+           (cond
+             ((fx=? i n) (list->string (reverse acc)))
+             ((not (char=? (string-ref s i) #\$)) (loop (fx+ i 1) (cons (string-ref s i) acc)))
+             ((fx>=? (fx+ i 1) n) #f)
+             (else
+              (case (string-ref s (fx+ i 1))
+                ((#\$) (loop (fx+ i 2) (cons #\$ acc)))
+                ((#\P) (loop (fx+ i 2) (cons #\' acc)))
+                ((#\H) (loop (fx+ i 2) (cons #\# acc)))
+                ((#\V) (loop (fx+ i 2) (cons #\| acc)))
+                ((#\U) (let hex ((j (fx+ i 2)))
+                          (cond ((fx>=? j n) #f)
+                                ((char=? (string-ref s j) #\$)
+                                 (let ((cp (and (fx>? j (fx+ i 2))
+                                                (string->number (substring s (fx+ i 2) j) 16))))
+                                   (and cp (loop (fx+ j 1) (cons (integer->char cp) acc)))))
+                                (else (hex (fx+ j 1))))))
+                (else #f))))))))
+
+;; The frame of an anonymous fn literal that no def covers, jfn$<ns>/$<n>: a
+;; defmethod's body, a defrecord's or reify's method, a fn made at top level.
+;; The trace cannot name it, so it drops it. When the literal was compiled under
+;; :debug, its form's labels name it as jolt.profile does (ns/Type.method,
+;; ns/mm[dispatch]), else ns/fn--n, at the line the frame is at. #f otherwise.
+(define (jolt-debug-unnamed-frame nm io)
+  (and (string? nm)
+       (fx>? (string-length nm) 4) (string=? (substring nm 0 4) "jfn$")
+       (let* ((pair (srcreg-frame-source-pair io))
+              (entry (and pair (hashtable-ref jolt-debug-sources (car pair) #f))))
+         (and entry
+              (let* ((line (jolt-eval-source-line (car pair) (cdr pair)))
+                     (label (jolt-profile-label-at (vector-ref entry 2) line))
+                     (ns (vector-ref entry 1))
+                     (slash (and label
+                                 (let find ((i 0))
+                                   (cond ((fx=? i (string-length label)) #f)
+                                         ((char=? (string-ref label i) #\/) i)
+                                         (else (find (fx+ i 1)))))))
+                     (n (let find ((i (fx- (string-length nm) 1)))
+                          (cond ((fx<? i 0) "0")
+                                ((char=? (string-ref nm i) #\$)
+                                 (substring nm (fx+ i 1) (string-length nm)))
+                                (else (find (fx- i 1)))))))
+                (srcreg-frame nm
+                              (cond
+                                (slash
+                                 (vector (substring label 0 slash)
+                                         (substring label (fx+ slash 1) (string-length label))
+                                         (vector-ref entry 0) (or line 0)))
+                                (label
+                                 (vector ns label (vector-ref entry 0) (or line 0)))
+                                (else
+                                 (vector ns (string-append "fn--" n) (vector-ref entry 0) (or line 0))))
+                              line))))))
+
+;; A frame's jolt-dbg chain: code compiled under jolt.profile's :debug mode keeps
+;; one live in each frame (rt.ss), holding every param and local in scope by its
+;; Clojure name. The deepest is the innermost scope. #f in other code.
+(define (jolt-frame-io-dbg io)
+  (guard (e (#t #f))
+    (let ((n (io 'length)))
+      (let loop ((i 0) (best #f) (depth -1))
+        (if (fx=? i n)
+            best
+            (let ((val (((io 'ref i) 'ref) 'value)))
+              (if (and (jolt-dbg? val) (fx>? (jolt-dbg-depth val) depth))
+                  (loop (fx+ i 1) val (jolt-dbg-depth val))
+                  (loop (fx+ i 1) best depth))))))))
+;; Other code's locals: whatever Chez kept live in the frame, which is only what
+;; the code reads after the call it is paused in returns. As (name . value)
+;; pairs under their Clojure names, or #f for none.
+(define (jolt-frame-io-live io)
+  (guard (e (#t #f))
+    (let ((n (io 'length)))
+      (let loop ((i 0) (acc '()))
+        (if (fx=? i n)
+            (and (pair? acc) (reverse acc))
+            (let* ((v (io 'ref i)) (nm (v 'name)))
+              (cond
+                ((and (symbol? nm) (jolt-debug-demunge (symbol->string nm)))
+                 => (lambda (s) (loop (fx+ i 1) (cons (cons s ((v 'ref) 'value)) acc))))
+                (else (loop (fx+ i 1) acc)))))))))
+(define (jolt-dbg-within? outer inner)
+  (let loop ((d inner)) (and (jolt-dbg? d) (or (eq? d outer) (loop (jolt-dbg-parent d))))))
+;; The locals for a frame, given the chain PENDING that an unnamed frame just
+;; inside it left (or #f). A catch body and a try's body run in closures of
+;; their own (guard's and dynamic-wind's), which no trace names; a chain there
+;; that extends this frame's own is this fn's innermost scope. A chain that
+;; does not (an unnamed method body below a caller) is no one's here, and is
+;; dropped rather than shown as the caller's.
+(define (jolt-frame-locals io pending)
+  (let ((d (jolt-frame-io-dbg io)))
+    (cond ((and pending d (jolt-dbg-within? d pending)) (jolt-dbg-locals pending))
+          (d (jolt-dbg-locals d))
+          (else (jolt-frame-io-live io)))))
+
 (define (jolt-frame-records k)
   ;; read the env at call time, not load time: a built binary runs top-level forms
   ;; at heap-build time, where this would always be unset.
@@ -230,28 +403,40 @@
           (reverse acc)
           (let* ((io (car ios))
                  (nm (srcreg-frame-name io))
-                 (src (and nm (hashtable-ref source-registry nm #f)))
-                 ;; keep a frame that maps, or any named frame that isn't plumbing
-                 (keep? (and nm (or src (not (srcreg-plumbing-name? nm)))))
-                 ;; the marker entry at the offset this frame is stopped at (only
-                 ;; a mapped frame prints a line, so only it pays the lookup)
-                 (entry (and src (srcreg-frame-entry-from-source-pair io)))
-                 (line (jolt-marker-entry-line entry)))
+                 (fs (srcreg-logical-frames nm (lambda () (srcreg-frame-source-pair io)))))
             (when (and debug? nm)
-              (display (string-append "  [frame] " nm (if src " *MAPPED*"
-                                                          (if keep? "" " (skipped)"))
+              (display (string-append "  [frame] " nm
+                                      (cond ((hashtable-ref source-registry nm #f) " *MAPPED*")
+                                            ((null? fs) " (skipped)")
+                                            (else ""))
                                       (srcreg-frame-source-debug io) "\n")
                        (current-error-port)))
+            ;; A jolt.debug walk names a debug-compiled fn literal no def covers
+            ;; (jolt-debug-unnamed-frame); the trace proper leaves it out.
+            (when (and (jolt-debug-locals-sink) (string? nm)
+                       (not (exists (lambda (f) (vector? (srcreg-frame-rec f))) fs))
+                       (not (srcreg-jfn-parts nm)))
+              (let ((f (jolt-debug-unnamed-frame nm io)))
+                (when f (set! fs (list f)))))
+            ;; jolt.debug reads the frame's locals while it has the frame: they
+            ;; go to the innermost logical frame, where execution is paused.
+            ;; An unnamed frame's chain waits for the frame it sits in.
+            (let ((sink (jolt-debug-locals-sink)))
+              (when sink
+                (if (pair? fs)
+                    (let ((ls (jolt-frame-locals io (hashtable-ref sink 'pending #f))))
+                      (hashtable-delete! sink 'pending)
+                      (when ls (eq-hashtable-set! sink (car fs) ls)))
+                    (unless (hashtable-ref sink 'pending #f)
+                      (let ((d (jolt-frame-io-dbg io)))
+                        (when d (hashtable-set! sink 'pending d)))))))
+            ;; One PHYSICAL frame can stand for several logical ones when code
+            ;; was spliced into it. They come back innermost first, and acc is
+            ;; reversed on return, so each is consed IN ORDER — a left fold, not
+            ;; a recursive cons, which would put them on backwards.
             (loop (cdr ios)
-                  (if (not keep?)
-                      acc
-                      ;; One PHYSICAL frame can stand for several logical ones
-                      ;; when code was spliced into it. srcreg-entry-frames hands
-                      ;; them back innermost first, and acc is reversed on return,
-                      ;; so each is consed IN ORDER — a left fold, not a recursive
-                      ;; cons, which would put them on backwards.
-                      (let add ((fs (srcreg-entry-frames nm src entry)) (a acc))
-                        (if (null? fs) a (add (cdr fs) (cons (car fs) a))))))))))))
+                  (let add ((fs fs) (a acc))
+                    (if (null? fs) a (add (cdr fs) (cons (car fs) a)))))))))))
 
 ;; --- clj-line lookup for generated .scm offsets ---------------------------------
 ;;
@@ -285,6 +470,11 @@
 
 ;; Forward scan -> sorted vector of (start . line) pairs, one per real marker.
 (define (jolt-marker-table text)
+  (jolt-marker-scan text (lambda (start end entry) (cons start entry))))
+
+;; The scan itself: (keep start end entry) for each real marker, in text order,
+;; into a vector. end is the offset just past the marker's closing |#.
+(define (jolt-marker-scan text keep)
   (define n (string-length text))
   (define (digit? c) (char<=? #\0 c #\9))
   (define (alpha? c) (or (char<=? #\a c #\z) (char<=? #\A c #\Z)))
@@ -387,7 +577,7 @@
             (char=? (string-ref text (+ i 1)) #\|))
        (let ((m (marker-at? i)))
          (if m
-             (scan (cdr m) (cons (cons i (car m)) out))
+             (scan (cdr m) (cons (keep i (cdr m) (car m)) out))
              (let skip ((j (+ i 2)) (depth 1))
                (cond
                  ((>= j n) (scan n out))
@@ -487,16 +677,39 @@
       name)))
 ;; Register the marker table for one eval'd Scheme text; returns the synthetic
 ;; source name to pass make-source-file-descriptor. Once per top-level form.
-(define (jolt-register-eval-marker-table! scm)
+;; INFO is (pos written ns): the form's own {:line :column :file?} position (or
+;; nil), the form as the user wrote it and the ns it compiles in. Only the
+;; profiler keeps them (jolt-profile-note-source!).
+;; jolt.debug's own record of a form compiled under :debug: name ->
+;; #(file ns labels), the labels as jolt-profile-form-labels gives them, so a
+;; frame of a fn literal no def covers (a defmethod's body, a record's method)
+;; can be named and placed. Kept and evicted with the marker table, under
+;; jolt-eval-source-mutex.
+(define jolt-debug-sources (make-hashtable string-hash string=?))
+(define (jolt-debug-source-entry pos written ns)
+  (let ((file (let ((v (if (pmap? pos) (jolt-get pos jolt-profile-kw-file jolt-nil) jolt-nil)))
+                (if (string? v) v #f))))
+    (and (string? ns)
+         (vector file ns (car (jolt-profile-form-labels written ns))))))
+(define (jolt-register-eval-marker-table! scm . info)
+  (define prof (and (sa-profile-instrumenting?) (= (length info) 3)
+                    (apply jolt-profile-source-entry scm info)))
+  (define dbg (and (jolt-debug-locals-instrumenting?) (= (length info) 3)
+                   (apply jolt-debug-source-entry info)))
   (jolt-lock! jolt-eval-source-mutex)
   (let ((name (string-append "jolt-eval-src-"
-                             (number->string jolt-eval-source-counter))))
+                             (number->string jolt-eval-source-counter)))
+        (table (jolt-marker-table scm)))
     (set! jolt-eval-source-counter (+ jolt-eval-source-counter 1))
     (when (fx>=? (hashtable-size jolt-eval-marker-registry) jolt-eval-source-max)
       (let ((old (jolt-eval-queue-pop!)))
-        (when old (hashtable-delete! jolt-eval-marker-registry old))))
-    (hashtable-set! jolt-eval-marker-registry name (jolt-marker-table scm))
+        (when old
+          (hashtable-delete! jolt-eval-marker-registry old)
+          (hashtable-delete! jolt-debug-sources old))))
+    (hashtable-set! jolt-eval-marker-registry name table)
     (jolt-eval-queue-push! name)
+    (when prof (jolt-profile-note-source! name prof))
+    (when dbg (hashtable-set! jolt-debug-sources name dbg))
     (jolt-unlock! jolt-eval-source-mutex)
     name))
 ;; Resolve an eval-path frame's (name . offset) to a clj line, or #f when the
@@ -519,6 +732,380 @@
                 (or (fx>=? i n)
                     (and (char<=? #\0 (string-ref name i) #\9)
                          (loop (fx+ i 1)))))))))
+
+;; --- jolt.profile: execution counts by clj line --------------------------------
+;; Code compiled while instrumentation is on (sa-profile-instrument!) carries a
+;; Chez counter per source-annotated expression. A counter names the eval source
+;; its code was read under and a byte offset into that text, which is the same
+;; (source-name . offset) pair a backtrace frame carries, so it resolves to a clj
+;; line through the same marker table. The eval registry above evicts its oldest
+;; tables, and a counter outlives that, so a form compiled under instrumentation
+;; also keeps its table here, with the file and line of the form it came from:
+;; the marker table holds lines but not the file, and the form's own line is the
+;; answer for code with no marker in or before it.
+;;
+;; An entry lives as long as its code. Code compiled and dropped (an eval in a
+;; loop) is reclaimed, and its counters are released (sa-profile-release!): they
+;; join their source's entry as RETIRED counters, still resolved with the live
+;; ones, and once a source has no live counter left it is resolved one last time,
+;; folded into jolt-profile-retired by line, and its entry dropped. What dead code
+;; counted is kept and nothing else of it is. The pass runs for every report and
+;; every jolt-profile-pass-every instrumented forms, so a run that never reports
+;; is bounded too.
+;;
+;; A counter is resolved by its own SPAN, not by the marker nearest before it.
+;; Markers sit in front of call sites only, and Chez counts every expression,
+;; variable references and constants included. An expression that is not a call
+;; has, before it, the marker of whatever call came last — often on an earlier
+;; line, in code that may never run (the void of a `when` after the throw in its
+;; body). So a counter takes, in order: the marker of the call it is; else the
+;; first marker inside it, the first call it runs, provided that call ran as often
+;; as it did; else the line of the innermost counted expression around it, which
+;; it is a part of; else the form's line.
+;;
+;; The count test is what keeps load-time code out of a fn. A defn's outer
+;; expressions run once, when the form loads, and the first marker inside them is
+;; the first call in the fn's BODY, under a lambda: it runs when the fn is called,
+;; however often that is, which is not as part of the def. A call that is really
+;; the expression's first step (an if's test, a let's first init) runs exactly as
+;; often as the expression does. A counter that resolves to no marker at all is
+;; top-level code, and the caller keeps it out of every fn.
+;; Hence the profile's own table: #(start code-start entry) per marker,
+;; code-start being where the marked call's text begins, so a counter whose span
+;; begins there is that call's own.
+;;
+;; name -> #(table file line labels labels-win? retired), under
+;; jolt-eval-source-mutex
+(define jolt-profile-sources (make-hashtable string-hash string=?))
+;; (file . line) -> #(hits evals fn-hits fn-evals owner form-line label wins?)
+(define jolt-profile-retired (make-hashtable equal-hash equal?))
+(define jolt-profile-pass-every 1024)
+(define jolt-profile-noted 0)
+(define (jolt-profile-marker-table text)
+  (let ((n (string-length text)))
+    (jolt-marker-scan text
+      (lambda (start end entry)
+        (let skip ((j end))
+          (if (and (fx<? j n) (char-whitespace? (string-ref text j)))
+              (skip (fx+ j 1))
+              (vector start j entry)))))))
+;; The entry of the marker a counter spanning [bfp, efp) with count k carries
+;; itself — its own, or the first inside it when that call's count (from
+;; call-count, offset -> count) is k — or #f.
+(define (jolt-profile-own-entry table bfp efp k call-count)
+  (let* ((n (vector-length table))
+         ;; i = how many markers start before bfp
+         (i (let loop ((lo 0) (hi n))
+              (if (fx>=? lo hi)
+                  lo
+                  (let ((mid (fxsrl (fx+ lo hi) 1)))
+                    (if (< (vector-ref (vector-ref table mid) 0) bfp)
+                        (loop (fx+ mid 1) hi)
+                        (loop lo mid))))))
+         (before (and (fx>? i 0) (vector-ref table (fx- i 1))))
+         (inside (and (fx<? i n) (vector-ref table i))))
+    (cond
+      ((and before (= (vector-ref before 1) bfp)) (vector-ref before 2))
+      ((and inside (< (vector-ref inside 0) efp)
+            (eqv? (call-count (vector-ref inside 1)) k))
+       (vector-ref inside 2))
+      (else #f))))
+
+;; The names a form's code gets where no def covers it, as (line . "name")
+;; pairs by line, and whether they win over the defs. A def form names its var,
+;; for code whose def cannot be found by file (a form from -e or the REPL has
+;; none). The methods of a defrecord, deftype, extend-type or extend-protocol
+;; are "Type.method" from the line each starts on, and a defmethod's body
+;; "mm[dispatch]". Those win: the defs such a form registers (a record's ->X)
+;; are not where its methods run. FORM is the form as written, before macro
+;; expansion, and NS the ns it is compiled in.
+(define (jolt-profile-form-labels form ns)
+  (define (line-of x) (let ((l (hc-form-line x))) (if (fixnum? l) l 0)))
+  (define (written s)
+    (if (symbol-t-ns s) (string-append (symbol-t-ns s) "/" (symbol-t-name s)) (symbol-t-name s)))
+  (define (in-ns s)
+    (if (symbol-t-ns s) (written s) (string-append ns "/" (symbol-t-name s))))
+  ;; (m [args] ...) children, each named type.m; a bare symbol child names the
+  ;; type of the methods after it when next-type? (extend-protocol)
+  (define (methods type cs next-type?)
+    (let loop ((cs cs) (type type) (acc '()))
+      (cond
+        ((null? cs) (reverse acc))
+        ((symbol-t? (car cs))
+         (loop (cdr cs) (if next-type? (written (car cs)) type) acc))
+        ((and type (cseq? (car cs)) (symbol-t? (seq-first (car cs))))
+         (loop (cdr cs) type
+               (cons (cons (line-of (car cs))
+                           (string-append type "." (symbol-t-name (seq-first (car cs)))))
+                     acc)))
+        (else (loop (cdr cs) type acc)))))
+  (let* ((xs (if (cseq? form) (seq->list form) '()))
+         (head (and (pair? xs) (symbol-t? (car xs)) (symbol-t-name (car xs))))
+         (name (and head (pair? (cdr xs)) (symbol-t? (cadr xs)) (cadr xs)))
+         (l0 (line-of form)))
+    (cond
+      ((not name) (cons '() #f))
+      ((member head '("defrecord" "deftype"))
+       (let ((type (in-ns name)))
+         (cons (cons (cons l0 type)
+                     (methods type (if (pair? (cddr xs)) (cdddr xs) '()) #f))
+               #t)))
+      ((string=? head "extend-type")
+       (let ((type (written name)))
+         (cons (cons (cons l0 type) (methods type (cddr xs) #f)) #t)))
+      ((string=? head "extend-protocol")
+       (cons (cons (cons l0 (in-ns name)) (methods #f (cddr xs) #t)) #t))
+      ((and (string=? head "defmethod") (pair? (cddr xs)))
+       (cons (list (cons l0 (string-append (in-ns name) "["
+                                           (jolt-pr-str (caddr xs)) "]")))
+             #t))
+      ((member head '("def" "defn" "defn-" "defmacro" "defonce" "defmulti"))
+       (cons (list (cons l0 (in-ns name))) #f))
+      (else (cons '() #f)))))
+
+(define (jolt-profile-label-at labels line)
+  (let loop ((ls labels) (best #f))
+    (cond
+      ((null? ls) (or best (and (pair? labels) (cdar labels))))
+      ((and (fixnum? line) (fx<=? (caar ls) line)) (loop (cdr ls) (cdar ls)))
+      (else (loop (cdr ls) best)))))
+
+(define jolt-profile-kw-file (keyword #f "file"))
+(define jolt-profile-kw-line (keyword #f "line"))
+;; The entry for one instrumented form: its marker table, its own position's
+;; file and line (pos, a position map or nil), and the names its code gets.
+(define (jolt-profile-source-entry text pos written ns)
+  (let ((field (lambda (kw)
+                 (let ((v (if (pmap? pos) (jolt-get pos kw jolt-nil) jolt-nil)))
+                   (if (jolt-nil? v) #f v))))
+        (labels (if (string? ns) (jolt-profile-form-labels written ns) (cons '() #f))))
+    (vector (jolt-profile-marker-table text)
+            (field jolt-profile-kw-file) (field jolt-profile-kw-line)
+            (car labels) (cdr labels) '())))
+;; Called under jolt-eval-source-mutex (jolt-register-eval-marker-table!).
+(define (jolt-profile-note-source! name entry)
+  (hashtable-set! jolt-profile-sources name entry)
+  (set! jolt-profile-noted (fx+ jolt-profile-noted 1))
+  (when (fx=? 0 (fxmod jolt-profile-noted jolt-profile-pass-every))
+    (jolt-profile-pass!)))
+
+;; Switch instrumentation for code compiled from now on. MODE is true for the
+;; counters, the keyword :debug for debug locals (jolt.debug: each fn's params and
+;; locals kept visible to its frame, backend set-debug-locals!), or false for
+;; neither; one mode at a time. Turning either on also turns trace frames on,
+;; whatever JOLT_TRACE says: the markers they emit are what a counter's offset
+;; resolves against, and what names a debug frame's fn and line. Turning it off
+;; puts trace frames back as they were. #f when the target cannot instrument.
+(define jolt-profile-trace-before #f)   ; #f, or (frames? . ring-on?) to restore
+(define (jolt-profile-debug-mode? mode)
+  (and (keyword-t? mode) (not (string? (keyword-t-ns mode)))
+       (string=? (keyword-t-name mode) "debug")))
+(define (jolt-profile-instrument! mode)
+  (let* ((debug? (jolt-profile-debug-mode? mode))
+         (on? (and (not debug?) (jolt-truthy? mode)))
+         (any? (or on? debug?))
+         (stf (var-deref "jolt.backend-scheme" "set-trace-frames!"))
+         (sdl (var-deref "jolt.backend-scheme" "set-debug-locals!")))
+    (and (sa-profile-instrument! on?)
+         (begin
+           (jolt-debug-locals-set! debug?)
+           (when (procedure? sdl) (sdl debug?))
+           (cond
+             ((and any? (not jolt-profile-trace-before))
+              (set! jolt-profile-trace-before (cons (jolt-ce-trace-frames?) jolt-trace-on?))
+              (when (procedure? stf) (stf #t))
+              (jolt-trace-enable!))
+             ((and (not any?) jolt-profile-trace-before)
+              (when (procedure? stf) (stf (car jolt-profile-trace-before)))
+              (set! jolt-trace-on? (cdr jolt-profile-trace-before))
+              (set! jolt-profile-trace-before #f)))
+           #t))))
+;; :counts, :debug, or nil: what code compiled now carries.
+(define (jolt-profile-instrument-mode)
+  (cond ((sa-profile-instrumenting?) (jolt-keyword "counts"))
+        ((jolt-debug-locals-instrumenting?) (jolt-keyword "debug"))
+        (else jolt-nil)))
+
+;; One source's counters CS as rows #(file line count owner name form-line top?
+;; label wins?): file and line are where the expression's code was written (#f
+;; when unknown), owner the "ns/name" of the fn an inlined copy came from (else
+;; #f, and the caller attributes the line to a def of the form it came from),
+;; name the eval source (copies of one line in different forms are different
+;; code), form-line the line that top-level form starts on, top? true for
+;; top-level code, which belongs to no fn, label the form's name for the code
+;; at that line and wins? whether it beats the defs.
+(define (jolt-profile-source-rows name src cs)
+  (let* ((table (vector-ref src 0))
+         (form-line (let ((fl (vector-ref src 2))) (and (fixnum? fl) fl)))
+         (labels (vector-ref src 3))
+         (counts (let ((h (make-eqv-hashtable)))
+                   (for-each (lambda (c) (hashtable-set! h (vector-ref c 1) (vector-ref c 3))) cs)
+                   h))
+         (call-count (lambda (offset) (hashtable-ref counts offset #f)))
+         ;; outermost first: by start, and the longer span first on a tie
+         (sorted (list-sort (lambda (a b)
+                              (or (< (vector-ref a 1) (vector-ref b 1))
+                                  (and (= (vector-ref a 1) (vector-ref b 1))
+                                       (> (vector-ref a 2) (vector-ref b 2)))))
+                            cs)))
+    ;; a stack of the spans still open, as (end . entry): spans nest, so the
+    ;; innermost one still open at a counter's start encloses it
+    (let loop ((cs sorted) (open '()) (acc '()))
+      (if (null? cs)
+          acc
+          (let* ((c (car cs))
+                 (bfp (vector-ref c 1))
+                 (open (let pop ((o open))
+                         (if (and (pair? o) (<= (car (car o)) bfp)) (pop (cdr o)) o)))
+                 (e (or (jolt-profile-own-entry table bfp (vector-ref c 2)
+                                                (vector-ref c 3) call-count)
+                        (and (pair? open) (cdr (car open)))))
+                 (chain (jolt-marker-entry-chain e))
+                 (owner (and (pair? chain) (car (car chain))))
+                 (rec (and owner (srcreg-record-for-fqn owner)))
+                 (file (if rec (vector-ref rec 2) (vector-ref src 1)))
+                 (line (let ((l (jolt-marker-entry-line e))) (if (fixnum? l) l form-line))))
+            (loop (cdr cs) (cons (cons (vector-ref c 2) e) open)
+                  (cons (vector (and (string? file) file) line (vector-ref c 3) owner
+                                name form-line (not e)
+                                (jolt-profile-label-at labels line) (vector-ref src 4))
+                        acc)))))))
+
+;; Fold a dead source's rows into jolt-profile-retired. Within the source a line
+;; ran as often as its most-run expression; copies in different sources ran
+;; separately and add up, which is how jolt.profile's line-table merges them.
+(define (jolt-profile-retire! rows)
+  (let ((per (make-hashtable equal-hash equal?)))
+    (for-each
+      (lambda (r)
+        (let* ((k (cons (vector-ref r 0) (vector-ref r 1)))
+               (n (vector-ref r 2))
+               (a (or (hashtable-ref per k #f)
+                      (let ((a (vector 0 0 0 0 #f #f #f #f))) (hashtable-set! per k a) a))))
+          (vector-set! a 0 (max (vector-ref a 0) n))
+          (vector-set! a 1 (+ (vector-ref a 1) n))
+          (unless (vector-ref r 6)
+            (vector-set! a 2 (max (vector-ref a 2) n))
+            (vector-set! a 3 (+ (vector-ref a 3) n)))
+          (vector-set! a 4 (or (vector-ref a 4) (vector-ref r 3)))
+          (vector-set! a 5 (or (vector-ref a 5) (vector-ref r 5)))
+          (vector-set! a 6 (or (vector-ref a 6) (vector-ref r 7)))
+          (vector-set! a 7 (or (vector-ref a 7) (vector-ref r 8)))))
+      rows)
+    (let-values (((ks as) (hashtable-entries per)))
+      (vector-for-each
+        (lambda (k a)
+          (let ((g (hashtable-ref jolt-profile-retired k #f)))
+            (if g
+                (do ((i 0 (fx+ i 1))) ((fx=? i 8))
+                  (vector-set! g i (if (fx<? i 4)
+                                       (+ (vector-ref g i) (vector-ref a i))
+                                       (or (vector-ref g i) (vector-ref a i)))))
+                (hashtable-set! jolt-profile-retired k a))))
+        ks as))))
+
+;; Release the counters of reclaimed code into their sources, retire the sources
+;; with nothing live left, and answer the live counters by source name. Called
+;; under jolt-eval-source-mutex.
+(define (jolt-profile-pass!)
+  (for-each (lambda (c)
+              (let ((src (hashtable-ref jolt-profile-sources (vector-ref c 0) #f)))
+                (when src (vector-set! src 5 (cons c (vector-ref src 5))))))
+            (sa-profile-release!))
+  (let ((by-source (make-hashtable string-hash string=?)))
+    (for-each (lambda (c)
+                (let ((name (vector-ref c 0)))
+                  (when (hashtable-contains? jolt-profile-sources name)
+                    (hashtable-update! by-source name (lambda (l) (cons c l)) '()))))
+              (sa-profile-counts))
+    (let-values (((names srcs) (hashtable-entries jolt-profile-sources)))
+      (vector-for-each
+        (lambda (name src)
+          (when (and (pair? (vector-ref src 5)) (not (hashtable-contains? by-source name)))
+            (jolt-profile-retire! (jolt-profile-source-rows name src (vector-ref src 5)))
+            (hashtable-delete! jolt-profile-sources name)))
+        names srcs))
+    by-source))
+
+(define (jolt-profile-nil x) (if x x jolt-nil))
+;; Every counter in instrumented code, live or released from code still partly
+;; live, as [file line count owner source form-line top? label wins?] (see
+;; jolt-profile-source-rows). Counters of code compiled with instrumentation
+;; off, or by the runtime itself, have no table here and are left out.
+(define (jolt-profile-sites)
+  (jolt-with-mutex jolt-eval-source-mutex
+    (let ((by-source (jolt-profile-pass!)) (acc '()))
+      (let-values (((names groups) (hashtable-entries by-source)))
+        (vector-for-each
+          (lambda (name cs)
+            (let ((src (hashtable-ref jolt-profile-sources name #f)))
+              (for-each
+                (lambda (r)
+                  (set! acc (cons (jolt-vector (jolt-profile-nil (vector-ref r 0))
+                                               (jolt-profile-nil (vector-ref r 1))
+                                               (vector-ref r 2)
+                                               (jolt-profile-nil (vector-ref r 3))
+                                               (vector-ref r 4)
+                                               (jolt-profile-nil (vector-ref r 5))
+                                               (vector-ref r 6)
+                                               (jolt-profile-nil (vector-ref r 7))
+                                               (vector-ref r 8))
+                                  acc)))
+                (jolt-profile-source-rows name src (append (vector-ref src 5) cs)))))
+          names groups))
+      (apply jolt-vector acc))))
+
+;; The lines of code that is gone, as [file line hits evals fn-hits fn-evals owner
+;; form-line label wins?], already merged the way jolt.profile merges copies.
+(define (jolt-profile-retired-lines)
+  (jolt-with-mutex jolt-eval-source-mutex
+    (let-values (((ks as) (hashtable-entries jolt-profile-retired)))
+      (apply jolt-vector
+             (map (lambda (k a)
+                    (jolt-vector (jolt-profile-nil (car k)) (jolt-profile-nil (cdr k))
+                                 (vector-ref a 0) (vector-ref a 1) (vector-ref a 2) (vector-ref a 3)
+                                 (jolt-profile-nil (vector-ref a 4)) (jolt-profile-nil (vector-ref a 5))
+                                 (jolt-profile-nil (vector-ref a 6)) (vector-ref a 7)))
+                  (vector->list ks) (vector->list as))))))
+
+(define (jolt-profile-clear!)
+  (jolt-with-mutex jolt-eval-source-mutex
+    (sa-profile-clear!)
+    (hashtable-clear! jolt-profile-retired)
+    (let-values (((names srcs) (hashtable-entries jolt-profile-sources)))
+      (vector-for-each (lambda (src) (vector-set! src 5 '())) srcs))))
+
+;; The registered defs in FILES (a jolt collection of file strings) as [fqn file
+;; line], for attributing a line to the def it falls in.
+(define (jolt-profile-defs files)
+  (let ((want (make-hashtable string-hash string=?)))
+    (for-each (lambda (f) (when (string? f) (hashtable-set! want f #t))) (seq->list files))
+    (let-values (((ks vs) (jolt-with-mutex source-registry-mu
+                            (hashtable-entries source-registry-by-fqn))))
+      (let loop ((i 0) (acc '()))
+        (if (fx=? i (vector-length ks))
+            (apply jolt-vector acc)
+            (let ((rec (vector-ref vs i)))
+              (loop (fx+ i 1)
+                    (if (and (string? (vector-ref rec 2))
+                             (hashtable-ref want (vector-ref rec 2) #f)
+                             (fixnum? (vector-ref rec 3)))
+                        (cons (jolt-vector (vector-ref ks i) (vector-ref rec 2) (vector-ref rec 3))
+                              acc)
+                        acc))))))))
+
+(def-var! "jolt.host" "profile-instrument!" jolt-profile-instrument!)
+(def-var! "jolt.host" "profile-instrumenting?"
+  (lambda () (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?))))
+(def-var! "jolt.host" "profile-instrument-mode" jolt-profile-instrument-mode)
+(def-var! "jolt.host" "profile-clear!" (lambda () (jolt-profile-clear!) jolt-nil))
+(def-var! "jolt.host" "profile-sites" jolt-profile-sites)
+(def-var! "jolt.host" "profile-retired" jolt-profile-retired-lines)
+(def-var! "jolt.host" "profile-defs" jolt-profile-defs)
+;; One statistics snapshot (sa-stats) as a jolt vector, for jolt.profile/measure:
+;; a single reading per side keeps the two sides consistent with each other.
+(def-var! "jolt.host" "profile-stats"
+  (lambda () (apply jolt-vector (vector->list (sa-stats)))))
 
 ;; Convenience wrapper for a generated file on disk. Cached per path+mtime: the
 ;; same .scm serves every frame of a backtrace, so read+scan it once. Whole-
@@ -555,7 +1142,16 @@
 ;;
 ;; Only a trailing __il<digits> over a non-empty base is stripped, so a fn the user
 ;; actually named foo__il is left alone.
-(define (srcreg-display-name nm)
+;;
+;; A NAMED inner literal is bound under its image-registry label,
+;; jfn$<ns>/<def>$<n>/<name> (backend fnsrc-name), so the registry has a key
+;; that cannot collide. Shown as <ns>/<def>/<name>, the way clojure.stacktrace
+;; demunges user$f$mapi__12: the counter is a compiler artifact. An anonymous
+;; literal's label has one `/` and is shown as is. munge-chars never emits a
+;; `/`, so the two slashes are the label's own.
+;; The alpha-rename is stripped from the name part as well: a named literal
+;; inside a spliced callee reaches here as jfn$…/step-boom__il22.
+(define (srcreg-strip-il nm)
   (let ((n (string-length nm)))
     (let scan ((i n))
       (cond
@@ -565,13 +1161,31 @@
         ((and (fx<? i n) (fx>? i 4)
               (string=? (substring nm (fx- i 4) i) "__il"))
          (substring nm 0 (fx- i 4)))
-        ;; ...or by "$jf", the unique alias a NAMED inner literal is bound under
-        ;; so the image registry has a key that cannot collide. Same deal as
-        ;; __ilN: a compiler artifact, not something to show a user.
-        ((and (fx<? i n) (fx>? i 3)
-              (string=? (substring nm (fx- i 3) i) "$jf"))
-         (substring nm 0 (fx- i 3)))
         (else nm)))))
+(define (srcreg-literal-display nm)
+  (let ((n (string-length nm)))
+    (and (fx>? n 4) (string=? (substring nm 0 4) "jfn$")
+         (let* ((i1 (let find ((i 4)) (cond ((fx=? i n) #f)
+                                             ((char=? (string-ref nm i) #\/) i)
+                                             (else (find (fx+ i 1))))))
+                (i2 (and i1 (let find ((i (fx- n 1))) (cond ((fx<=? i i1) #f)
+                                                              ((char=? (string-ref nm i) #\/) i)
+                                                              (else (find (fx- i 1))))))))
+           (and i2
+                (let* ((ns (substring nm 4 i1))
+                       (mid (substring nm (fx+ i1 1) i2))
+                       ;; <def>$<n>: drop the counter
+                       (def (let scan ((i (string-length mid)))
+                              (cond ((and (fx>? i 0) (char<=? #\0 (string-ref mid (fx- i 1)) #\9))
+                                     (scan (fx- i 1)))
+                                    ((and (fx>? i 0) (char=? (string-ref mid (fx- i 1)) #\$))
+                                     (substring mid 0 (fx- i 1)))
+                                    (else mid))))
+                       (name (srcreg-strip-il (substring nm (fx+ i2 1) n))))
+                  (string-append ns "/" (if (fx=? (string-length def) 0) "" (string-append def "/")) name)))))))
+(define (srcreg-display-name nm)
+  (or (srcreg-literal-display nm)
+      (srcreg-strip-il nm)))
 
 (define (srcreg-frame name record line) (vector name record line))
 (define (srcreg-frame-nm f) (vector-ref f 0))
@@ -662,36 +1276,50 @@
               (else (loop caller (cons (cons caller line) acc)
                           (cons caller seen) (fx+ n 1)))))))))
 
-;; Staleness validation (R2's rule over the walk): the pair's fn must be
-;; absent from the live continuation, and is rejected only on POSITIVE
-;; registered disagreement — the walk unconnected AND the innermost
-;; continuation frame's registered callees naming none of the walked fns.
-;; A returned tail site's residue fails exactly this; a genuine pair behind
-;; a dynamic launcher survives via the no-evidence arm.
+;; Staleness validation (R2's rule over the walk): the pair's fn must be absent
+;; from the live continuation. That is all a throw's pair needs now. It is
+;; residue only if the tail call it records returned and nothing put the slot
+;; back, and every way back into the code that threw puts it back: a traced
+;; non-tail call restores it (backend site-restore), and so does an untraced
+;; one through a fn value (seq.ss jolt-invoke0..4, the callback boundary). The
+;; registered-callee test this used to apply instead rejected the genuine pair
+;; whenever the chain ran through a fn value -- (f) inside a try -- since nothing
+;; registered at the frame's line names the fn the value turned out to be
+;; (jolt-gqtdc), while a callback that returned into core before core threw got
+;; through it whenever the frame's line happened to name that callback.
 (define (jolt-site-valid? pair path connected? cont cont-names)
   (and (pair? pair)
-       (not (hashtable-ref cont-names (car pair) #f))
-       (or connected?
-           (null? cont)
-           ;; Two evidence tiers, because a CATCH context's frame can resolve
-           ;; to an imprecise line (the guard's establishment point): the
-           ;; precise line-keyed callees first, then the fn's callees at ANY
-           ;; line. Reject only when the fn is registered and neither tier
-           ;; names a walked fn — a returned tail site's residue fails exactly
-           ;; that; a genuine chain behind an imprecise line survives the
-           ;; fn-level tier.
+       (not (hashtable-ref cont-names (car pair) #f))))
+
+;; The positive half of jolt-site-valid?: the walk connected to a live frame, or
+;; the innermost live frame's registered callees (at its line, else anywhere in
+;; it) name a walked fn. No evidence is not enough here.
+(define (jolt-site-evidenced? path connected? cont)
+  (or connected?
+      (and (pair? cont)
            (let* ((ctx (car cont))
                   (fnm (srcreg-frame-nm ctx))
-                  (path-hit? (lambda (expected)
-                               (exists (lambda (p) (and (member (car p) expected) #t))
-                                       path)))
-                  (line-callees (jolt-callsite-callees fnm (srcreg-frame-line ctx)))
-                  (fn-callees (jolt-callsite-fn-callees fnm)))
-             (cond
-               ((and line-callees (path-hit? line-callees)) #t)
-               ((and fn-callees (path-hit? fn-callees)) #t)
-               ((or line-callees fn-callees) #f)
-               (else #t))))))
+                  (hit? (lambda (expected)
+                          (and expected
+                               (exists (lambda (p) (and (member (car p) expected) #t)) path)))))
+             (or (hit? (jolt-callsite-callees fnm (srcreg-frame-line ctx)))
+                 (hit? (jolt-callsite-fn-callees fnm)))))))
+
+;; A live read's pair stands for an erased frame only while its tail call is still
+;; running, and spliced innermost it claims that call reached the stack read with
+;; no traced frame in between. When the pair's own site registers a static tail
+;; callee, the call went there instead: had that callee still been running it would
+;; be a live frame, or it would have stored a pair of its own on its way out. Either
+;; way the pair is a returned call's residue, whatever the live frames' callee lists
+;; say — they only show the pair's chain is CALLED somewhere, not that it still is.
+;; A dynamic tail call (a fn value) is registered by line alone and counts the same.
+;; A tail call through a host method (the stack read itself) registers nothing.
+(define (jolt-site-exited? site)
+  (let ((line (jolt-marker-entry-line (cdr site)))
+        (exits (jolt-callsite-tail-exits (car site)))
+        (dyn (jolt-callsite-dynamic-tail-lines (car site))))
+    (or (and (pair? exits) (exists (lambda (e) (eqv? (car e) line)) exits))
+        (and (pair? dyn) (memv line dyn) #t))))
 
 ;; Forward path from callee `start` through single tail exits until an exit
 ;; reaches `target`; returns the erased (fn . exit-line) entries DEEPEST
@@ -716,24 +1344,38 @@
 ;; a frame pair is inserted only when exactly ONE registered callee of the
 ;; outer frame's site yields a path to the inner frame's fn — ambiguity means
 ;; no insert, never a guess.
-(define (jolt-fill-gaps cont)
+;;
+;; A live stack (Thread.getStackTrace) can also bridge a gap with the most recent
+;; tail-site pair, `site`: when no static path reaches the inner frame — the
+;; erased fn's tail call went through apply or a fn value — but exactly one path
+;; reaches the pair's fn, that fn is the erased caller of the inner frame. The
+;; pair is used at most once. Returns (values frames site-used?).
+(define (jolt-fill-gaps cont site)
   (if (or (null? cont) (null? (cdr cont)))
-      cont
-      (let loop ((inner (car cont)) (rest (cdr cont)) (acc (list (car cont))))
+      (values cont #f)
+      (let loop ((inner (car cont)) (rest (cdr cont)) (acc (list (car cont))) (site site) (used? #f))
         (if (null? rest)
-            (reverse acc)
+            (values (reverse acc) used?)
             (let* ((outer (car rest))
                    (onm (srcreg-frame-nm outer)) (oln (srcreg-frame-line outer))
                    (inm (srcreg-frame-nm inner))
                    (cands (and (fixnum? oln) (fx>? oln 0)
                                (jolt-callsite-callees onm oln)))
-                   (paths (if cands
-                              (filter (lambda (x) x)
-                                      (map (lambda (c) (jolt-forward-path c inm)) cands))
-                              '()))
-                   (gap (if (and (pair? paths) (null? (cdr paths))) (car paths) '())))
+                   (paths-to (lambda (target)
+                               (if cands
+                                   (filter (lambda (x) x)
+                                           (map (lambda (c) (jolt-forward-path c target)) cands))
+                                   '())))
+                   (paths (paths-to inm))
+                   (site-paths (if (and site (null? paths)) (paths-to (car site)) '()))
+                   (bridge? (and (pair? site-paths) (null? (cdr site-paths))))
+                   (gap (cond ((and (pair? paths) (null? (cdr paths))) (car paths))
+                              (bridge? (cons site (car site-paths)))
+                              (else '()))))
               (loop outer (cdr rest)
-                    (cons outer (append (srcreg-site-frames (reverse gap)) acc))))))))
+                    (cons outer (append (srcreg-site-frames (reverse gap)) acc))
+                    (if bridge? #f site)
+                    (or used? bridge?)))))))
 
 ;; The no-continuation / REPL fallback: the pair plus its backward walk is all
 ;; there is (a REPL's own continuation is just its machinery). #f when tracing
@@ -747,31 +1389,339 @@
                (let ((recs (srcreg-site-frames path)))
                  (and (pair? recs) (jolt-render-recs recs)))))))))
 
-;; Multi-line backtrace for an uncaught value: the live continuation is the
-;; spine; the throw-time pair (validated) plus its backward walk recovers the
-;; innermost erased chain, and forward gap-fills recover erased frames between
-;; live ones. All reconstruction is from compile-time tables — the runtime
-;; recorded exactly one pair.
+;; The frames a continuation stands for, innermost first: the live continuation
+;; is the spine; the most recent tail-site pair (validated) plus its backward walk
+;; recovers the innermost erased chain, and forward gap-fills recover erased
+;; frames between live ones. All reconstruction is from compile-time tables — the
+;; runtime records exactly one pair.
+;; live? is a stack read in place rather than at a throw: the pair may then
+;; belong to a caller outside the live frames, so it may bridge a gap first.
+(define (jolt-continuation-recs k live?)
+  (jolt-continuation-recs/site k live?
+    ;; a throw reads the raise-time snapshot; a live read takes the slot as
+    ;; it stands, the most recent tail call made on this thread
+    (if live?
+        (jolt-site-snapshot)
+        (jolt-throw-site))))
+;; ...with the site pair given: a caught throwable's own (jolt-throwable-recs).
+;; SITE0 may be an outer-site (rt.ss jolt-site-snapshot): the pair a non-tail
+;; call moved aside, an erased caller somewhere below the live frames. It never
+;; goes innermost. It bridges a gap like a live read's pair, or lands below the
+;; live frame its tail call went to, and is dropped when no live frame confirms
+;; it -- a pair a callback left in the slot when it returned to untraced code
+;; has none.
+(define (jolt-continuation-recs/site k live? site0)
+  (let* ((outer? (outer-site? site0))
+         (site0 (if outer? (outer-site-pair site0) site0))
+         (cont (jolt-frame-records k))
+         (cont-names (let ((h (make-hashtable string-hash string=?)))
+                       (for-each (lambda (f)
+                                   (hashtable-set! h (srcreg-frame-nm f) #t))
+                                 cont)
+                       h))
+         (site (and (pair? site0) (not (hashtable-ref cont-names (car site0) #f)) site0)))
+    (call-with-values (lambda () (jolt-fill-gaps cont (and (or live? outer?) site)))
+      (lambda (body used?)
+        ;; At a throw the pair is the innermost call, so it splices in innermost
+        ;; unless registered evidence contradicts it. A live read's pair can be
+        ;; residue from anywhere along the stack, so there it splices in only on
+        ;; positive evidence: the walk reaches a live frame, or the innermost
+        ;; live frame's registered callees name a walked fn, and the pair's own
+        ;; tail call has not visibly gone somewhere else (jolt-site-exited?).
+        (if (and site (not used?))
+            (call-with-values (lambda () (jolt-backwalk site cont-names))
+              (lambda (path connected?)
+                (cond
+                  ;; The live frame the pair's own tail call went to is the
+                  ;; confirmation (jolt-site-landing answers 0 when none is
+                  ;; live). jolt-site-evidenced? asks the INNERMOST live frame
+                  ;; instead, which is not that callee whenever the throw came
+                  ;; from something the callee called: c1 tail-calls k1, k1
+                  ;; calls boom, boom throws, and c1 was dropped.
+                  (outer?
+                   (let ((at (jolt-site-landing site path body)))
+                     (if (fx>? at 0)
+                         (jolt-splice-at body at (srcreg-site-frames path))
+                         body)))
+                  ((if live?
+                       (and (not (jolt-site-exited? site))
+                            (jolt-site-evidenced? path connected? cont))
+                       (jolt-site-valid? site path connected? cont cont-names))
+                   (let ((frames (srcreg-site-frames path)))
+                     (if live?
+                         (append frames body)
+                         (jolt-splice-at body (jolt-site-landing site path body) frames))))
+                  (else body))))
+            body)))))
+
+;; A protocol method's impls by procedure name: "jfn$ns/$n" -> the method vars
+;; ("ns/m") it implements. A call site registers the protocol fn as its callee,
+;; but the frame that runs is the impl's (a deftype's, a defrecord's, a reify's or
+;; an extend's method), which carries a counter name of its own, so without this
+;; a tail call into a protocol method had no live frame to land below. Filled by
+;; protocol-impl-hook (protocols.ss) as impls register; only a method var the
+;; protocol declares is kept (records.ss chez-protocol-methods-tbl), so a
+;; Java-interface method or a protocol-less name never matches.
+(define jolt-proto-impl-names (make-hashtable string-hash string=?))
+(define jolt-proto-impl-mu (make-mutex))
+(define (jolt-note-proto-impl! proto method fn)
+  (when (and (string? proto) (string? method) (procedure? fn))
+    (let* ((slash (let find ((i (fx- (string-length proto) 1)))
+                    (cond ((fx<? i 0) #f)
+                          ((char=? (string-ref proto i) #\/) i)
+                          (else (find (fx- i 1))))))
+           (fqn (and slash (string-append (substring proto 0 slash) "/" method)))
+           ;; under rec-tbl-mu, the table's writer lock (protocols.ss): a defprotocol
+           ;; on another thread can be resizing it
+           (decl (and fqn (jolt-with-mutex rec-tbl-mu
+                            (hashtable-ref chez-protocol-methods-tbl fqn #f))))
+           (nm (and decl (equal? (car decl) proto)
+                    (guard (e (#t #f)) (sa-procedure-code-name fn)))))
+      (when (string? nm)
+        (jolt-with-mutex jolt-proto-impl-mu
+          (let ((cur (hashtable-ref jolt-proto-impl-names nm '())))
+            (unless (member fqn cur)
+              (hashtable-set! jolt-proto-impl-names nm (cons fqn cur)))))))))
+(set! protocol-impl-hook jolt-note-proto-impl!)
+;; Whether frame F runs one of CALLEES: the fn itself, or an impl of a protocol
+;; method among them. The table is read under its mutex too: an impl can
+;; register on another thread while a trace is being reported, and a Chez
+;; hashtable is not safe to read while another thread resizes it.
+(define (jolt-frame-runs-callee? f callees)
+  (let ((nm (srcreg-frame-nm f)))
+    (or (and (member nm callees) #t)
+        (exists (lambda (fqn) (and (member fqn callees) #t))
+                (jolt-with-mutex jolt-proto-impl-mu
+                  (hashtable-ref jolt-proto-impl-names nm '()))))))
+;; Where a throw's erased chain goes among the live frames: how many of them stay
+;; above it. The pair's tail call went to a fn; when that fn is still a live frame
+;; -- it threw from a non-tail call of its own, or from something it called -- the
+;; chain was its caller and goes right below it, not above everything as the
+;; innermost frame. Of the frames running that fn, the first whose own caller
+;; calls the chain's outermost fn; else the first; else none of them is live (the
+;; call went to host code, which threw) and the chain is innermost.
+(define (jolt-site-landing site path body)
+  (let ((callees (jolt-callsite-callees (car site) (jolt-marker-entry-line (cdr site))))
+        (outer-fn (car (list-ref path (fx- (length path) 1)))))
+    (if (not callees)
+        0
+        (let loop ((fs body) (i 1) (first-hit #f))
+          (cond
+            ((null? fs) (or first-hit 0))
+            ((jolt-frame-runs-callee? (car fs) callees)
+             (if (or (null? (cdr fs))
+                     (let ((oc (jolt-callsite-fn-callees (srcreg-frame-nm (cadr fs)))))
+                       (and oc (member outer-fn oc) #t)))
+                 i
+                 (loop (cdr fs) (fx+ i 1) (or first-hit i))))
+            (else (loop (cdr fs) (fx+ i 1) first-hit)))))))
+;; ...unless the frames are already there: the forward gap fill recovers the same
+;; chain when the frame below it registers a static path to the live callee.
+(define (jolt-splice-at body n frames)
+  (let loop ((n n) (bs body) (above '()))
+    (if (or (fx=? n 0) (null? bs))
+        (if (let same? ((fs frames) (bs bs))
+              (or (null? fs)
+                  (and (pair? bs)
+                       (equal? (srcreg-frame-nm (car fs)) (srcreg-frame-nm (car bs)))
+                       (same? (cdr fs) (cdr bs)))))
+            body
+            (append (reverse above) frames bs))
+        (loop (fx- n 1) (cdr bs) (cons (car bs) above)))))
+
+;; Multi-line backtrace for an uncaught value.
 (define (jolt-backtrace-string v)
   (let ((k (jolt-error-continuation v)))
     (if (not k)
         (jolt-history-backtrace)
-        (let* ((cont (jolt-frame-records k))
-               (cont-names (let ((h (make-hashtable string-hash string=?)))
-                             (for-each (lambda (f)
-                                         (hashtable-set! h (srcreg-frame-nm f) #t))
-                                       cont)
-                             h))
-               (site (jolt-throw-site))
-               (body (jolt-fill-gaps cont))
-               (recs (if (pair? site)
-                         (call-with-values (lambda () (jolt-backwalk site cont-names))
-                           (lambda (path connected?)
-                             (if (jolt-site-valid? site path connected? cont cont-names)
-                                 (append (srcreg-site-frames path) body)
-                                 body)))
-                         body)))
+        (let ((recs (jolt-continuation-recs k #f)))
           (and (pair? recs) (jolt-render-recs recs))))))
+
+;; --- java.lang.StackTraceElement ------------------------------------------------
+;; A frame as the JVM names it: class ns$fn (munged like Compiler/munge), method
+;; invoke, the source file's base name, and the line reached in the frame. Only
+;; frames that map to registered Clojure source become elements; an unmapped or
+;; ambiguous frame would have to be invented, so it is left out.
+(define (ste-make cls method file line)
+  (make-jhost "stack-trace-element" (vector cls method file line)))
+(define-jhost-tag-pred (ste? t) (string=? t "stack-trace-element"))
+(define (ste-field x i) (vector-ref (jhost-state x) i))
+
+(define (ste-base-name path)
+  (let loop ((i (fx- (string-length path) 1)))
+    (cond ((fx<? i 0) path)
+          ((memv (string-ref path i) '(#\/ #\\)) (substring path (fx+ i 1) (string-length path)))
+          (else (loop (fx- i 1))))))
+
+(define (ste-of-frame f)
+  (let ((r (srcreg-frame-rec f))
+        (file-of (lambda (file) (if (string? file) (ste-base-name file) jolt-nil)))
+        (cls (lambda (ns nm) (string-append (class-munge-name ns) "$" (class-munge-name nm)))))
+    (cond
+      ((vector? r)
+       (let ((line (or (srcreg-frame-line f) (vector-ref r 3))))
+         (ste-make (cls (vector-ref r 0) (vector-ref r 1)) "invoke"
+                   (file-of (vector-ref r 2)) (if (fixnum? line) line -1))))
+      ;; an anonymous fn: the class its literal compiles into (the analyzer's,
+      ;; registered with it), else ns$def$fn__n
+      ((srcreg-jfn-parts (srcreg-frame-nm f))
+       => (lambda (p)
+            (let ((rec (srcreg-record-for-fqn (string-append (car p) "/" (cadr p))))
+                  (line (srcreg-frame-line f)))
+              (ste-make (or (fn-literal-class-of-name (srcreg-frame-nm f))
+                            (string-append (cls (car p) (cadr p)) "$fn__" (caddr p)))
+                        "invoke"
+                        (file-of (vector-ref rec 2)) (if (fixnum? line) line -1)))))
+      (else #f))))
+
+;; A throwable's own frames as a StackTraceElement array, or an empty one for a
+;; throwable that was never thrown (the JVM fills one in at construction; jolt
+;; has no frames until the throw captures them).
+;;
+;; From its OWN capture (rt.ss jolt-thrown-cont: the continuation and the site pair
+;; of its throw), rendered as a throw is: the live spine, and the frames a tail
+;; call erased recovered from that site. Not from jolt-error-continuation and the
+;; thread's site snapshot, which belong to whatever threw last on this thread.
+;; A capture of ('resolved . recs) was resolved at the throw, because keeping
+;; its continuation would keep the stack it was thrown from (rt.ss
+;; jolt-stack-overflow!).
+(define (jolt-throwable-recs v)
+  (let ((cap (jolt-thrown-cont (jolt-unwrap-throw v))))
+    (cond ((not cap) #f)
+          ((eq? (car cap) 'resolved) (cdr cap))
+          (else (guard (e (#t #f)) (jolt-continuation-recs/site (car cap) #f (cdr cap)))))))
+(define (jolt-throwable-stack-trace v)
+  (let ((recs (jolt-throwable-recs v)))
+    (if recs (apply jolt-vector (jolt-recs->stack-trace recs)) (jolt-vector))))
+;; printStackTrace's frame lines: the same capture, rendered like a report.
+(define (jolt-throwable-backtrace-string v)
+  (let ((recs (jolt-throwable-recs v)))
+    (if (pair? recs) (jolt-render-recs recs) (jolt-backtrace-string v))))
+
+;; --- jolt.debug/frames and with-break-handler -----------------------------------
+;; A frame as jolt.debug reports it: (fn file line locals), for the frames
+;; getStackTrace would report (one that maps to registered Clojure source), with
+;; the locals jolt-frame-records found in it, or #f.
+(define (jolt-debug-frame-row f sink)
+  (let ((r (srcreg-frame-rec f))
+        (line (srcreg-frame-line f))
+        (locals (and sink (eq-hashtable-ref sink f #f))))
+    (cond
+      ((vector? r)
+       (list (string-append (vector-ref r 0) "/" (vector-ref r 1)) (vector-ref r 2)
+             (or line (vector-ref r 3)) locals))
+      ;; an anonymous fn: a named literal by its own name, else as Clojure
+      ;; demunges its class (ns/def/fn--n)
+      ((srcreg-jfn-parts (srcreg-frame-nm f))
+       => (lambda (p)
+            (let ((rec (srcreg-record-for-fqn (string-append (car p) "/" (cadr p))))
+                  (c (fn-literal-class-of-name (srcreg-frame-nm f))))
+              (list (or (srcreg-literal-display (srcreg-frame-nm f))
+                        (and c (compiler-demunge c))
+                        (string-append (car p) "/" (cadr p) "/fn--" (caddr p)))
+                    (vector-ref rec 2) (or line (vector-ref rec 3)) locals))))
+      (else #f))))
+(define (jolt-debug-recs->rows recs sink)
+  (let loop ((fs recs) (acc '()))
+    (cond ((null? fs) (reverse acc))
+          ((jolt-debug-frame-row (car fs) sink) => (lambda (r) (loop (cdr fs) (cons r acc))))
+          (else (loop (cdr fs) acc)))))
+;; The frames continuation K stands for, read as a throw's are (SITE is the pair
+;; its throw stashed), with their locals.
+(define (jolt-debug-continuation-rows k site)
+  (let* ((sink (make-eq-hashtable))
+         (recs (parameterize ((jolt-debug-locals-sink sink))
+                 (guard (e (#t #f)) (jolt-continuation-recs/site k #f site)))))
+    (if (pair? recs) (jolt-debug-recs->rows recs sink) '())))
+;; A throwable's frames: from its own capture, the one getStackTrace reads, else
+;; (a host fault) from the continuation its raise carried. A capture resolved at
+;; the throw (a stack overflow's) has frames but no locals.
+(define (jolt-debug-throwable-rows raw)
+  (let ((cap (jolt-thrown-cont (jolt-unwrap-throw raw))))
+    (cond ((not cap)
+           (let ((k (jolt-error-continuation raw)))
+             (if k (jolt-debug-continuation-rows k (jolt-throw-site)) '())))
+          ((eq? (car cap) 'resolved) (jolt-debug-recs->rows (cdr cap) #f))
+          (else (jolt-debug-continuation-rows (car cap) (cdr cap))))))
+;; Rows as jolt data: [fn file line [[name value] ...]], nil for what is missing.
+(define (jolt-debug-rows->jolt rows)
+  (let ((nil-or (lambda (x) (if x x jolt-nil))))
+    (apply jolt-vector
+           (map (lambda (row)
+                  (jolt-vector (car row) (nil-or (cadr row)) (nil-or (caddr row))
+                               (apply jolt-vector
+                                      (map (lambda (p) (jolt-vector (car p) (cdr p)))
+                                           (or (cadddr row) '())))))
+                rows))))
+
+;; Run THUNK; when a throw escapes it, call (HANDLER throwable frames) on the
+;; throwing thread before the stack unwinds, then rethrow. The handler runs in
+;; the raise's own dynamic context (with-exception-handler, not guard), so the
+;; frames it is handed are still the live stack and it may block. A throw a
+;; catch inside THUNK handles never gets here. Unlike jolt.debug/frames, which
+;; follows the throwable's construction capture, the break handler always reads
+;; the active raise: a preconstructed throwable must show where it is thrown now,
+;; not a constructor frame that has already returned. The handler's continuation
+;; sits on top of that raise. A condition that is not serious (a warning) passes
+;; through untouched.
+(define (jolt-debug-break! handler c)
+  (let* ((v (jolt-unwrap-throw c))
+         (rows (call/cc (lambda (k) (jolt-debug-continuation-rows k (jolt-live-site))))))
+    (jolt-invoke handler v (jolt-debug-rows->jolt rows))))
+(define (jolt-debug-call-with-break handler thunk)
+  (with-exception-handler
+    (lambda (c)
+      (if (or (jolt-throw-condition? c) (serious-condition? c))
+          (begin (jolt-debug-break! handler c) (raise c))
+          (raise-continuable c)))
+    (lambda () (jolt-invoke thunk))))
+(def-var! "jolt.host" "debug-frames"
+  (lambda (t) (jolt-debug-rows->jolt (jolt-debug-throwable-rows t))))
+(def-var! "jolt.host" "debug-call-with-break" jolt-debug-call-with-break)
+
+(define (jolt-stack-trace-list k)
+  (guard (e (#t '()))
+    (jolt-recs->stack-trace (jolt-continuation-recs k #t))))
+(define (jolt-recs->stack-trace recs)
+  (let loop ((fs recs) (acc '()))
+    (cond ((null? fs) (reverse acc))
+          ((ste-of-frame (car fs)) => (lambda (e) (loop (cdr fs) (cons e acc))))
+          (else (loop (cdr fs) acc)))))
+
+;; Thread.getStackTrace on the calling thread: its own frame first, as on the JVM,
+;; then the caller's frames.
+(define (jolt-current-stack-trace)
+  (call/cc
+   (lambda (k)
+     (apply jolt-vector
+            (ste-make "java.lang.Thread" "getStackTrace" "Thread.java" -1)
+            (jolt-stack-trace-list k)))))
+
+(define (ste-string x)
+  (let ((file (ste-field x 2)) (line (ste-field x 3)))
+    (string-append (ste-field x 0) "." (ste-field x 1) "("
+                   (cond ((not (string? file)) "Unknown Source")
+                         ((fx>=? line 0) (string-append file ":" (number->string line)))
+                         (else file))
+                   ")")))
+
+(register-host-methods! "stack-trace-element"
+  (list (cons "getClassName"  (lambda (self) (ste-field self 0)))
+        (cons "getMethodName" (lambda (self) (ste-field self 1)))
+        (cons "getFileName"   (lambda (self) (ste-field self 2)))
+        (cons "getLineNumber" (lambda (self) (ste-field self 3)))
+        (cons "isNativeMethod" (lambda (self) #f))
+        (cons "toString"      (lambda (self) (ste-string self)))
+        (cons "hashCode"      (lambda (self) (equal-hash (jhost-state self))))
+        (cons "equals"        (lambda (self o) (and (ste? o) (equal? (jhost-state self) (jhost-state o)))))))
+(register-str-render! ste? ste-string)
+(register-eq-arm! (lambda (a b) (and (ste? a) (ste? b)))
+                  (lambda (a b) (equal? (jhost-state a) (jhost-state b))))
+(register-hash-arm! ste? (lambda (x) (equal-hash (jhost-state x))))
+(register-class-arm! ste? (lambda (x) "java.lang.StackTraceElement"))
+(for-each (lambda (nm)
+            (register-class-ctor! nm (lambda (cls method file line) (ste-make cls method file line))))
+          '("StackTraceElement" "java.lang.StackTraceElement"))
 
 
 ;; Exposed for the REPL / nREPL error paths, which catch errors themselves instead
@@ -783,14 +1733,18 @@
     (let ((bt (jolt-history-backtrace)))
       (if bt (string-append "  trace:\n" bt) jolt-nil))))
 
-;; A diagnostic's own keys all live in the "jolt.error" namespace, so the report
-;; hides them by NAMESPACE rather than by naming each one. The list this replaces
-;; had to be edited every time a diagnostic gained a field, and would silently
-;; start leaking machinery into the user's ex-data the first time someone forgot.
+;; A diagnostic's own keys all live in the "jolt.error" namespace — and, since
+;; the same diagnostic also carries the reference's spelling of its phase and
+;; position for clojure.main/ex-triage, in "clojure.error" — so the report
+;; hides them by NAMESPACE rather than by naming each one. The list this
+;; replaces had to be edited every time a diagnostic gained a field, and would
+;; silently start leaking machinery into the user's ex-data the first time
+;; someone forgot.
 (define (srcreg-jolt-error-key? k)
   (and (keyword-t? k)
        (let ((ns (keyword-t-ns k)))
-         (and (string? ns) (string=? ns "jolt.error")))))
+         (and (string? ns)
+              (or (string=? ns "jolt.error") (string=? ns "clojure.error"))))))
 
 ;; The thrower's own ex-data, with jolt's diagnostic keys taken out; jolt-nil
 ;; when there was none. Both report shapes go through this — the plain one below
@@ -853,7 +1807,9 @@
 
 ;; Render the throwable, then its Clojure backtrace when one maps. The caller adds
 ;; any top-level source location (the runtime cli does; a built binary has none).
-(define (jolt-report-throwable v port)
+(define (jolt-report-throwable v0 port)
+  ;; a load-file's CompilerException reports the throw it wraps (cli-core.ss)
+  (define v (jolt-load-wrap-origin v0))
   (jolt-render-throwable v port)
   (let ((bt (jolt-backtrace-string v)))
     (when bt (display "  trace:\n" port) (display bt port))))
@@ -905,15 +1861,8 @@
                      "\n :trace []"
                      "}"))))
 
-;; toString (str/print) for ex-info records: "ClassName: message data"
-(register-str-render! jolt-ex-info-record?
-  (lambda (x)
-    (let* ((class-name (jolt-ex-info-record-class-name x))
-           (msg (jolt-ex-info-record-message x))
-           (data (jolt-ex-info-record-data x)))
-      (string-append class-name ": " (jolt-str-render-one msg)
-                     (if (jolt-nil? data) ""
-                         (string-append " " (jolt-pr-str data)))))))
+;; A throwable record's toString (str/print) is records-interop.ss's, which
+;; both hosts load.
 
 ;; count on ex-info / host throwable records throws UnsupportedOperationException
 ;; matching JVM: "count not supported on this type: <SimpleClassName>"

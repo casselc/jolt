@@ -1,3 +1,8 @@
+;;   Portions of this file are from Clojure's src/clj/clojure/gvec.clj,
+;;   Copyright (c) Rich Hickey. All rights reserved.
+;;   The use and distribution terms for that software are covered by the
+;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
+
 ;; vector-of: primitive-typed persistent vectors, the reference's gvec.clj as a
 ;; core tier. The types are clojure.core.Vec / VecSeq / ArrayChunk, as on the JVM;
 ;; the array managers sit on jolt's typed arrays (int-array …) and the
@@ -139,7 +144,7 @@ Object
         hash)))
   (equals [this other]
     (cond (identical? this other) true
-          (or (instance? Sequential other) (instance? List other))
+          (or (instance? clojure.lang.Sequential other) (instance? List other))
           (loop [s this
                  os (seq other)]
             (if (nil? s)
@@ -157,8 +162,8 @@ Object
   (iterator [this]
     (SeqIterator. this)))
 
-(defmethod print-method ::VecSeq [v w]
-  ((get (methods print-method) clojure.lang.ISeq) v w))
+;; print-method ::VecSeq is one of the built-in printers (java/io-streams.ss):
+;; the reference's writes it as a seq, which jolt's native printer does.
 
 (deftype Vec [^clojure.core.ArrayManager am ^int cnt ^int shift ^clojure.core.VecNode root tail _meta]
   Object
@@ -484,8 +489,8 @@ Object
   (set [_ i e] (throw (UnsupportedOperationException.)))
 )
 
-(defmethod print-method ::Vec [v w]
-  ((get (methods print-method) clojure.lang.IPersistentVector) v w))
+;; print-method ::Vec is one of the built-in printers (java/io-streams.ss): the
+;; reference's writes it as a vector, which jolt's native printer does.
 
 (defmacro mk-am {:private true} [t]
   (let [garr (gensym)

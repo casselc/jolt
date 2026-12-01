@@ -2,7 +2,7 @@
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing run-tests thrown-with-msg?]]
+            [clojure.test :refer [deftest is testing run-tests]]
             [jolt.aspects :as aspects]
             [jolt.fibers :as fibers]
             [jolt.ir :as ir]

@@ -36,23 +36,21 @@ export JOLT_EXE="${JOLT_EXE:-$root/bin/jolt}"
 # Identify the Chez Scheme executable. $JOLT_CHEZ is authoritative and is how the
 # Makefile hands down the one it selected — the same interpreter that mints the
 # seed and compiles target/dev/flat.so. A direct bin/jolt invocation does not
-# inherit that export, so prefer any 10.x Chez already provisioned by make before
-# searching PATH. Otherwise a checkout built with the local Chez can silently
-# fall back to an older system Chez: source mode then dies on whichever primitive
-# that release predates, and a devboot fasl cannot load in a different Chez.
+# inherit that export, so it takes the Chez make recorded next to the dev boot
+# cache (any other pick makes that cache unusable), then the one make
+# provisioned. A Chez on PATH is never used: jolt runs on a Chez carrying its
+# kernel patches, which make builds (`make deps`) or which is passed in.
+recorded_chez=""
+if [ -f "$root/target/dev/flat.chez" ]; then
+  recorded_chez="$(cat "$root/target/dev/flat.chez")"
+fi
 if [ -z "${JOLT_CHEZ:-}" ]; then
-  for candidate in "$root"/.cache/local/chezscheme-*/bin/scheme chez chezscheme; do
-    if [ -x "$candidate" ]; then
-      candidate_path="$candidate"
-    else
-      candidate_path="$(command -v "$candidate" 2>/dev/null || true)"
-    fi
-    [ -n "$candidate_path" ] || continue
-
-    case "$("$candidate_path" --version 2>/dev/null || true)" in
+  for candidate in ${recorded_chez:+"$recorded_chez"} "$root"/.cache/local/chezscheme-*/bin/scheme; do
+    [ -x "$candidate" ] || continue
+    case "$("$candidate" --version 2>/dev/null || true)" in
       10.*)
-        if [ "$(printf '(display (threaded?))\n' | "$candidate_path" -q 2>/dev/null)" = "#t" ]; then
-          JOLT_CHEZ="$candidate_path"
+        if [ "$(printf '(display (threaded?))\n' | "$candidate" -q 2>/dev/null)" = "#t" ]; then
+          JOLT_CHEZ="$candidate"
           break
         fi
         ;;
@@ -60,7 +58,7 @@ if [ -z "${JOLT_CHEZ:-}" ]; then
   done
 
   if [ -z "${JOLT_CHEZ:-}" ]; then
-    echo "No threaded Chez Scheme 10.x found; install one or set JOLT_CHEZ." >&2
+    echo "No Chez Scheme for jolt: run \`make deps\` to build the patched Chez, or set JOLT_CHEZ." >&2
     exit 1
   fi
 fi
@@ -71,6 +69,14 @@ CHEZ="$JOLT_CHEZ"
 # can silently disagree with the interpreter actually selected above.
 export JOLT_CHEZ="$(command -v "$CHEZ" 2>/dev/null || echo "$CHEZ")"
 
+# A Chez path with its directory resolved physically, the form make records:
+# /bin/chez and /usr/bin/chez on a merged-/usr system, or a Homebrew or Nix
+# profile directory, are one Chez under two names.
+physical_path() {
+  ( cd -P -- "$(dirname -- "$1")" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$1")" ) \
+    || printf '%s\n' "$1"
+}
+
 # Version for --version / banners: tools/version.sh (git describe of this
 # checkout against release tags, else "dev" — see the script for why not bare).
 export JOLT_VERSION="${JOLT_VERSION:-$("$root/tools/version.sh")}"
@@ -78,6 +84,9 @@ export JOLT_VERSION="${JOLT_VERSION:-$("$root/tools/version.sh")}"
 # volatile here (a "dev" version tag wouldn't invalidate the cache across edits),
 # and devboot already covers startup. A built jolt binary defaults the cache ON.
 export JOLT_AOT_CACHE="${JOLT_AOT_CACHE:-0}"
+# The native-region JIT for source mode (make mirlib); a release jolt links it in.
+case "$(uname -s)" in Darwin) mir_ext=dylib ;; *) mir_ext=so ;; esac
+export JOLT_MIR_LIB="${JOLT_MIR_LIB:-$root/target/mir/libjoltmir.$mir_ext}"
 cd "$root" || exit 1
 
 # Dev boot cache: precompiled target/dev/flat.so loads the runtime ~10x faster
@@ -109,17 +118,25 @@ if [ -z "${JOLT_NO_DEVCACHE:-}" ] && \
   # provisions its own when PATH has the wrong version). Source mode is slower
   # but correct; "incompatible fasl-object version" is neither.
   if [ "$stale" = 0 ] && [ -f "$CACHE_CHEZ" ]; then
-    built_with="$(cat "$CACHE_CHEZ")"
-    # Resolve to a path before comparing: make hands down an absolute one and the
-    # PATH search leaves a bare name, and those are the same Chez.
-    chez_path="$(command -v "$CHEZ" 2>/dev/null || echo "$CHEZ")"
+    built_with="$(physical_path "$recorded_chez")"
+    # Compare physical paths: make records one with its directory resolved, and
+    # the Chez picked here may be the same file reached through a symlink.
+    chez_path="$(physical_path "$JOLT_CHEZ")"
     if [ "$built_with" != "$chez_path" ] || [ "$CACHE_SO" -ot "$built_with" ]; then
       stale=1
+      cache_note="built with $built_with, running $chez_path"
     fi
   fi
   if [ "$stale" = 0 ]; then
     use_cache=1
   fi
+fi
+
+# A library for the dynamic loader to preload into Chez (make nativesan preloads
+# the ASan runtime). macOS drops DYLD_* from the environment when it runs this
+# script through the protected /bin/sh, so the name travels without the prefix.
+if [ -n "${JOLT_DYLD_INSERT_LIBRARIES:-}" ]; then
+  export DYLD_INSERT_LIBRARIES="$JOLT_DYLD_INSERT_LIBRARIES"
 fi
 
 # The devcache entry is a checked-in script sharing cli.ss's tail (cli-tail.ss)
@@ -130,6 +147,10 @@ fi
 
 # Fallback: source mode. Hint for devs (only when interactive).
 if [ -t 1 ] && [ -z "${JOLT_QUIET:-}" ]; then
-  echo "jolt: source mode; run 'make devboot' to precompile" >&2
+  if [ -n "${cache_note:-}" ]; then
+    echo "jolt: source mode; dev boot cache $cache_note (set JOLT_CHEZ, or re-run 'make devboot')" >&2
+  else
+    echo "jolt: source mode; run 'make devboot' to precompile" >&2
+  fi
 fi
 exec ${CHEZ} --script host/chez/cli.ss "$@"

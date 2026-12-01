@@ -65,12 +65,15 @@ analyzer/IR/backend (`jolt-core/jolt/*.clj`), or the `clojure.core` overlay
 (`jolt-core/clojure/core/*.clj`) — re-mint the seed:
 
 ```bash
-make remint                   # iterates host/chez/bootstrap.ss to a byte-fixpoint
+make remint                   # iterates host/chez/bootstrap.ss to a byte-fixpoint,
+                              # then cross-mints host/gambit/seed/ from the result
 ```
 
 A change that is not followed by `make remint` silently does nothing: the
 checked-in seed still carries the old code, and rebuilding the binary alone does
-not help.
+not help. Both seeds travel together — `make gambitseedcheck` (in `make ci`)
+holds `host/gambit/seed/` to the same sources, so commit what `remint` wrote
+under both `host/chez/seed/` and `host/gambit/seed/`.
 
 That trap extends past `jolt-core/`. `ei-prelude-ns-files` in
 `host/chez/emit-image.ss` also compiles seven `stdlib/` namespaces into the seed
@@ -105,8 +108,8 @@ the locally provisioned Makes toolchain.
 ## Architecture
 
 A small Chez runtime (`host/chez/*.ss`: value model, persistent collections, seqs,
-vars/namespaces, host interop) hosts a portable Clojure overlay split across two
-source roots by *when* they load:
+vars/namespaces, host interop) hosts a portable Clojure overlay. The first two
+source roots below are split by *when* they load:
 
 - **`jolt-core/`** is baked into the seed — the compiler (`jolt-core/jolt/`:
   reader/analyzer/IR/backend, plus `jolt.main`/`jolt.deps`) and `clojure.core` in
@@ -116,6 +119,11 @@ source roots by *when* they load:
   standard library (`clojure.string`/`set`/`walk`/`edn`/`pprint`/…) plus the
   `jolt.ffi` host library. Editing most of these needs no re-mint; the seven
   listed in `ei-prelude-ns-files` are the exception (see below).
+- **`compatibility/`** loads like `stdlib/`, but holds namespaces jolt carries
+  only so code written for another runtime runs unchanged, such as
+  `cheshire.core` and `bencode.core` for babashka scripts, and `jsonista.core`
+  for libraries such as muuntaja that are written against it. They aren't part of
+  the language, so they stay out of `stdlib/`.
 
 `bin/jolt` loads the checked-in seed and the spine, then compiles and evaluates on
 Chez (read → analyze → IR → emit → eval). `host/chez/bootstrap.ss` rebuilds that
@@ -143,12 +151,20 @@ Host-specific runtime code sits behind an adapter contract
 capability or degrades it honestly — an absent one raises rather than faking a
 result.
 
-The Gambit targets need `gambit-scheme` (brew) and skip cleanly without it:
+The Gambit targets run the `gsi`/`gsc` under `GAMBIT_PREFIX/bin` — brew's
+`gambit-scheme` prefix by default, `make GAMBIT_PREFIX=/opt/gambit …` for
+another install — and skip cleanly when there is none. CI builds Gambit 4.9.8
+from source and runs them with `JOLT_REQUIRE_GAMBIT=1`, which turns that skip
+into a failure, so the gates cannot silently stop running there:
 
 ```bash
 make gambitcheck              # adapter + shims on native gsi
 make gambitkernel             # the booted kernel and natives (113 checks)
 make gambiteval               # jolt source through the compiler, renders pinned to Chez
+make gambitunbound            # gate: every Scheme global the boot references is defined (~75s)
+make gambitvars               # gate: every var the boot interns is bound
+make gambitstatics            # gate: every Class/member and (new Class) the seed emits resolves
+make gambittwins              # gate: every call-position macro has an eval twin (grep only)
 make gambitseed               # re-mint host/gambit/seed/ (runs on Chez, after a seed change)
 make gambitweb                # => target/gambit/jolt-web.js, the browser bundle
 make gambitweb PROFILE=repl   # a smaller bundle (see Build profiles below)
@@ -168,6 +184,32 @@ make gambitweb GAMBIT_WEB_OUT=../jolt-lang.github.io/resources/static/js/jolt-we
 Some Gambit host files are generated from their Chez counterparts (for example
 `records-gambit.ss` from `records.ss`); run `make gambitgen` after editing the
 source, and `make gambitgencheck` gates the drift.
+
+The boot splices most of `host/chez` into one Gambit unit, so a Chez-only name
+reaching a shared file is an unbound global there that no Chez gate can see.
+`make gambitunbound` compiles the boot with `gsc` and reads the linker's report
+of globals defined nowhere; `make gambitvars` boots on `gsi` and lists the var
+cells nothing bound. Both compare against an allowlist
+(`host/gambit/unbound-allowlist.txt`, `unbound-vars-allowlist.txt`) of paths the
+target never takes, and a line whose name has since been defined fails the
+gate; `make gambitunbound-regen` / `gambitvars-regen` rewrite the lists keeping
+the comments. Bind a new name — a mirror in `rt-core.ss`, a shim in
+`prelude-shims.ss`, a raise naming the absent capability in `host-vars.ss` —
+before reaching for the allowlist.
+
+The seed's own `Class/member` calls and `(Class. …)` constructors resolve
+against `host/gambit/host-statics.ss`, the Gambit target's interop tier: the
+jhost record and the registries in the same shape as Chez's `host-static.ss`,
+plus the members clojure.core and the embedded stdlib reach. `make
+gambitstatics` greps every static and constructor the seed emits and boots to
+ask the registries; a miss is a classified line in
+`host/gambit/seed-statics-allowlist.txt` (`make gambitstatics-regen`), and a
+line that resolves now fails. The java/ files both boots load — `class-model.ss`,
+`string-builder.ss`, `java-parse.ss`, `dot-forms.ss` — register into those
+registries, so a shim written against them runs on both hosts. Compiled code
+the Gambit boot evals cannot see the unit's macros; `make gambittwins` derives
+the call-position macros from the op registry and checks each has a function
+twin in `host/gambit/eval-fns.ss`.
 
 ### Build profiles
 
@@ -274,6 +316,12 @@ differs and the deliberate behavioural divergences that are not corpus rows.
 `make certify` fails on a *new* (unlisted) divergence and on a stale entry, so a
 behaviour change either matches the JVM or gets an entry explaining why it
 doesn't.
+
+Commit messages describe the change and nothing else: no AI-assistant
+attribution — no session-link trailer, co-author line, or generated-with footer.
+`make attributioncheck` (part of `make ci`) scans the commits not yet on
+`origin/main`, CI scans every push and PR the same way, and `make hooks`
+installs a `commit-msg` hook that refuses such a message at commit time.
 
 ## Error messages
 

@@ -29,84 +29,363 @@
 ;; instance-check-base is the JVM taxonomy fallback when no arm decides.
 (define instance-check-registry '())
 (define (register-instance-check-arm! f)   ; f: (type-sym val) -> #t | #f | 'pass
+  (set! instance-arms-epoch (fx+ instance-arms-epoch 1))
   (set! instance-check-registry (cons f instance-check-registry)))
+;; Bumped by every instance-check AND class arm registration (host-class.ss): what
+;; the arms answer for a value kind can only change when one is added, the class
+;; graph moves, or the protocol registry does — instance-kind-epoch below sums the
+;; three for the verdict memo.
+(define instance-arms-epoch 0)
+;; The one arm that runs LIBRARY code (__register-instance-check!, host-static-
+;; classes.ss) — the memo below never caches what it says, and asks it live, at
+;; its own place in the order. Registered through here so instance-check can find
+;; its position.
+(define instance-check-user-arm #f)
+(define (register-instance-check-user-arm! f)
+  (register-instance-check-arm! f)
+  (set! instance-check-user-arm f))
+;; The fns that arm asks, in registration order. Defined here, beside the memo
+;; that reads it, not in the host file that registers the arm: Gambit includes
+;; that file (host-vars.ss) after the seed prelude, and an instance? miss while
+;; the prelude loads -- clojure.pprint compiling a format with a numeric param
+;; -- died on the unbound name and silently dropped the def.
+(define user-instance-checks '())
+(define (user-instance-checks-empty?) (null? user-instance-checks))
 
 ;; Object / java.lang.Object is the root of the type hierarchy: every non-nil
-;; value is an instance of Object; nil is not an instance of anything.
-(register-instance-check-arm!
-  (lambda (type-sym val)
-    (let ((tn (symbol-t-name type-sym)))
-      (if (or (string=? tn "Object") (string=? tn "java.lang.Object"))
-          (not (jolt-nil? val))
-          'pass))))
+;; value is an instance of Object; nil is not an instance of anything. This is
+;; NOT an arm — instance-check decides it BEFORE the registry, so no arm can
+;; answer the root type. An arm that models its own values (the java.time
+;; value-semantics seam registers one through __register-instance-check!)
+;; naturally answers a definitive false for any class its value's set does not
+;; list, and the root rule — registered first, hence asked LAST — never got to
+;; speak. That made (instance? Object <java.time value>) false and, through it,
+;; (.cast Object v) throw: SCI's box-arg casts every interop argument to its
+;; reflected parameter type and jolt reports every parameter as Object, so every
+;; interpreted call passing such a value died in the cast (#985).
+(define (root-object-type? ts)
+  (let ((tn (cond ((symbol-t? ts) (symbol-t-name ts))
+                  ((string? ts) ts)
+                  (else #f))))
+    (and tn (or (string=? tn "Object") (string=? tn "java.lang.Object")))))
+
+;; Does a deftype/defrecord tagged TAG name TNAME as its own type or a protocol/
+;; interface it implements? The cheap half of the record arm below (no class-graph
+;; walk); type-implements-class? is memoized per (tag, name).
+(define (jrec-declares-class? tag tname)
+  (or (tag-names-class? tag tname)
+      ;; a protocol/interface the type implements (defprotocol generates an
+      ;; interface; (instance? SomeProtocol record) is true when the record
+      ;; implements it — core.match dispatches on instance? IPatternCompile).
+      (type-implements-class? tag tname)))
+;; Does TNAME name the type tagged TAG itself?
+(define (tag-names-class? tag tname)
+  (or (string=? tag tname)
+      ;; a simple name matches a qualified tag only at a `.` boundary:
+      ;; "a.b.IntervalFD" is an IntervalFD, but "a.b.MultiIntervalFD" is NOT
+      ;; (a raw string-suffix would wrongly match the latter).
+      (let ((tl (string-length tag)) (nl (string-length tname)))
+        (and (fx>? tl nl)
+             (char=? (string-ref tag (fx- (fx- tl nl) 1)) #\.)
+             (string=? (substring tag (fx- tl nl) tl) tname)))))
+;; instance?'s no for a value whose class was REDEFINED after it was built: the
+;; old class is not the new one (records.ss jrdesc-rtag), whatever the class
+;; graph -- whose row for the name is the new definition's -- or an arm keyed
+;; by the class name would say. Its own name spelled any way, the JVM's munged
+;; one included.
+(define (retired-own-class? tname val)
+  (cond ((jrec-retired? val)
+         (let ((tag (jrec-tag val)))
+           (or (tag-names-class? tag tname)
+               (string=? (jch-munge-segments tag) tname))))
+        ;; ...and a reify's protocol redefined after its site was laid out
+        ;; (records-dispatch.ss reify-retired-protos)
+        ((jreify? val)
+         (let ((rs (if (unbox reify-retired-box) (reify-retired-protos val) '())))
+           (and (pair? rs) (exists (lambda (p) (proto-class-match? p tname)) rs) #t)))
+        (else #f)))
+
+;; A yes that the value's OWN type gives — the record or reify declares the class —
+;; is the JVM's answer whatever any arm would add, so instance-check takes it before
+;; walking the arms. Every arm is a host shim modeling some other kind of value, and
+;; each one ran on every instance? of a record or reify only to pass: core.logic asks
+;; (instance? IVar lvar) and (instance? IConstraintId c) of every var and constraint
+;; on every propagation step, and 23 arms cost ~500 ns of each ~700 ns question. A
+;; proxy is excluded — its answer also consults the delegate (proxy.ss). A no still
+;; walks the arms exactly as before, so nothing an arm decides can change.
+(define (own-type-declares? tname val)
+  (cond ((jrec? val)
+         ;; memoized per type in its descriptor cache (retired when the class
+         ;; graph or the protocol registry moves), keyed eq? on the name object:
+         ;; the name is the interned symbol's string, the same object every call
+         (let* ((t (vector-ref (jrdesc-ifc-of val) 8))
+                (hit (hashtable-ref t tname 'none)))
+           (if (eq? hit 'none)
+               (let ((ans (and (jrec-declares-class? (jrec-rtag val) tname) #t)))
+                 (jolt-with-mutex jrdesc-ifc-mutex (hashtable-set! t tname ans))
+                 ans)
+               hit)))
+        ((and (jreify? val) (not (jreify-delegate val)))
+         (or (reify-declares-class? (jreify-protos val) tname) (reify-class-isa? val tname)))
+        (else #f)))
+;; a reify form's or proxy's generated class and what the class graph puts above
+;; it (a proxy is an IProxy, and is its abstract superclass)
+(define (reify-class-isa? val tname)
+  (let ((c (reify-class-name val))) (and c (jch-isa? c tname) #t)))
 
 (define (instance-check-base type-sym val)
   (let ((tname (symbol-t-name type-sym)))
     (cond
       ((jrec? val)
        (let ((tag (jrec-tag val)))
-         (or (string=? tag tname)
-             ;; a simple name matches a qualified tag only at a `.` boundary:
-             ;; "a.b.IntervalFD" is an IntervalFD, but "a.b.MultiIntervalFD" is NOT
-             ;; (a raw string-suffix would wrongly match the latter).
-             (let ((tl (string-length tag)) (nl (string-length tname)))
-               (and (fx>? tl nl)
-                    (char=? (string-ref tag (fx- (fx- tl nl) 1)) #\.)
-                    (string=? (substring tag (fx- tl nl) tl) tname)))
-             ;; a protocol/interface the type implements (defprotocol generates an
-             ;; interface; (instance? SomeProtocol record) is true when the record
-             ;; implements it — core.match dispatches on instance? IPatternCompile).
-             (type-implements-class? tag tname)
+         (or (jrec-declares-class? (jrec-rtag val) tname)
              ;; the class graph: a declared interface's own ancestry answers too
              ;; (IPersistentMap is an Associative is an IPersistentCollection).
-             (jch-isa? tag tname))))
-      ((jreify? val) (let ((short (last-dot tname)))
-                       ;; every Clojure reify implements IObj/IMeta (carries metadata).
-                       (or (member short '("IObj" "IMeta"))
-                           (and (memp (lambda (p) (proto-class-match? p tname))
-                                      (jreify-protos val))
-                                #t))))
-      ((ex-info-map? val) (exception-isa? (last-dot (ex-info-class val)) (last-dot tname)))
+             (and (not (retired-own-class? tname val)) (jch-isa? tag tname)))))
+      ((jreify? val) (or (reify-declares-class? (jreify-protos val) tname) (reify-class-isa? val tname)))
+      ((ex-info-map? val) (exception-isa? (ex-info-class val) tname))
       (else (case-string tname val)))))
+
+;; Does a reify declaring PROTOS answer instance? for class name TNAME? Every
+;; Clojure reify implements IObj/IMeta (it carries metadata); otherwise one of
+;; its declared protocols/interfaces must name the class. A pure function of the
+;; two, memoized per interned protocol list (make-reified-delegating) and then
+;; eq? on the name object (the interned symbol's string, the same each call) — each
+;; proto-class-match? munges both names, and a reify of seven protocols paid
+;; that seven times per question.
+(define reify-class-memo (make-weak-eq-hashtable))
+(define (reify-declares-class? protos tname)
+  (let* ((inner (hashtable-ref reify-class-memo protos #f))
+         (hit (if inner (hashtable-ref inner tname 'none) 'none)))
+    (if (not (eq? hit 'none))
+        hit
+        (let ((ans (or (and (member (last-dot tname) '("IObj" "IMeta")) #t)
+                       (and (memp (lambda (p) (proto-class-match? p tname)) protos) #t))))
+          (jolt-with-mutex jch-cache-mutex
+            (let ((t (or (hashtable-ref reify-class-memo protos #f)
+                         (let ((t (make-weak-eq-hashtable)))
+                           (hashtable-set! reify-class-memo protos t)
+                           t))))
+              (hashtable-set! t tname ans)))
+          ans))))
+
+;; ---- the verdict memo for the runtime's own value kinds -----------------------
+;; A no from instance? walked every arm: ~23 host shims, each asked in turn, two of
+;; them (the class-name arm and the value-host-tags arm) costing ~170 ns apiece,
+;; then the JVM taxonomy — 500-700 ns to answer (instance? IVar 5), which
+;; core.logic asks of every term it walks, and (instance? IConstraintId c) of
+;; every constraint that does not implement it.
+;;
+;; For the runtime's own values the builtin arms' answer is a function of the
+;; value's KIND and the class name: every builtin arm decides from type
+;; predicates, the class graph and the protocol registry, never from what a value
+;; holds, and (class x) for these kinds cannot be claimed by an arm at all
+;; (host-class.ss class-arm-reject-fast-type!). The kinds, and the key each is
+;; memoized under:
+;;   - a record: its descriptor (a redefinition is a new descriptor)
+;;   - a plain reify: its interned protocol list (make-reified-delegating)
+;;   - a scalar, collection or seq: its class name — the fast path's own string
+;;     constant for that class, so one object per class
+;;   - a reference or deferred value (atom, var, ref, volatile, delay, promise,
+;;     future, agent): its class name, from ref-kind-key below. Their classes
+;;     come from class arms, not the (class x) fast path, so a library class arm
+;;     is refused for these too (host-class.ss ref-kind-probes)
+;; A proxy is excluded: its answer consults the delegate.
+;;
+;; The LIBRARY arm is never memoized. The chain is split at it: the builtin arms
+;; ahead of it, then it (asked live, every time), then the arms after it and the
+;; taxonomy — the same order, and so the same answer, as the walk. The verdict is
+;; stamped with instance-kind-epoch, read BEFORE it is computed so a racing
+;; registration can only understamp.
+(define (instance-kind-key val)
+  (cond ((jrec? val) (jrec-desc val))
+        ;; a reify whose site lost a protocol answers apart from the sites that
+        ;; share its protocol list, so it is not memoized under that list
+        ((jreify? val) (and (not (jreify-delegate val))
+                            (or (not (unbox reify-retired-box)) (null? (reify-retired-protos val)))
+                            (jreify-protos val)))
+        ((class-fast-name val))
+        (else (ref-kind-key val))))
+;; Without a key every (instance? IRef an-atom) walked the arms and the taxonomy,
+;; 20-45x a record's check (#1299). future / promise / agent / delay live in
+;; java/concurrency.ss, which loads long after this file and is no part of the
+;; Gambit host, so it keys its own four through the hook, and hands over a probe
+;; of each for host-class.ss ref-kind-probes.
+(define ref-kind-extra-hook #f)
+(define ref-kind-extra-probes (lambda () '()))
+(define (set-ref-kind-extra-hook! key-fn probes)
+  (set! ref-kind-extra-probes probes)
+  (set! ref-kind-extra-hook key-fn))
+(define (ref-kind-key x)
+  (cond ((jolt-atom? x) "clojure.lang.Atom")
+        ((var-cell? x) "clojure.lang.Var")
+        ((jolt-ref? x) "clojure.lang.Ref")
+        ((jvol? x) "clojure.lang.Volatile")
+        (ref-kind-extra-hook (ref-kind-extra-hook x))
+        (else #f)))
+(define (instance-kind-epoch)
+  (fx+ instance-arms-epoch (fx+ jch-graph-epoch jolt-proto-epoch)))
+(define instance-kind-memo (make-weak-eq-hashtable))
+(define instance-kind-mu (make-mutex))
+;; Walk arms from RS until STOP (exclusive); 'pass when none decided.
+(define (instance-arms-until rs stop ts val)
+  (let loop ((rs rs))
+    (cond ((or (null? rs) (eq? (car rs) stop)) 'pass)
+          (else (let ((r ((car rs) ts val)))
+                  (if (eq? r 'pass) (loop (cdr rs)) r))))))
+;; #(epoch before after): BEFORE is the builtin arms ahead of the library arm
+;; (#t/#f, or 'pass); AFTER the rest of the chain and the taxonomy, consulted only
+;; when neither BEFORE nor the library arm decided.
+(define (instance-kind-verdict ts val)
+  (let* ((epoch (instance-kind-epoch))
+         (user instance-check-user-arm)
+         (before (instance-arms-until instance-check-registry user ts val))
+         (after (if (eq? before 'pass)
+                    (let ((tail (memq user instance-check-registry)))
+                      (let ((r (instance-arms-until (if tail (cdr tail) '()) #f ts val)))
+                        (if (eq? r 'pass) (instance-check-base ts val) r)))
+                    before)))
+    (vector epoch before after)))
+(define (instance-kind-entry key tname ts val)
+  (let* ((inner (hashtable-ref instance-kind-memo key #f))
+         (e (and inner (hashtable-ref inner tname #f))))
+    (if (and e (fx= (vector-ref e 0) (instance-kind-epoch)))
+        e
+        (let ((fresh (instance-kind-verdict ts val)))
+          (jolt-with-mutex instance-kind-mu
+            (let ((t (or (hashtable-ref instance-kind-memo key #f)
+                         (let ((t (make-weak-eq-hashtable)))
+                           (hashtable-set! instance-kind-memo key t)
+                           t))))
+              (hashtable-set! t tname fresh)))
+          fresh))))
+(define (instance-check-kind key tname ts val)
+  (let* ((e (instance-kind-entry key tname ts val))
+         (before (vector-ref e 1)))
+    (if (not (eq? before 'pass))
+        before
+        (let ((r (if instance-check-user-arm (instance-check-user-arm ts val) 'pass)))
+          (if (eq? r 'pass) (vector-ref e 2) r)))))
+
+;; ---- the (instance? T x) call site's inline cache -----------------------------
+;; The back end gives each 2-argument (instance-check T x) call a site object
+;; (backend_scheme.clj emit-invoke), hoisted once per site. It holds ONE state,
+;; #(t ts tname kind answer epoch), replaced whole and never edited in place, so a
+;; racing reader sees one consistent state or the other:
+;;   - t: the type argument last seen, compared by identity. For a literal (a
+;;     protocol key, a quoted class name) it is the same object every call; for a
+;;     deftype it is the type's ctor value, which a redefinition replaces — a new
+;;     object, so the site re-normalizes.
+;;   - ts/tname: t normalized exactly as instance-check normalizes it.
+;;   - kind/answer/epoch: the last receiver kind and its answer.
+;; A call with the same t, a receiver of the cached kind and the current epoch
+;; answers with two eq?s and a fixnum compare — against the symbol intern, the
+;; type-argument cascade and two memo tables of the full path (37-54 ns, where the
+;; JVM inlines instanceof). An answer is cached only when the LIBRARY arm cannot
+;; have changed it: the value's own type declared the class, or the builtin arms
+;; ahead of it decided, or no library arm is registered — and a library arm
+;; registering bumps instance-arms-epoch (host-static-classes.ss), retiring an
+;; answer cached before it existed. Anything else takes the full path.
+(define (instance-type-arg t)
+  (let ((t (cond ((jclass? t) (jclass-name t))
+                 ((and (procedure? t) (deftype-ctor-tag t)))
+                 (else t))))
+    (if (and (string? t)
+             (or (fx= 0 (string-length t)) (not (char=? (string-ref t 0) #\[))))
+        (jolt-symbol #f t)
+        t)))
+(define (jolt-instance-site-make) (vector #f))
+;; Is T the type argument the state was built for? A quoted class name may be a
+;; fresh symbol per evaluation, but its name and ns are the intern pool's strings,
+;; so two spellings of one name compare eq? on both.
+(define (instance-site-same-t? t st-t)
+  (or (eq? t st-t)
+      (and (symbol-t? t) (symbol-t? st-t)
+           (eq? (symbol-t-name t) (symbol-t-name st-t))
+           (eq? (symbol-t-ns t) (symbol-t-ns st-t)))))
+(define (retired-class-arg? t) (and (jclass? t) (jclass-retired? t)))
+(define (retired-class-instance? t val)
+  (and (jrec-retired? val) (eq? t (jolt-retired-class-token (jrec-desc val)))))
+(define (jolt-instance-site site t val)
+  (let ((st (vector-ref site 0))
+        (k (instance-kind-key val)))
+    (if (and st k (eq? k (vector-ref st 3)) (instance-site-same-t? t (vector-ref st 0))
+             (fx= (vector-ref st 5) (instance-kind-epoch)))
+        (vector-ref st 4)
+        (instance-site-miss site st t val k))))
+(define (instance-site-miss site st t val k)
+  (let* ((same-t (and st (instance-site-same-t? t (vector-ref st 0))))
+         (ts (if same-t (vector-ref st 1) (instance-type-arg t)))
+         (tname (if same-t (vector-ref st 2) (and (symbol-t? ts) (symbol-t-name ts))))
+         (epoch (instance-kind-epoch))
+         ;; a retired class's answer is a function of the token and the
+         ;; receiver's descriptor alone, so it caches like any other
+         (ans (cond ((and k (retired-class-arg? t)) (retired-class-instance? t val))
+                    ((or (not k) (not tname) (root-object-type? ts)) 'uncached)
+                    ((retired-own-class? tname val) #f)
+                    ((own-type-declares? tname val) #t)
+                    (else
+                     (let* ((e (instance-kind-entry k tname ts val))
+                            (before (vector-ref e 1)))
+                       (cond ((not (eq? before 'pass)) (if before #t #f))
+                             ((user-instance-checks-empty?) (if (vector-ref e 2) #t #f))
+                             (else 'uncached)))))))
+    ;; each entry is published behind a release: on a weakly ordered machine
+    ;; (ARM64) another thread could otherwise see the new entry before its slots
+    (if (eq? ans 'uncached)
+        (begin
+          (unless same-t (memory-order-release) (vector-set! site 0 (vector t ts tname #f #f -1)))
+          (if (instance-check ts val) #t #f))
+        (begin (memory-order-release) (vector-set! site 0 (vector t ts tname k ans epoch)) ans))))
+
+;; The plain walk, which the memo must always agree with (the dispatch-caches
+;; unit rows compare the two).
+(define (instance-check-walk ts val)
+  (let loop ((rs instance-check-registry))
+    (if (or (null? rs) (and (symbol-t? ts) (retired-own-class? (symbol-t-name ts) val)))
+        (instance-check-base ts val)
+        (let ((r ((car rs) ts val)))
+          (if (eq? r 'pass) (loop (cdr rs)) r)))))
 
 (define (instance-check type-sym0 val)
   ;; a Class value as the type arg (instance? (class x) y) -> use its name string.
   ;; A deftype/defrecord type token is its make-deftype-ctor closure; use the tag
   ;; ("ns.Name") it carries so (instance? Bar x) works when Bar is passed by value
   ;; (schema's record*/class-schema hold the type as a value, not a literal symbol).
-  (let* ((type-sym (cond ((jclass? type-sym0) (jclass-name type-sym0))
-                         ((and (procedure? type-sym0)
-                               (deftype-ctor-tag type-sym0)))
-                         (else type-sym0)))
-         (ts (if (and (string? type-sym)
-                     (or (= 0 (string-length type-sym))
-                         (not (char=? (string-ref type-sym 0) #\[))))
-                (jolt-symbol #f type-sym)
-                type-sym)))
-    (let loop ((rs instance-check-registry))
-      (if (null? rs)
-          (instance-check-base ts val)
-          (let ((r ((car rs) ts val)))
-            (if (eq? r 'pass) (loop (cdr rs)) r))))))
+  (let ((ts (instance-type-arg type-sym0)))
+    (cond
+      ;; a redefined type's OLD class (class-model.ss jolt-retired-class-token)
+      ;; holds exactly the instances built before the redefinition
+      ((retired-class-arg? type-sym0) (retired-class-instance? type-sym0 val))
+      ((root-object-type? ts) (not (jolt-nil? val)))
+      ((and (symbol-t? ts) (retired-own-class? (symbol-t-name ts) val)) #f)
+      ((and (symbol-t? ts) (own-type-declares? (symbol-t-name ts) val)) #t)
+      ((and (symbol-t? ts) (instance-kind-key val))
+       => (lambda (key) (instance-check-kind key (symbol-t-name ts) ts val)))
+      (else (instance-check-walk ts val)))))
 (define (case-string tname val)
   (cond
-    ((member tname '("Number" "java.lang.Number")) (number? val))
+    ((member tname '("Number" "java.lang.Number")) (or (number? val) (jfloat? val)))
     ;; long-range only (the printer's N-suffix boundary, not the 61-bit fixnum
     ;; range — Long/MAX_VALUE is a Chez bignum but a JVM Long): beyond it a
     ;; value is the JVM's BigInt, which is not a Long (issue #627) and answers
     ;; through its BigInt/BigInteger tags instead.
     ((member tname '("Long" "java.lang.Long" "Integer" "java.lang.Integer"))
      (and (number? val) (exact? val) (integer? val) (not (jolt-bigint-print? val))))
-    ((member tname '("Double" "java.lang.Double" "Float" "java.lang.Float")) (and (number? val) (flonum? val)))
+    ((member tname '("Double" "java.lang.Double")) (flonum? val))
+    ((member tname '("Float" "java.lang.Float")) (jfloat? val))
     ((member tname '("Ratio" "clojure.lang.Ratio")) (and (number? val) (exact? val) (rational? val) (not (integer? val))))
     ((member tname '("String" "java.lang.String" "CharSequence" "java.lang.CharSequence")) (string? val))
     ((member tname '("Boolean" "java.lang.Boolean")) (boolean? val))
-    ((member tname '("Character" "java.lang.Character")) (char? val))
+    ((member tname '("Character" "java.lang.Character")) (or (char? val) (jsurr? val)))
     ((member tname '("Keyword" "clojure.lang.Keyword")) (keyword? val))
     ((member tname '("Symbol" "clojure.lang.Symbol")) (jolt-symbol? val))
     ((member tname '("Atom" "clojure.lang.Atom")) (jolt-atom? val))
     ((member tname '("IFn" "clojure.lang.IFn" "Fn" "clojure.lang.Fn")) (procedure? val))
     ((member tname '("Pattern" "java.util.regex.Pattern")) (regex-t? val))
+    ((member tname '("Matcher" "java.util.regex.Matcher"
+                     "MatchResult" "java.util.regex.MatchResult"))
+     (matcher-t? val))
     ((member tname '("URI" "java.net.URI"))
      (and (jhost? val) (string=? (jhost-tag val) "uri")))
     ((member tname '("File" "java.io.File")) (jfile? val))
@@ -124,6 +403,617 @@
 ;; records.ss, so this set! sees the registry — forward refs resolve at call time.
 
 (def-var! "clojure.core" "instance-check" instance-check)
+
+;; instance? is Class.isInstance on the JVM: its type argument is cast to Class
+;; first, so anything else -- a protocol's map, a keyword, a string, a quoted
+;; symbol -- is the JDK's ClassCastException, and nil the NullPointerException of
+;; calling isInstance on it, whatever the value. The instance? macro hands every
+;; type argument it does not know to be a class through here (a class name it
+;; resolved itself goes straight to instance-check). jolt's own class values: a
+;; Class token, and a deftype/defrecord's type token (its ctor).
+(define (jolt-class-arg t)
+  (cond ((jclass? t) t)
+        ((and (procedure? t) (deftype-ctor-tag t)) t)
+        ((jolt-nil? t)
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"java.lang.Class.isInstance(Object)\" because \"c\" is null"))
+        (else (jolt-checkcast-fail t "java.lang.Class"))))
+(def-var! "jolt.host" "class-arg" jolt-class-arg)
+;; instance? taken as a value ((partial instance? C)): the same cast, then the test
+(def-var! "jolt.host" "instance-of" (lambda (t x) (instance-check (jolt-class-arg t) x)))
+
+;; ---- argument casts: the two ClassCastException wordings ---------------------
+;; A host method's parameter refuses an argument of another class in one of two
+;; wordings on the JVM, and the COMPILER picks which, not the method. A call it
+;; resolved (it knew the receiver's class) casts each argument with a checkcast,
+;; whose message names both classes and their modules; a call it could not
+;; resolve goes through the Reflector, whose Class.cast says "Cannot cast X to
+;; Y". jolt splits the same way: for a resolved call the back end emits
+;; jolt-checkcast on each argument whose parameter is registered below
+;; (backend_scheme/interop.clj cast-args), so a method's own argument check is
+;; reached only by an unresolved call and fails with jolt-reflect-cast-fail. A
+;; method that casts INSIDE its body (Keyword.compareTo(Object)) raises the
+;; checkcast wording whatever the call, with jolt-checkcast-fail.
+(define (jvm-base-class-name? n)
+  (and (fx>? (string-length n) 0)
+       (or (char=? (string-ref n 0) #\[)
+           (and (fx>? (string-length n) 5) (string=? (substring n 0 5) "java.")))))
+(define (jvm-checkcast-message from to)
+  (let ((fb (jvm-base-class-name? from)) (tb (jvm-base-class-name? to)))
+    (string-append
+     "class " from " cannot be cast to class " to " ("
+     (cond ((and fb tb) (string-append from " and " to " are in module java.base of loader 'bootstrap'"))
+           ((and (not fb) (not tb)) (string-append from " and " to " are in unnamed module of loader 'app'"))
+           (else (string-append from (if fb " is in module java.base of loader 'bootstrap'; "
+                                         " is in unnamed module of loader 'app'; ")
+                                to (if tb " is in module java.base of loader 'bootstrap'"
+                                       " is in unnamed module of loader 'app'"))))
+     ")")))
+(define (jolt-cast-class-name x)
+  (let ((n (guard (e (#t #f)) (jolt-class-name x)))) (if (string? n) n "java.lang.Object")))
+(define (jvm-cast-fail-named from to)
+  (throw-jvm 'ClassCastException (jvm-checkcast-message from to)))
+(define (jolt-checkcast-fail x to)
+  (throw-jvm 'ClassCastException (jvm-checkcast-message (jolt-cast-class-name x) to)))
+(define (jolt-reflect-cast-fail x to . npe)
+  (if (and (pair? npe) (jolt-nil? x))
+      (throw-jvm 'NullPointerException (car npe))
+      (throw-jvm 'ClassCastException
+                 (string-append "Cannot cast " (jolt-cast-class-name x) " to " to))))
+;; ...and the NullPointerException a nil argument gets instead: Class.cast lets
+;; nil through, so it is the method body that fails, in the JDK's helpful-NPE
+;; words (JDK 21). The compareTo of each Comparable here reads a field of its
+;; argument, or calls a method on it, under the parameter's name.
+(define (jolt-compare-to-npe to)
+  (cond ((string=? to "java.lang.Long") "Cannot read field \"value\" because \"anotherLong\" is null")
+        ((string=? to "java.lang.Double") "Cannot read field \"value\" because \"anotherDouble\" is null")
+        ((string=? to "java.lang.Float") "Cannot read field \"value\" because \"anotherFloat\" is null")
+        ((string=? to "java.lang.String") "Cannot read field \"value\" because \"anotherString\" is null")
+        ((string=? to "java.lang.Character") "Cannot read field \"value\" because \"anotherCharacter\" is null")
+        ((string=? to "java.util.UUID") "Cannot read field \"mostSigBits\" because \"val\" is null")
+        ((string=? to "java.io.File") "Cannot invoke \"java.io.File.getPath()\" because \"f2\" is null")
+        ((string=? to "java.net.URI") "Cannot read field \"scheme\" because \"that\" is null")
+        (else jolt-nil)))
+;; compareTo's refusal of an argument of another class, or of nil
+(define (jolt-compare-to-fail x to)
+  (jolt-reflect-cast-fail x to (jolt-compare-to-npe to)))
+;; A primitive array parameter's cast, emitted with the element KIND
+;; (backend_scheme/interop.clj): the array's own kind answers before the class
+;; name is built. natives-array.ss sets jolt-array-kind-of; a host with no
+;; arrays answers #f, and the general cast decides.
+(define jolt-array-kind-of (lambda (x) #f))
+(define (jolt-checkcast-kind kind to x)
+  (if (or (jolt-nil? x) (eq? (jolt-array-kind-of x) kind)) x (jolt-checkcast to x)))
+(define (jolt-checkcast to x)
+  (if (or (jolt-nil? x)
+          (if (and (fx>? (string-length to) 0) (char=? (string-ref to 0) #\[))
+              (jvm-array-assignable? (jolt-cast-class-name x) to)
+              (instance-check to x)))
+      x
+      (jolt-checkcast-fail x to)))
+;; Array covariance, as checkcast has it: a String[] is a CharSequence[] and an
+;; Object[], a String[][] an Object[][] and an Object[]; a primitive array is
+;; only its own class. FROM and TO are JVM array class names ("[Ljava.lang.String;").
+(define (jvm-array-assignable? from to)
+  (or (string=? from to)
+      (let ((fl (string-length from)) (tl (string-length to)))
+        (and (fx>? fl 1) (fx>? tl 1)
+             (char=? (string-ref from 0) #\[) (char=? (string-ref to 0) #\[)
+             (let ((f (substring from 1 fl)) (t (substring to 1 tl)))
+               (cond ((char=? (string-ref t 0) #\[)
+                      (and (char=? (string-ref f 0) #\[) (jvm-array-assignable? f t)))
+                     ((not (char=? (string-ref t 0) #\L)) #f)
+                     ;; an Object[] holds any reference component, arrays included
+                     ((string=? t "Ljava.lang.Object;")
+                      (or (char=? (string-ref f 0) #\L) (char=? (string-ref f 0) #\[)))
+                     ((char=? (string-ref f 0) #\L)
+                      (jch-isa? (substring f 1 (fx- (string-length f) 1))
+                                (substring t 1 (fx- (string-length t) 1))))
+                     (else #f)))))))
+
+;; A primitive parameter's argument, both ways. A resolved call unboxes it as the
+;; compiler does (HostExpr.emitUnboxArg: a checkcast to Number, then RT.intCast
+;; or RT.longCast, which check the range); the back end emits jolt-unbox-int /
+;; jolt-unbox-long for it. An unresolved one goes through Reflector.boxArg, which
+;; takes any Number's intValue/longValue (a double saturates, a long wraps) and
+;; refuses anything else by name; the method's own code calls jolt-box-int /
+;; jolt-box-long, since only an unresolved call reaches it unconverted.
+(define (jolt-unbox-int x)
+  (cond ((and (fixnum? x) (fx>=? x -2147483648) (fx<=? x 2147483647)) x)
+        ((jolt-nil? x)
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"java.lang.Character.charValue()\" because \"x\" is null"))
+        ((flonum? x)
+         (cond ((nan? x) 0)
+               ((infinite? x)
+                (throw-jvm 'IllegalArgumentException
+                           (if (> x 0)
+                               "Value out of range for long: Infinity"
+                               "Value out of range for long: -Infinity")))
+               (else
+                (let ((n (exact (truncate x))))
+                  (cond ((<= -2147483648 n 2147483647) n)
+                        ((and (>= n -9223372036854775808) (< n 9223372036854775808))
+                         (jolt-int-overflow-throw))
+                        (else (throw-jvm 'IllegalArgumentException
+                                         (string-append "Value out of range for long: "
+                                                        (jolt-str-render-one x)))))))))
+        ((or (number? x) (jfloat? x) (jbigdec? x)) (jolt-int-cast x))
+        (else (jolt-checkcast-fail x "java.lang.Number"))))
+(define (jolt-unbox-char x)
+  (cond ((or (char? x) (jsurr? x)) x)
+        ((jolt-nil? x)
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"java.lang.Character.charValue()\" because \"null\" is null"))
+        (else (jolt-checkcast-fail x "java.lang.Character"))))
+(define (jolt-unbox-long x)
+  (cond ((fixnum? x) x)
+        ((jolt-nil? x)
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))
+        ((jfloat? x) (jolt-long-cast (jfloat-fl x)))
+        ((or (number? x) (jbigdec? x)) (jolt-long-cast x))
+        (else (jolt-checkcast-fail x "java.lang.Number"))))
+(define (jvm-wrap n bits)
+  (let* ((m (bitwise-arithmetic-shift-left 1 bits))
+         (u (modulo n m)))
+    (if (>= u (bitwise-arithmetic-shift-right m 1)) (- u m) u)))
+;; Number.intValue / longValue: an integer wraps, a double saturates (NaN is
+;; 0), a Ratio truncates (intValue through its double, longValue through its
+;; BigInteger), a BigDecimal wraps its integer part.
+(define (jvm-number-value x bits)
+  (let ((d (cond ((flonum? x) x) ((jfloat? x) (jfloat-fl x)) (else #f))))
+    (cond (d (cond ((nan? d) 0)
+                   ((fl>= d (inexact (- (expt 2 (- bits 1)) 1))) (- (expt 2 (- bits 1)) 1))
+                   ((fl<= d (inexact (- (expt 2 (- bits 1))))) (- (expt 2 (- bits 1))))
+                   (else (exact (truncate d)))))
+          ((jbigdec? x) (jvm-wrap (jbd->integer x) bits))
+          ((and (exact? x) (not (integer? x)))
+           (if (= bits 32) (jvm-number-value (inexact x) 32) (jvm-wrap (truncate x) bits)))
+          (else (jvm-wrap x bits)))))
+(define (jolt-box-arg x kind bits)
+  (cond ((and (fixnum? x) (or (fx=? bits 64) (and (fx>=? x -2147483648) (fx<=? x 2147483647)))) x)
+        ((jolt-nil? x)
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"Object.getClass()\" because \"arg\" is null"))
+        ((or (number? x) (jfloat? x) (jbigdec? x)) (jvm-number-value x bits))
+        (else (throw-jvm 'IllegalArgumentException
+                         (string-append "Unexpected param type, expected: " kind
+                                        ", given: " (jolt-cast-class-name x))))))
+(define (jolt-box-int x) (jolt-box-arg x "int" 32))
+(define (jolt-box-long x) (jolt-box-arg x "long" 64))
+
+;; The signatures of host methods, for the casts above and for the class a
+;; call's result has: by method name, a list of #(declaring-class static?
+;; parameter-classes return-class). A parameter class is a JVM name, "long"
+;; and the like for a primitive; the return class is #f for a void or primitive
+;; result, which the JVM compiler does not type as a class. Filled at load,
+;; before any thread can read it.
+(define method-sigs-tbl (make-hashtable string-hash string=?))
+;; Until method-sigs-frozen? (the end of this file), registration is the boot's,
+;; before any other thread runs, and writes the table in place. After it, a
+;; shim that loads on first reference (zip-gzip.ss) registers while another
+;; thread may be compiling and reading the table without a lock, and a Chez
+;; hashtable read during a write that grows it can fault, so a later
+;; registration writes a copy and publishes it whole.
+(define method-sigs-frozen? #f)
+(define method-sigs-mu (make-mutex))
+(define (register-method-sig! cls method static? params ret)
+  (let ((add! (lambda (t)
+                (hashtable-set! t method
+                                (cons (vector cls static? params ret) (hashtable-ref t method '()))))))
+    (if method-sigs-frozen?
+        (jolt-with-mutex method-sigs-mu
+          (let ((t (hashtable-copy method-sigs-tbl #t)))
+            (add! t)
+            (memory-order-release)
+            (set! method-sigs-tbl t)))
+        (add! method-sigs-tbl))))
+;; An instance method, and optionally the class it returns.
+(define (register-method-params! cls method params . ret)
+  (register-method-sig! cls method #f params (if (pair? ret) (car ret) #f)))
+(define (register-static-method! cls method params ret . entry)
+  (register-method-sig! cls method #t params ret)
+  (when (pair? entry) (hashtable-set! method-overload-entries (sig-entry-key cls method params) (car entry))))
+;; A static overload that behaves differently from the shim its name reaches
+;; (String.valueOf(char[]) refusing nil) registers its own member; a call the
+;; compiler resolves to that overload calls it (analyzer hints.clj).
+(define method-overload-entries (make-hashtable string-hash string=?))
+(define (sig-entry-key cls method params)
+  (apply string-append cls "/" method (map (lambda (p) (string-append " " p)) params)))
+(define (method-overload-entry cls method arg-classes)
+  (let ((m (method-sig-pick cls method #t arg-classes)))
+    (cond ((vector? m)
+           (let ((key (sig-entry-key cls method (vector-ref m 2)))
+                 (d2f (sig-d2f-suffix (vector-ref m 2) (seq->list (jolt-seq arg-classes)))))
+             (or (and d2f (hashtable-ref method-overload-entries (string-append key d2f) #f))
+                 (hashtable-ref method-overload-entries key jolt-nil))))
+          ((and (not m) (sig-all-ref-classes? arg-classes))
+           (hashtable-ref method-overload-entries
+                          (sig-reflect-key cls method (length (seq->list (jolt-seq arg-classes))))
+                          jolt-nil))
+          (else jolt-nil))))
+;; A float parameter the compiler hands a primitive double narrows it unchecked
+;; (d2f), where any other argument is boxed and range-checked (RT.floatCast,
+;; math.ss jolt-unbox-float). The suffix names the positions of such parameters,
+;; " d2f01" for both of compare's, and a sig registers an entry under it for each
+;; set it answers (float-d2f-entries); #f when no float parameter gets a double.
+(define (sig-d2f-suffix ps as)
+  (let loop ((ps ps) (as as) (i 0) (acc '()))
+    (cond ((or (null? ps) (null? as))
+           (and (pair? acc)
+                (apply string-append " d2f" (map number->string (reverse acc)))))
+          ((and (string=? (car ps) "float") (equal? (car as) "double"))
+           (loop (cdr ps) (cdr as) (+ i 1) (cons i acc)))
+          (else (loop (cdr ps) (cdr as) (+ i 1) acc)))))
+;; Each float-parameter static of cls: its signature, and the "(d2f<positions>)"
+;; member for each set of float parameters a primitive double can fill
+(define (float-d2f-entries cls short rows)
+  (for-each
+   (lambda (row)
+     (let* ((name (car row)) (member (cadr row)) (ret (caddr row)) (ps (cadddr row))
+            (fpos (let loop ((ps ps) (i 0) (acc '()))
+                    (cond ((null? ps) (reverse acc))
+                          ((string=? (car ps) "float") (loop (cdr ps) (+ i 1) (cons i acc)))
+                          (else (loop (cdr ps) (+ i 1) acc)))))
+            (key (sig-entry-key cls name ps)))
+       (register-static-method! cls name ps ret)
+       (unless (string=? member name) (hashtable-set! method-overload-entries key member))
+       (for-each
+        (lambda (set)
+          (let ((digits (apply string-append (map number->string set))))
+            (hashtable-set! method-overload-entries (string-append key " d2f" digits)
+                            (string-append member "(d2f" digits ")"))))
+        ;; the nonempty subsets of the float positions, in order
+        (let subsets ((xs fpos))
+          (if (null? xs)
+              '()
+              (let ((rest (subsets (cdr xs))))
+                (append (list (list (car xs)))
+                        (map (lambda (r) (cons (car xs) r)) rest)
+                        rest)))))))
+   rows))
+;; A static call no overload fits goes through the Reflector, which picks by the
+;; arguments' runtime classes (after widening an Integer to a Long and a Float to
+;; a Double) and refuses the rest. When every argument has a class the compiler
+;; knows, the runtime classes are those too, so the call can take a member that
+;; refuses as the Reflector does: (Float/valueOf (Double/valueOf "1")). With an
+;; untyped argument it stays on the shim, which takes what the JVM compiler might
+;; have resolved from a primitive jolt does not type.
+(define (sig-reflect-key cls method argc)
+  (string-append cls "/" method " reflect " (number->string argc)))
+(define (register-reflect-entry! cls method argc entry)
+  (hashtable-set! method-overload-entries (sig-reflect-key cls method argc) entry))
+(define (sig-all-ref-classes? arg-classes)
+  (let loop ((as (seq->list (jolt-seq arg-classes))))
+    (or (null? as)
+        (and (string? (car as)) (sig-ref-class? (car as)) (loop (cdr as))))))
+(define (jolt-reflect-no-method name argc)
+  (throw-jvm 'IllegalArgumentException
+             (string-append "No matching method " name " found taking " (number->string argc) " args")))
+;; The Reflector's Long.valueOf and Double.valueOf at one argument: the String
+;; overload (nil included), else the primitive one for the box it takes.
+(define (jolt-reflect-long-value-of x)
+  (cond ((or (string? x) (jolt-nil? x)) (parse-int-or-throw x 10 "long"))
+        ((and (number? x) (exact? x) (integer? x)
+              (<= -9223372036854775808 x 9223372036854775807))
+         x)
+        (else (jolt-reflect-no-method "valueOf" 1))))
+(define (jolt-reflect-double-value-of x)
+  (cond ((or (string? x) (jolt-nil? x)) (->double x))
+        ((flonum? x) x)
+        ((jfloat? x) (jfloat-fl x))
+        (else (jolt-reflect-no-method "valueOf" 1))))
+(def-var! "jolt.host" "method-overload-entry" method-overload-entry)
+;; The Reflector's member for any static whose overloads its arguments' runtime
+;; classes choose among, as Reflector.invokeMatchingMethod picks: the overloads
+;; whose parameters fit the arguments' classes (paramArgTypeMatch: a double
+;; parameter takes a Double, a float one a Float, a long or int one a Long, a
+;; class parameter an instance or nil), a later one replacing the pick only when
+;; it subsumes it, so of two that fit alike the first in getMethods order wins;
+;; none fitting, the same again over the arguments widened (a Float to a
+;; Double); none then is its IllegalArgumentException. The pick's arguments are
+;; boxArg's (an int parameter takes a Long's intValue), and its own member is
+;; called when the runtime registers one for it, else the shim under SHORT.
+(define (sig-prim? p) (member p '("double" "float" "long" "int" "short" "byte" "char" "boolean")))
+(define (sig-runtime-fits? p x)
+  (cond ((string=? p "double") (flonum? x))
+        ((string=? p "float") (jfloat? x))
+        ((member p '("long" "int" "short" "byte"))
+         (and (number? x) (exact? x) (integer? x)
+              (<= -9223372036854775808 x 9223372036854775807)))
+        ((string=? p "char") (or (char? x) (jsurr? x)))
+        ((string=? p "boolean") (boolean? x))
+        (else (or (jolt-nil? x) (instance-check p x)))))
+;; Compiler.subsumes: every differing parameter a reference over a primitive or
+;; a subclass of the other's, and at least one differing
+(define (sig-subsumes? c1 c2)
+  (let loop ((a c1) (b c2) (better #f))
+    (cond ((null? a) better)
+          ((string=? (car a) (car b)) (loop (cdr a) (cdr b) better))
+          ((and (not (sig-prim? (car a)))
+                (or (sig-prim? (car b)) (jch-isa? (car a) (car b))))
+           (loop (cdr a) (cdr b) #t))
+          (else #f))))
+(define (sig-reflector-pick pss args)
+  (let loop ((pss pss) (found #f))
+    (cond ((null? pss) found)
+          ((and (let fit ((ps (car pss)) (as args))
+                  (or (null? ps) (and (sig-runtime-fits? (car ps) (car as)) (fit (cdr ps) (cdr as)))))
+                (or (not found) (sig-subsumes? (car pss) found)))
+           (loop (cdr pss) (car pss)))
+          (else (loop (cdr pss) found)))))
+(define (sig-box-arg p x)
+  (cond ((string=? p "int") (jvm-wrap x 32))
+        ((string=? p "short") (jvm-wrap x 16))
+        ((string=? p "byte") (jvm-wrap x 8))
+        (else x)))
+(define (make-reflect-member cls short name argc)
+  (let ((pss #f) (procs '()))
+    (define (proc-for ps)
+      (cond ((assoc ps procs) => cdr)
+            (else
+             (let* ((entry (hashtable-ref method-overload-entries (sig-entry-key cls name ps) #f))
+                    (p (host-static-ref short (if (string? entry) entry name))))
+               (set! procs (cons (cons ps p) procs))
+               p))))
+    (define (call args)
+      (unless pss
+        (set! pss (reverse (map (lambda (e) (vector-ref e 2)) (method-sig-candidates cls name #t argc)))))
+      (let* ((ps (sig-reflector-pick pss args))
+             (args (if ps args (map (lambda (x) (if (jfloat? x) (jfloat-fl x) x)) args)))
+             (ps (or ps (sig-reflector-pick pss args))))
+        (if ps
+            (apply (proc-for ps) (map sig-box-arg ps args))
+            (jolt-reflect-no-method name (length args)))))
+;; fixed at the method's argument count, so the member answers its arity
+    (case argc
+      ((1) (lambda (a) (call (list a))))
+      ((2) (lambda (a b) (call (list a b))))
+      ((3) (lambda (a b c) (call (list a b c))))
+      (else (lambda args (call args))))))
+(define (register-reflect-member! cls short name argc)
+  (let ((entry (string-append name "(reflect)")))
+    (register-reflect-entry! cls name argc entry)
+    (register-class-statics! short (list (cons entry (make-reflect-member cls short name argc))))))
+;; A resolved call's double parameter: RT.doubleCast, a Number's doubleValue
+(define (jolt-unbox-double x)
+  (cond ((flonum? x) x)
+        ((jfloat? x) (jfloat-fl x))
+        ((number? x) (exact->inexact x))
+        ((jbigdec? x) (jolt-double x))
+        ((jolt-nil? x)
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))
+        (else (jolt-checkcast-fail x "java.lang.Number"))))
+;; The methods cls has under that name and arity. A static method belongs to
+;; the class it is called on; an instance method is found through the class's
+;; supers.
+;; filter, spelled out: this file is shared with the Gambit host
+(define (sig-keep keep? xs)
+  (let loop ((xs xs) (acc '()))
+    (cond ((null? xs) (reverse acc))
+          ((keep? (car xs)) (loop (cdr xs) (cons (car xs) acc)))
+          (else (loop (cdr xs) acc)))))
+;; Loads the shim that registers CLS when it is one that loads on first
+;; reference, so its signatures are there before the compiler asks; the Chez
+;; host sets it (lazy-shims.ss), the Gambit host has no such shims.
+(define method-sigs-load-class! (lambda (cls) #f))
+(define (method-sig-candidates cls method static? argc)
+  (method-sigs-load-class! cls)
+  (sig-collapse-overrides
+   (sig-keep (lambda (e)
+             (and (eq? static? (vector-ref e 1))
+                  (fx=? argc (length (vector-ref e 2)))
+                  (if static? (string=? cls (vector-ref e 0)) (jch-isa? cls (vector-ref e 0)))))
+           (hashtable-ref method-sigs-tbl method '()))))
+;; An override declares the same parameters again; it is one method, and its
+;; return class (which may be narrower) is the most derived declarer's.
+(define (sig-collapse-overrides es)
+  (let loop ((es es) (out '()))
+    (if (null? es)
+        (reverse out)
+        (let* ((e (car es))
+               (same (let find ((os out))
+                       (cond ((null? os) #f)
+                             ((equal? (vector-ref (car os) 2) (vector-ref e 2)) (car os))
+                             (else (find (cdr os)))))))
+          (cond ((not same) (loop (cdr es) (cons e out)))
+                ((jch-isa? (vector-ref e 0) (vector-ref same 0))
+                 (loop (cdr es) (cons e (sig-keep (lambda (o) (not (eq? o same))) out))))
+                (else (loop (cdr es) out)))))))
+;; The compiler's argument-cast question: the parameter classes (cls).method
+;; takes at argc arguments, as a vector of class names, or nil unless exactly
+;; one registered method fits — with an overload the JVM compiler cannot pick a
+;; method from the receiver alone and reflects.
+;; #t when the arguments fit several overloads and none is the most specific,
+;; which the JVM compiler refuses: "More than one matching method found".
+(define (method-param-classes cls method arg-classes . static?)
+  (let ((m (method-sig-pick cls method (and (pair? static?) (jolt-truthy? (car static?))) arg-classes)))
+    (cond ((eq? m 'tie) #t)
+          (m (apply jolt-vector (vector-ref m 2)))
+          (else jolt-nil))))
+(def-var! "jolt.host" "method-param-classes" method-param-classes)
+;; Whether the table has (cls).method at argc arguments at all: a call none of
+;; them fits is reflective, where a method it does not have is one it cannot
+;; type (hints.clj method-jtype).
+(define (method-sig-registered? cls method static? argc)
+  (pair? (method-sig-candidates cls method (jolt-truthy? static?) argc)))
+(def-var! "jolt.host" "method-sig-registered?" method-sig-registered?)
+;; Does an argument the compiler types as A (a JVM class name, "long"/"double"
+;; for a numeric literal, "null" for nil, nil when it has no type and so is an
+;; Object) fit parameter P? Clojure's Reflector.paramArgTypeMatch, which the
+;; compiler asks too: a primitive parameter takes its own box and a few
+;; primitives, never another box (a float parameter refuses a Double).
+(define (sig-arg-fits? p a)
+  (let ((a (if (jolt-nil? a) "java.lang.Object" a)))
+    (cond ((string=? p a) #t)
+          ((string=? p "int") (and (member a '("java.lang.Integer" "long" "java.lang.Long" "short" "byte")) #t))
+          ((string=? p "long") (and (member a '("java.lang.Long" "int" "short" "byte")) #t))
+          ((string=? p "float") (and (member a '("java.lang.Float" "double")) #t))
+          ((string=? p "double") (and (member a '("java.lang.Double" "float")) #t))
+          ((string=? p "char") (string=? a "java.lang.Character"))
+          ((string=? p "short") (string=? a "java.lang.Short"))
+          ((string=? p "byte") (string=? a "java.lang.Byte"))
+          ((string=? p "boolean") (string=? a "java.lang.Boolean"))
+          ((string=? a "null") #t)
+          ((member a '("long" "int" "double" "float" "short" "byte" "char" "boolean")) #f)
+          (else (or (string=? p "java.lang.Object") (jch-isa? a p))))))
+;; The compiler's result-class question: the class (cls).method (or the static
+;; cls/method) returns, given the compiler's classes for the arguments, or nil.
+;; One method of that arity is the one the JVM compiles against whatever the
+;; arguments; among overloads, the ones the arguments fit decide, and only when
+;; they agree on what they return.
+;; The methods a call compiles against: the one method of its arity, whatever
+;; the arguments; among overloads, the ones the arguments' classes fit.
+(define (method-sig-fit cls method static? arg-classes)
+  (let* ((args (seq->list (jolt-seq arg-classes)))
+         (cs (method-sig-candidates cls method static? (length args))))
+    (if (and (pair? cs) (null? (cdr cs)))
+        cs
+        (sig-keep (lambda (e) (let loop ((ps (vector-ref e 2)) (as args))
+                              (or (null? ps)
+                                  (and (sig-arg-fits? (car ps) (car as))
+                                       (loop (cdr ps) (cdr as))))))
+                cs))))
+(define (sig-ref-class? c) (or (memv #\. (string->list c)) (char=? (string-ref c 0) #\[)))
+;; Compiler.subsumes: every parameter of P is Q's or more specific (a class
+;; under Q's, or any class where Q has a primitive), and one differs.
+(define (sig-subsumes? ps qs)
+  (let loop ((ps ps) (qs qs) (better #f))
+    (cond ((null? ps) better)
+          ((string=? (car ps) (car qs)) (loop (cdr ps) (cdr qs) better))
+          ((or (and (sig-ref-class? (car ps)) (not (sig-ref-class? (car qs))))
+               (and (sig-ref-class? (car ps)) (sig-ref-class? (car qs)) (jch-isa? (car ps) (car qs))))
+           (loop (cdr ps) (cdr qs) #t))
+          (else #f))))
+;; The one method a call compiles against, Compiler.getMatchingParams' way: of
+;; the overloads the arguments fit, the most specific; 'tie when two fit and
+;; neither is; #f when none does.
+(define (method-sig-pick cls method static? arg-classes)
+  (let* ((fit (method-sig-fit cls method static? arg-classes))
+         (args (seq->list (jolt-seq arg-classes)))
+         ;; an overload whose every parameter IS its argument's class wins
+         ;; outright, ahead of the subsumption contest
+         (exact (let find ((es fit))
+                  (cond ((null? es) #f)
+                        ((sig-exact? (vector-ref (car es) 2) args) (car es))
+                        (else (find (cdr es)))))))
+    (cond
+      (exact exact)
+      ((null? fit) #f)
+      (else
+        (let loop ((es (cdr fit)) (m (car fit)) (tied #f))
+          (cond ((null? es) (if tied 'tie m))
+                ((sig-subsumes? (vector-ref (car es) 2) (vector-ref m 2)) (loop (cdr es) (car es) #f))
+                ((sig-subsumes? (vector-ref m 2) (vector-ref (car es) 2)) (loop (cdr es) m tied))
+                (else (loop (cdr es) m #t))))))))
+(define (sig-exact? ps as)
+  (let loop ((ps ps) (as as))
+    (or (null? ps)
+        (and (string? (car as)) (string=? (car ps) (car as)) (loop (cdr ps) (cdr as))))))
+(define (method-return-class cls method static? arg-classes)
+  (let ((m (method-sig-pick cls method (jolt-truthy? static?) arg-classes)))
+    (if (and (vector? m) (vector-ref m 3)) (vector-ref m 3) jolt-nil)))
+(def-var! "jolt.host" "method-return-class" method-return-class)
+
+;; Comparable.compareTo on a number: -1/0/1, a double by Double.compare (NaN
+;; above everything, -0.0 below 0.0). Long, Double and Float compare only to
+;; their own class: a resolved call casts the argument before it gets here (the
+;; JDK signatures below), so this check is the reflector's cast. A Ratio takes
+;; any number (Numbers.compare) and casts to Number inside the method, so its
+;; refusal is the checkcast's whatever the call. jolt's one integer answers for a
+;; Long. Both hosts' number methods call it.
+(define (jolt-num-compare-to n o)
+  (let ((ratio? (and (number? n) (exact? n) (not (integer? n))))
+        (flo (lambda (x) (cond ((jfloat? x) (jfloat-fl x)) ((flonum? x) x) (else #f)))))
+    (when (and ratio? (not (or (number? o) (jfloat? o))))
+      ;; Numbers.compare asks the nil for its class first
+      (if (jolt-nil? o)
+          (throw-jvm 'NullPointerException "Cannot invoke \"Object.getClass()\" because \"x\" is null")
+          (jolt-checkcast-fail o "java.lang.Number")))
+    (unless (or ratio?
+                (cond ((jfloat? n) (jfloat? o))
+                      ((flonum? n) (flonum? o))
+                      (else (and (number? o) (exact? o) (integer? o)))))
+      (jolt-compare-to-fail o (cond ((jfloat? n) "java.lang.Float")
+                                      ((flonum? n) "java.lang.Double")
+                                      (else "java.lang.Long"))))
+    (let ((a (or (flo n) n)) (b (or (flo o) (jolt-need-num o))))
+      (if (or (flonum? a) (flonum? b))
+          (let ((x (inexact a)) (y (inexact b)))
+            (cond ((nan? x) (if (nan? y) 0 1))
+                  ((nan? y) -1)
+                  ((fl< x y) -1) ((fl> x y) 1)
+                  ;; equal, so only the sign of a zero tells them apart
+                  ((and (fl= x 0.0) (not (eqv? x y))) (if (eqv? x -0.0) -1 1))
+                  (else 0)))
+          (cond ((< a b) -1) ((> a b) 1) (else 0))))))
+
+;; JVM exception ctors -> a typed host throwable carrying the canonical :jolt/class
+;; (so class / instance? / getMessage / ex-message reflect the real type) and the
+;; message. Supports (E. msg), (E. msg cause), (E. cause), and (E.), and the
+;; protected (E. msg cause enableSuppression writableStackTrace) a proxy calls:
+;; enableSuppression false makes addSuppressed record nothing.
+;; A throwable a constructor was handed CAUSE for: a nil one is still a cause
+;; given (rt.ss jolt-cause-given-nil).
+(define (throwable-given canonical msg cause)
+  (if (jolt-nil? cause)
+      (jolt-host-throwable/nil-cause canonical msg)
+      (jolt-host-throwable canonical msg cause)))
+(define (make-exc-ctor canonical)
+  (lambda args
+    (let* ((a0 (if (pair? args) (car args) jolt-nil))
+           (rest (if (pair? args) (cdr args) '()))
+           (cause (if (pair? rest) (car rest) jolt-nil)))
+      (cond
+        ;; (E. msg cause enableSuppression writableStackTrace)
+        ((and (pair? rest) (pair? (cdr rest)))
+         (let ((t (throwable-given canonical (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-render-one a0)) cause)))
+           (when (and (pair? (cddr rest)) (null? (cdddr rest)) (not (jolt-truthy? (cadr rest))))
+             (throwable-disable-suppression! t))
+           t))
+        ((string? a0) (if (pair? rest)
+                          (throwable-given canonical a0 cause)
+                          (jolt-host-throwable canonical a0)))
+        ((jolt-nil? a0) (if (pair? rest)
+                            (throwable-given canonical jolt-nil cause)
+                            (jolt-host-throwable canonical jolt-nil)))
+        ;; (E. cause): a lone throwable arg is the cause, and the message is the
+        ;; cause's toString, as Throwable(Throwable) sets it on the JVM —
+        ;; (ExecutionException. (IllegalStateException. "bad")) has the message
+        ;; "java.lang.IllegalStateException: bad", not nil.
+        ((and (null? rest) (ex-info-map? a0))
+         (jolt-host-throwable canonical (jolt-str-render-one a0) a0))
+        (else (jolt-host-throwable canonical (jolt-str-render-one a0) cause))))))
+
+;; toString (str/print) for throwable records: Throwable's "ClassName: message",
+;; the ": message" dropped when there is none. Only ExceptionInfo's own toString
+;; appends its data. A throwable of another class can carry data here too — a
+;; read error keeps its diagnostic position on its RuntimeException — and
+;; printing that into its toString broke the text a caller builds from it, the
+;; ReaderException's message first among them.
+;; A CompilerException's toString is its message alone, then its cause's message
+;; on a line of its own when the cause is an IExceptionInfo.
+(register-str-render! jolt-ex-info-record?
+  (lambda (x)
+    (let* ((class-name (jolt-ex-info-record-class-name x))
+           (msg (jolt-ex-info-record-message x))
+           (data (jolt-ex-info-record-data x)))
+      (if (equal? class-name "clojure.lang.Compiler$CompilerException")
+          (let ((c (jolt-ex-info-record-cause x)))
+            (string-append (if (jolt-nil? msg) "" (jolt-str-render-one msg))
+                           (if (and (jolt-ex-info-record? c)
+                                    (member (jolt-ex-info-record-class-name c)
+                                            '("clojure.lang.ExceptionInfo" "clojure.lang.Compiler$CompilerException")))
+                               (string-append "\n" (let ((m (jolt-ex-info-record-message c)))
+                                                      (if (jolt-nil? m) "null" (jolt-str-render-one m))))
+                               "")))
+      (string-append class-name
+                     (if (jolt-nil? msg) "" (string-append ": " (jolt-str-render-one msg)))
+                     (if (or (jolt-nil? data) (not (equal? class-name "clojure.lang.ExceptionInfo")))
+                         ""
+                         (string-append " " (jolt-pr-str data))))))))
 
 ;; ---- java.lang.Throwable: the surface EVERY throwable inherits ---------------
 ;; On the JVM these are declared on Throwable itself, so every exception class has
@@ -152,18 +1042,149 @@
 (define (jolt-throwable-tostring v)
   (if (condition? v) (condition->message-string v) (jolt-str-render-one v)))
 
+;; Suppressed throwables live beside the throwable, not in it: a table from the
+;; throwable to its list, newest first. The record has no slot for them, and a
+;; new field changes the record's uid, which means a re-mint and a state-image
+;; layout bump. The same table also covers a raw Chez condition, which has no
+;; fields to extend. Several threads can add to one throwable, so every access
+;; takes the mutex. The table is an ephemeron one, so a throwable's list goes
+;; with it: a weak table holds its values strongly, so a list that reaches back
+;; to its own key (a suppresses o, o suppresses a) would never go.
+(define throwable-suppressed-tbl (make-ephemeron-eq-hashtable))
+(define throwable-suppressed-mu (make-mutex))
+(define (throwable-suppressed-list v)
+  (reverse (jolt-with-mutex throwable-suppressed-mu
+             (hashtable-ref throwable-suppressed-tbl (throwable-identity v) '()))))
+;; Throwable.addSuppressed: the self check comes first, as in the JDK, and its
+;; IllegalArgumentException carries the throwable as its cause. A non-throwable
+;; argument gets here only from a call the compiler did not resolve (a resolved
+;; one casts it first, jolt-checkcast above), so it is Class.cast's refusal.
+
+;; A proxy over a throwable class is a reify whose delegate is the base
+;; throwable; which of the two a call hands over depends on the route it took,
+;; so identity checks compare the throwable underneath.
+(define (throwable-identity x)
+  (if (and (jreify? x) (jreify-delegate x)) (jreify-delegate x) x))
+;; Throwables built with enableSuppression false (the protected 4-argument
+;; constructor, which a proxy reaches): addSuppressed still checks its argument
+;; and then records nothing. A side table, like the suppressed lists.
+(define throwable-no-suppression-tbl (make-ephemeron-eq-hashtable))
+(define (throwable-disable-suppression! v)
+  (jolt-with-mutex throwable-suppressed-mu
+    (hashtable-set! throwable-no-suppression-tbl (throwable-identity v) #t)))
+;; A throwable's cause, the JVM way: unset until a constructor or initCause
+;; sets it, and settable once. The cause is the record's field (mutable for
+;; initCause); a cause set to nil leaves the field nil and marks the error-offset
+;; slot with jolt-cause-given-nil (rt.ss); an ExceptionInfo's every constructor
+;; passes one. A throwable whose error-offset already holds a ParseException's
+;; offset or a detail vector has no room for the mark, so an initCause(nil) on
+;; one is remembered in a table, read only by initCause. A raw Chez condition
+;; has no fields at all, and its initCause lives in the same table.
+(define throwable-cause-tbl (make-ephemeron-eq-hashtable))
+;; What R, a throwable record, says of its cause: 'unset, or the cause.
+(define (throwable-field-cause r)
+  (let ((c (jolt-ex-info-record-cause r)))
+    (cond ((not (jolt-nil? c)) c)
+          ((eq? (jolt-ex-info-record-error-offset r) jolt-cause-given-nil) jolt-nil)
+          ;; eq? for every ex-info this process made; a name read back from
+          ;; an image is an equal string
+          ((let ((n (jolt-ex-info-record-class-name r)))
+             (or (eq? n jolt-ex-info-class-name)
+                 (and (string? n) (fx=? (string-length n) 26) (string=? n jolt-ex-info-class-name))))
+           jolt-nil)
+          (else 'unset))))
+(define (throwable-cause v)
+  (let ((r (throwable-identity v)))
+    (cond ((jolt-ex-info-record? r) (jolt-ex-info-record-cause r))
+          ((condition? r)
+           (let ((e (jolt-with-mutex throwable-suppressed-mu (hashtable-ref throwable-cause-tbl r #f))))
+             (if e (car e) jolt-nil)))
+          (else jolt-nil))))
+;; Throwable.initCause: the cast of the argument, then the JDK's two checks, in
+;; its order, each refusal carrying the throwable as its cause. The check and
+;; the write are one step under the mutex, so of two threads only one sets it.
+(define (throwable-init-cause! v c)
+  (unless (or (jolt-nil? c) (instance-check throwable-type-sym c))
+    (jolt-reflect-cast-fail c "java.lang.Throwable"))
+  (let* ((k (throwable-identity v))
+         (rec? (jolt-ex-info-record? k))
+         (outcome
+          (jolt-with-mutex throwable-suppressed-mu
+            (cond ((or (and rec? (not (eq? (throwable-field-cause k) 'unset)))
+                       (hashtable-ref throwable-cause-tbl k #f))
+                   'set)
+                  ((eq? (throwable-identity c) k) 'self)
+                  ((not rec?) (hashtable-set! throwable-cause-tbl k (list c)) 'ok)
+                  ((not (jolt-nil? c)) (jolt-ex-info-record-cause-set! k c) 'ok)
+                  ((eqv? (jolt-ex-info-record-error-offset k) 0)
+                   (jolt-ex-info-record-error-offset-set! k jolt-cause-given-nil) 'ok)
+                  (else (hashtable-set! throwable-cause-tbl k (list c)) 'ok)))))
+    (case outcome
+      ((ok) v)
+      ((set) (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
+                                              (string-append "Can't overwrite cause with "
+                                                             (if (jolt-nil? c) "a null" (jolt-throwable-tostring c)))
+                                              v)))
+      (else (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
+                                             "Self-causation not permitted" v))))))
+
+(define (throwable-add-suppressed! v other)
+  (cond
+    ((not (or (jolt-nil? other) (instance-check throwable-type-sym other)))
+     (jolt-reflect-cast-fail other "java.lang.Throwable"))
+    ((eq? (throwable-identity other) (throwable-identity v))
+     (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
+                                      "Self-suppression not permitted" other)))
+    ((jolt-nil? other)
+     (throw-jvm 'NullPointerException "Cannot suppress a null exception."))
+    ((jolt-with-mutex throwable-suppressed-mu
+       (hashtable-ref throwable-no-suppression-tbl (throwable-identity v) #f))
+     (void))
+    (else
+     (jolt-with-mutex throwable-suppressed-mu
+       (let ((k (throwable-identity v)))
+         (hashtable-set! throwable-suppressed-tbl k
+                         (cons other (hashtable-ref throwable-suppressed-tbl k '())))))))
+  jolt-nil)
+
 ;; Throwable.printStackTrace: the header line, then the same Clojure backtrace the
-;; uncaught reporter prints. Called from a catch clause the throw's captured
+;; uncaught reporter prints, then each suppressed throwable laid out as the JDK
+;; does: "Suppressed: <toString>" one tab in, its frames and its own suppressed
+;; one tab further. jolt prints no "Caused by" chain and elides no common frames,
+;; so neither appears here. A throwable already printed anywhere in the walk, a
+;; cycle or a second branch, ends in the JDK's CIRCULAR REFERENCE line.
+;; Called from a catch clause the throw's captured
 ;; continuation is still live (the emitted catch runs jolt-catch-complete! only
 ;; AFTER the body), so the trace is the one that led to this throwable.
 ;; jolt-backtrace-string lives in source-registry.ss, which loads after this file —
 ;; a top-level forward reference, resolved at call time.
 (define (jolt-throwable-print-stack-trace v port)
+  ;; SEEN is one set for the whole walk, as the JDK's dejaVu is: a throwable
+  ;; printed on one branch is a circular reference on every later one.
+  (jolt-throwable-print-enclosed v port "" "" (box (list (throwable-identity v))))
+  jolt-nil)
+(define (jolt-throwable-print-enclosed v port prefix caption seen)
+  (display prefix port) (display caption port)
   (display (jolt-throwable-tostring v) port)
   (newline port)
-  (let ((bt (guard (e (#t #f)) (jolt-backtrace-string v))))
-    (when bt (display bt port)))
-  jolt-nil)
+  (let ((bt (guard (e (#t #f)) (jolt-throwable-backtrace-string v))))
+    (when bt
+      (let loop ((i 0) (start 0))
+        (cond ((= i (string-length bt))
+               (when (< start i) (display prefix port) (display (substring bt start i) port)))
+              ((char=? (string-ref bt i) #\newline)
+               (display prefix port) (display (substring bt start (+ i 1)) port)
+               (loop (+ i 1) (+ i 1)))
+              (else (loop (+ i 1) start))))))
+  (let ((p (string-append prefix "\t")))
+    (for-each
+      (lambda (x)
+        (if (memq (throwable-identity x) (unbox seen))
+            (begin (display p port) (display "Suppressed: [CIRCULAR REFERENCE: " port)
+                   (display (jolt-throwable-tostring x) port) (display "]" port) (newline port))
+            (begin (set-box! seen (cons (throwable-identity x) (unbox seen)))
+                   (jolt-throwable-print-enclosed x port p "Suppressed: " seen))))
+      (throwable-suppressed-list v))))
 
 ;; The target of a 1-arg .printStackTrace — a PrintStream / PrintWriter shim. Route
 ;; through the target's own .write, so any writer (io.ss's, a library's) works.
@@ -177,33 +1198,73 @@
     (record-method-dispatch target "write" (jolt-list s))
     jolt-nil))
 
+;; The accessors of the classes that keep values apart from their message, by the
+;; slot of the detail vector each one reads. A FileSystemException thrown without
+;; one was built from a message alone, which is its file, as FileSystemException's
+;; one-argument constructor has it.
+(define throwable-detail-accessors
+  '(("FileSystemException" ("getFile" . 0) ("getOtherFile" . 1) ("getReason" . 2))
+    ("URISyntaxException" ("getInput" . 0) ("getReason" . 1) ("getIndex" . 2))
+    ("PatternSyntaxException" ("getDescription" . 0) ("getIndex" . 1) ("getPattern" . 2))
+    ("java.sql.BatchUpdateException" ("getUpdateCounts" . 2) ("getLargeUpdateCounts" . 2))
+    ("java.sql.SQLException" ("getSQLState" . 0) ("getErrorCode" . 1))))
+;; What an accessor answers for a throwable built without a detail vector (one
+;; raised through jolt.host/throwable with just a message).
+(define (throwable-detail-default name obj)
+  (cond ((string=? name "getFile") (jolt-ex-info-record-message obj))
+        ((string=? name "getErrorCode") 0)
+        (else jolt-nil)))
+;; The value an accessor hands out of a slot. A stored array is copied per call
+;; (getUpdateCounts copies on the JVM); the arrays are a later file's, so
+;; host-static-classes.ss installs the copy alongside the ctor that stores them.
+(define throwable-detail-value (lambda (name v) v))
+(define (throwable-detail-method obj name)
+  (and (jolt-ex-info-record? obj)
+       (let loop ((cs throwable-detail-accessors))
+         (cond
+           ((null? cs) #f)
+           ((and (assoc name (cdar cs))
+                 (exception-isa? (jolt-ex-info-record-class-name obj) (caar cs)))
+            (let ((d (jolt-ex-info-record-error-offset obj)))
+              (list
+               (if (vector? d)
+                   (throwable-detail-value name (or (vector-ref d (cdr (assoc name (cdar cs)))) jolt-nil))
+                   (throwable-detail-default name obj)))))
+           (else (loop (cdr cs)))))))
+
 (define (throwable-method obj name args)
   (cond
     ((or (string=? name "getMessage") (string=? name "getLocalizedMessage"))
      (list (jolt-throwable-message obj)))
     ((string=? name "toString") (list (jolt-throwable-tostring obj)))
-    ((string=? name "getCause")
-     (list (if (jolt-ex-info-record? obj) (jolt-ex-info-record-cause obj) jolt-nil)))
+    ((string=? name "getCause") (list (throwable-cause obj)))
+    ((and (string=? name "initCause") (pair? args) (null? (cdr args)))
+     (list (throwable-init-cause! obj (car args))))
     ;; java.sql.SQLException chaining — jolt throwables don't chain.
     ((string=? name "getNextException") (list jolt-nil))
     ;; java.text.ParseException.getErrorOffset — the int its ctor stashed.
     ((string=? name "getErrorOffset")
-     (list (if (jolt-ex-info-record? obj) (jolt-ex-info-record-error-offset obj) 0)))
-    ;; jolt reifies no StackTraceElement array: TCO erases caller frames, so there
-    ;; is no faithful per-frame array to hand back. Empty, like a JVM throwable
-    ;; whose stack trace has been stripped. The real frames are what
-    ;; printStackTrace renders, and what an uncaught error reports.
-    ((string=? name "getStackTrace") (list (jolt-vector)))
-    ;; jolt never suppresses: an empty array is the JVM's own answer for a
-    ;; throwable with nothing suppressed, so this is exact rather than a stand-in.
-    ((string=? name "getSuppressed") (list (jolt-vector)))
+     (list (if (and (jolt-ex-info-record? obj) (fixnum? (jolt-ex-info-record-error-offset obj)))
+               (jolt-ex-info-record-error-offset obj)
+               0)))
+    ;; The frames printStackTrace renders, as elements: the ones that map to
+    ;; Clojure source, from the continuation the throwable was thrown with
+    ;; (source-registry.ss). A tail call leaves no frame to report, so a caller
+    ;; erased by one is missing, as it is from Thread.getStackTrace.
+    ;; A StackTraceElement[], as the JVM's is (jolt-ref-array).
+    ((string=? name "getStackTrace")
+     (list (jolt-ref-array (jolt-throwable-stack-trace obj) "java.lang.StackTraceElement")))
+    ((string=? name "getSuppressed")
+     (list (jolt-ref-array (throwable-suppressed-list obj) "java.lang.Throwable")))
+    ((and (string=? name "addSuppressed") (pair? args))
+     (list (throwable-add-suppressed! obj (car args))))
     ;; JVM contract is "returns this"; jolt has no stack to refill.
     ((string=? name "fillInStackTrace") (list obj))
     ((string=? name "printStackTrace")
      (list (if (pair? args)
                (jolt-throwable-print-to obj (car args))
                (jolt-throwable-print-stack-trace obj (current-error-port)))))
-    (else #f)))
+    (else (throwable-detail-method obj name))))
 
 ;; Broad-catch fallback for catch-clause dispatch (analyze-try desugars
 ;; (catch C e …) to (or (instance? C e) (__catch-broad? "C" e))). A raised value
@@ -228,3 +1289,418 @@
              (string=? s "Throwable")))))
 (def-var! "clojure.core" "__catch-broad?"
   (lambda (nm v) (if (jolt-catch-broad? nm v) #t #f)))
+
+;; ---- the JDK signatures jolt models ------------------------------------------
+;; What the JVM compiler knows of a method from its class file: the parameter
+;; classes a resolved call casts its arguments to (register-method-params!), and
+;; the class a call's result has (a return class, or a static method's), which
+;; is what lets a call on that result resolve in turn. The shims stay where they
+;; are; this is only the part the compiler reads, in the one file both hosts
+;; load. A method appears only with its whole overload set at an arity, since
+;; one missing overload would make a reflective call look resolved.
+;; Throwable
+(register-method-params! "java.lang.Throwable" "addSuppressed" '("java.lang.Throwable"))
+(register-method-params! "java.lang.Throwable" "initCause" '("java.lang.Throwable") "java.lang.Throwable")
+(register-method-params! "java.lang.Object" "toString" '() "java.lang.String")
+;; StringBuilder/StringBuffer append, every overload JDK 21 has, so a call the
+;; JVM compiler finds ambiguous ((.append sb (byte 97)) fits int and long) is
+;; refused here too
+(for-each
+ (lambda (cls)
+   (for-each (lambda (ps) (register-method-params! cls "append" ps cls))
+             '(("java.lang.Object") ("java.lang.String") ("java.lang.StringBuffer")
+               ("java.lang.CharSequence") ("java.lang.CharSequence" "int" "int") ("[C")
+               ("[C" "int" "int") ("boolean") ("char") ("int") ("long") ("float") ("double"))))
+ '("java.lang.StringBuilder" "java.lang.StringBuffer"))
+;; compareTo on the Comparables whose parameter is their own class
+(for-each (lambda (c) (register-method-params! c "compareTo" (list c)))
+          '("java.lang.Long" "java.lang.Double" "java.lang.Float" "java.lang.String"
+            "java.lang.Character" "java.io.File" "java.util.UUID" "java.net.URI"
+            "java.math.BigDecimal"))
+;; BigDecimal
+(register-method-params! "java.math.BigDecimal" "min" '("java.math.BigDecimal") "java.math.BigDecimal")
+(register-method-params! "java.math.BigDecimal" "max" '("java.math.BigDecimal") "java.math.BigDecimal")
+(register-static-method! "java.math.BigDecimal" "valueOf" '("long") "java.math.BigDecimal")
+(register-static-method! "java.math.BigDecimal" "valueOf" '("double") "java.math.BigDecimal")
+(register-static-method! "java.math.BigDecimal" "valueOf" '("long" "int") "java.math.BigDecimal")
+;; String
+(for-each (lambda (m) (register-method-params! "java.lang.String" m '() "java.lang.String"))
+          '("toUpperCase" "toLowerCase" "trim" "strip" "stripLeading" "stripTrailing" "intern"))
+(register-method-params! "java.lang.String" "concat" '("java.lang.String") "java.lang.String")
+;; the no-argument ones with a primitive result, which the JVM compiles as
+;; primitive: (let [^long n (.length s)] ...) is a primitive initializer
+;; (analyzer hints.clj prim-init-cast-kind)
+(register-method-params! "java.lang.String" "length" '() "int")
+(register-method-params! "java.lang.String" "isEmpty" '() "boolean")
+(register-method-params! "java.lang.String" "isBlank" '() "boolean")
+(register-method-params! "java.lang.Object" "hashCode" '() "int")
+(for-each (lambda (p) (register-static-method! "java.lang.String" "valueOf" (list p) "java.lang.String"))
+          '("java.lang.Object" "boolean" "char" "int" "long" "float" "double"))
+(register-static-method! "java.lang.String" "valueOf" '("[C") "java.lang.String" "valueOf([C)")
+(register-static-method! "java.lang.String" "copyValueOf" '("[C") "java.lang.String")
+(register-static-method! "java.lang.String" "copyValueOf" '("[C" "int" "int") "java.lang.String")
+(register-static-method! "java.lang.String" "valueOf" '("[C" "int" "int") "java.lang.String")
+(register-static-method! "java.lang.String" "join" '("java.lang.CharSequence" "[Ljava.lang.CharSequence;") "java.lang.String")
+(register-static-method! "java.lang.String" "join" '("java.lang.CharSequence" "java.lang.Iterable") "java.lang.String")
+;; String/format is not here: jolt takes a varargs member's trailing arguments
+;; loose as well as in an array (host-static.ss varargs rows, a documented
+;; permissive divergence), and resolving it to one of the JDK's two overloads
+;; would cast a loose argument as that overload's Locale or Object[].
+;; the boxed numbers and Character
+(for-each (lambda (c p)
+            (register-static-method! c "valueOf" (list p) c)
+            (register-static-method! c "valueOf" '("java.lang.String") c))
+          '("java.lang.Long" "java.lang.Double" "java.lang.Float")
+          '("long" "double" "float"))
+(register-static-method! "java.lang.Long" "valueOf" '("java.lang.String" "int") "java.lang.Long")
+(for-each (lambda (c) (register-reflect-entry! c "valueOf" 1 "valueOf(reflect)"))
+          '("java.lang.Long" "java.lang.Double" "java.lang.Float"))
+(register-static-method! "java.lang.Long" "decode" '("java.lang.String") "java.lang.Long")
+;; Statics registered a row at a time: a method and its overloads, each a
+;; string of class letters, return class first: D double, F float, J long,
+;; I int, C char, Z boolean, O Object, N Number, B BigInteger, S String, A char[].
+;; A return class may be a primitive, which the analyzer types an argument by
+;; (hints.clj jvm-type).
+(define (register-static-rows! cls rows)
+  (let ((letter (lambda (ch)
+                  (case ch
+                    ((#\D) "double") ((#\F) "float") ((#\J) "long") ((#\I) "int")
+                    ((#\C) "char") ((#\Z) "boolean") ((#\A) "[C")
+                    ((#\O) "java.lang.Object") ((#\N) "java.lang.Number")
+                    ((#\S) "java.lang.String") (else "java.math.BigInteger")))))
+    (for-each
+     (lambda (row)
+       (for-each (lambda (sig)
+                   (let ((cs (map letter (string->list sig))))
+                     (register-static-method! cls (car row) (cdr cs) (car cs))))
+                 (cdr row)))
+     rows)))
+;; clojure.lang.Numbers, the statics clojure.core's arithmetic inlines to on the
+;; JVM ((* x 2.0) is Numbers.multiply(Object, double)), so the analyzer types
+;; such a call's result as the JVM compiler does.
+(register-static-rows! "clojure.lang.Numbers"
+ '(("add" "DDD" "DDJ" "DDO" "DJD" "DOD" "JJJ" "NJO" "NOJ" "NOO")
+   ("addP" "DDD" "DDJ" "DDO" "DJD" "DOD" "NJJ" "NJO" "NOJ" "NOO")
+   ("minus" "DD" "DDD" "DDJ" "DDO" "DJD" "DOD" "JJ" "JJJ" "NJO" "NO" "NOJ" "NOO")
+   ("minusP" "DD" "DDD" "DDJ" "DDO" "DJD" "DOD" "NJ" "NJJ" "NJO" "NO" "NOJ" "NOO")
+   ("multiply" "DDD" "DDJ" "DDO" "DJD" "DOD" "JJJ" "NJO" "NOJ" "NOO")
+   ("multiplyP" "DDD" "DDJ" "DDO" "DJD" "DOD" "NJJ" "NJO" "NOJ" "NOO")
+   ("divide" "DDD" "DDJ" "DDO" "DJD" "DOD" "NBB" "NJJ" "NJO" "NOJ" "NOO")
+   ("inc" "DD" "JJ" "NO") ("incP" "DD" "NJ" "NO")
+   ("dec" "DD" "JJ" "NO") ("decP" "DD" "NJ" "NO")
+   ("max" "DDD" "JJJ" "ODJ" "ODO" "OJD" "OJO" "OOD" "OOJ" "OOO")
+   ("min" "DDD" "JJJ" "ODJ" "ODO" "OJD" "OJO" "OOD" "OOJ" "OOO")
+   ("abs" "DD" "JJ" "NO")
+   ("quotient" "DDD" "DDJ" "DJD" "JJJ" "NDO" "NJO" "NOD" "NOJ" "NOO")
+   ("remainder" "DDD" "DDJ" "DJD" "JJJ" "NDO" "NJO" "NOD" "NOJ" "NOO")
+   ("unchecked_add" "DDD" "DDJ" "DDO" "DJD" "DOD" "JJJ" "NJO" "NOJ" "NOO")
+   ("unchecked_minus" "DD" "DDD" "DDJ" "DDO" "DJD" "DOD" "JJ" "JJJ" "NJO" "NO" "NOJ" "NOO")
+   ("unchecked_multiply" "DDD" "DDJ" "DDO" "DJD" "DOD" "JJJ" "NJO" "NOJ" "NOO")
+   ("unchecked_inc" "DD" "JJ" "NO") ("unchecked_dec" "DD" "JJ" "NO")))
+;; java.lang.Math and StrictMath, every public static JDK 21 has (PI, E and TAU
+;; as no-argument ones, which is how the analyzer asks for a field's class),
+;; each name's overloads in the order JDK 21's Class.getMethods lists them: the
+;; Reflector keeps the first of two that fit equally well, so the order is
+;; its tie-break (an untyped Long to Math/floorMod takes the int overload).
+(register-static-rows! "java.lang.Math"
+ '(("abs" "DD" "FF" "JJ" "II") ("absExact" "JJ" "II") ("acos" "DD")
+   ("addExact" "JJJ" "III") ("asin" "DD") ("atan" "DD") ("atan2" "DDD")
+   ("cbrt" "DD") ("ceil" "DD") ("ceilDiv" "JJJ" "JJI" "III")
+   ("ceilDivExact" "JJJ" "III") ("ceilMod" "JJJ" "IJI" "III")
+   ("clamp" "FFFF" "JJJJ" "DDDD" "IJII") ("copySign" "DDD" "FFF") ("cos" "DD")
+   ("cosh" "DD") ("decrementExact" "II" "JJ") ("divideExact" "III" "JJJ")
+   ("exp" "DD") ("expm1" "DD") ("floor" "DD") ("floorDiv" "JJJ" "JJI" "III")
+   ("floorDivExact" "JJJ" "III") ("floorMod" "III" "IJI" "JJJ")
+   ("fma" "DDDD" "FFFF") ("getExponent" "ID" "IF") ("hypot" "DDD")
+   ("IEEEremainder" "DDD") ("incrementExact" "JJ" "II") ("log" "DD")
+   ("log10" "DD") ("log1p" "DD") ("max" "DDD" "FFF" "JJJ" "III")
+   ("min" "DDD" "FFF" "JJJ" "III") ("multiplyExact" "JJJ" "JJI" "III")
+   ("multiplyFull" "JII") ("multiplyHigh" "JJJ") ("negateExact" "II" "JJ")
+   ("nextAfter" "FFD" "DDD") ("nextDown" "DD" "FF") ("nextUp" "DD" "FF")
+   ("pow" "DDD") ("random" "D") ("rint" "DD") ("round" "IF" "JD")
+   ("scalb" "FFI" "DDI") ("signum" "DD" "FF") ("sin" "DD") ("sinh" "DD")
+   ("sqrt" "DD") ("subtractExact" "JJJ" "III") ("tan" "DD") ("tanh" "DD")
+   ("toDegrees" "DD") ("toIntExact" "IJ") ("toRadians" "DD") ("ulp" "DD" "FF")
+   ("unsignedMultiplyHigh" "JJJ") ("PI" "D") ("E" "D") ("TAU" "D")))
+(register-static-rows! "java.lang.StrictMath"
+ '(("abs" "DD" "FF" "JJ" "II") ("absExact" "JJ" "II") ("acos" "DD")
+   ("addExact" "JJJ" "III") ("asin" "DD") ("atan" "DD") ("atan2" "DDD")
+   ("cbrt" "DD") ("ceil" "DD") ("ceilDiv" "JJJ" "JJI" "III")
+   ("ceilDivExact" "JJJ" "III") ("ceilMod" "JJJ" "IJI" "III")
+   ("clamp" "FFFF" "DDDD" "JJJJ" "IJII") ("copySign" "DDD" "FFF") ("cos" "DD")
+   ("cosh" "DD") ("decrementExact" "II" "JJ") ("divideExact" "III" "JJJ")
+   ("exp" "DD") ("expm1" "DD") ("floor" "DD") ("floorDiv" "III" "JJJ" "JJI")
+   ("floorDivExact" "III" "JJJ") ("floorMod" "IJI" "III" "JJJ")
+   ("fma" "DDDD" "FFFF") ("getExponent" "IF" "ID") ("hypot" "DDD")
+   ("IEEEremainder" "DDD") ("incrementExact" "JJ" "II") ("log" "DD")
+   ("log10" "DD") ("log1p" "DD") ("max" "FFF" "III" "DDD" "JJJ")
+   ("min" "FFF" "III" "DDD" "JJJ") ("multiplyExact" "JJJ" "JJI" "III")
+   ("multiplyFull" "JII") ("multiplyHigh" "JJJ") ("negateExact" "II" "JJ")
+   ("nextAfter" "FFD" "DDD") ("nextDown" "FF" "DD") ("nextUp" "DD" "FF")
+   ("pow" "DDD") ("random" "D") ("rint" "DD") ("round" "IF" "JD")
+   ("scalb" "FFI" "DDI") ("signum" "FF" "DD") ("sin" "DD") ("sinh" "DD")
+   ("sqrt" "DD") ("subtractExact" "III" "JJJ") ("tan" "DD") ("tanh" "DD")
+   ("toDegrees" "DD") ("toIntExact" "IJ") ("toRadians" "DD") ("ulp" "DD" "FF")
+   ("unsignedMultiplyHigh" "JJJ") ("PI" "D") ("E" "D") ("TAU" "D")))
+;; the int overloads whose answer is not the long one's: an int result wraps or
+;; overflows at 32 bits. A call resolved to one, or reflected to one, calls its
+;; own member (math.ss).
+(for-each
+ (lambda (cls)
+   (for-each
+    (lambda (m)
+      (hashtable-set! method-overload-entries
+                      (sig-entry-key cls (car m) (cadr m)) (string-append (car m) "(int)")))
+    '(("abs" ("int")) ("absExact" ("int")) ("addExact" ("int" "int"))
+      ("subtractExact" ("int" "int")) ("multiplyExact" ("int" "int"))
+      ("incrementExact" ("int")) ("decrementExact" ("int")) ("negateExact" ("int"))
+      ("divideExact" ("int" "int")) ("floorDivExact" ("int" "int"))
+      ("ceilDivExact" ("int" "int")) ("floorDiv" ("int" "int")) ("ceilDiv" ("int" "int")))))
+ '("java.lang.Math" "java.lang.StrictMath"))
+;; System's clocks are primitive longs: (Math/round (System/currentTimeMillis))
+;; fits no overload, as on the JVM
+(register-static-rows! "java.lang.System" '(("currentTimeMillis" "J") ("nanoTime" "J")))
+;; the boxed numbers' parsers, and Integer/valueOf
+(register-static-rows! "java.lang.Integer" '(("parseInt" "IS" "ISI")))
+(register-static-rows! "java.lang.Long" '(("parseLong" "JS" "JSI")))
+(register-static-rows! "java.lang.Double" '(("parseDouble" "DS")))
+(register-static-rows! "java.lang.Float" '(("parseFloat" "FS")))
+;; Float's statics over float parameters (math.ss float-member): (name member
+;; return params). valueOf(float) has its own member, since the shim named
+;; valueOf is the Reflector's.
+(float-d2f-entries "java.lang.Float" "Float"
+ '(("isNaN" "isNaN" "boolean" ("float")) ("isInfinite" "isInfinite" "boolean" ("float"))
+   ("isFinite" "isFinite" "boolean" ("float")) ("toString" "toString" "java.lang.String" ("float"))
+   ("compare" "compare" "int" ("float" "float")) ("floatToIntBits" "floatToIntBits" "int" ("float"))
+   ("floatToRawIntBits" "floatToRawIntBits" "int" ("float"))
+   ("sum" "sum" "float" ("float" "float")) ("max" "max" "float" ("float" "float"))
+   ("min" "min" "float" ("float" "float")) ("hashCode" "hashCode" "int" ("float"))
+   ("valueOf" "valueOf(float)" "java.lang.Float" ("float"))))
+(for-each (lambda (p) (register-static-method! "java.lang.Integer" "valueOf" p "java.lang.Integer"))
+          '(("java.lang.String") ("int") ("java.lang.String" "int")))
+(register-static-method! "java.lang.Character" "valueOf" '("char") "java.lang.Character")
+;; Character's statics over chars and ints, every overload JDK 21 has of the
+;; members jolt registers, in Class.getMethods order. A call the compiler resolves
+;; from its arguments' classes unboxes them as the JVM's does: a ^Character nil
+;; to isDigit is isDigit(char) and fails unboxing, a NullPointerException, where
+;; an untyped one is the Reflector's "No matching method" (host-static.ss
+;; nil-prim rows). A member with one overload is left out: the JVM compiler
+;; resolves it whatever the argument, and its shim unboxes the way that call
+;; does ((Character/isAlphabetic \a) is a ClassCastException), at no cost to a
+;; call that passes the right kind.
+(register-static-rows! "java.lang.Character"
+ '(("isJavaIdentifierStart" "ZI" "ZC") ("isJavaIdentifierPart" "ZI" "ZC") ("toString" "SI" "SC")
+   ("isDigit" "ZC" "ZI") ("isLowerCase" "ZC" "ZI") ("isUpperCase" "ZI" "ZC")
+   ("isWhitespace" "ZC" "ZI") ("toLowerCase" "II" "CC") ("toUpperCase" "II" "CC")
+   ("getType" "IC" "II") ("isLetter" "ZC" "ZI") ("isLetterOrDigit" "ZI" "ZC")
+   ("isTitleCase" "ZI" "ZC") ("isDefined" "ZC" "ZI") ("toTitleCase" "CC" "II")
+   ("digit" "ICI" "III") ("getNumericValue" "II" "IC") ("isSpaceChar" "ZC" "ZI")
+   ("isISOControl" "ZI" "ZC")))
+;; UUID, URI, File
+(register-static-method! "java.util.UUID" "randomUUID" '() "java.util.UUID")
+(register-static-method! "java.util.UUID" "fromString" '("java.lang.String") "java.util.UUID")
+(register-static-method! "java.util.UUID" "nameUUIDFromBytes" '("[B") "java.util.UUID")
+(register-static-method! "java.net.URI" "create" '("java.lang.String") "java.net.URI")
+(for-each (lambda (m) (register-method-params! "java.io.File" m '() "java.io.File"))
+          '("getAbsoluteFile" "getCanonicalFile" "getParentFile"))
+(register-static-method! "java.io.File" "createTempFile" '("java.lang.String" "java.lang.String") "java.io.File")
+(register-static-method! "java.io.File" "createTempFile" '("java.lang.String" "java.lang.String" "java.io.File") "java.io.File")
+;; java.util.zip and the java.io stream bases, every public method each class
+;; answers (its inherited ones included, Object's left out), as JDK 21's
+;; reflection lists them. A stream class not listed gets the complete sets of
+;; the bases it extends; method-sig-candidates collapses the repeats. The GZIP
+;; streams' rows are in zip-gzip.ss, a shim that loads on first reference, which
+;; a lookup on its class triggers (method-sigs-load-class!).
+(register-method-sig! "java.util.zip.Adler32" "getValue" #f '() #f)
+(register-method-sig! "java.util.zip.Adler32" "reset" #f '() #f)
+(register-method-sig! "java.util.zip.Adler32" "update" #f '("int") #f)
+(register-method-sig! "java.util.zip.Adler32" "update" #f '("java.nio.ByteBuffer") #f)
+(register-method-sig! "java.util.zip.Adler32" "update" #f '("[B") #f)
+(register-method-sig! "java.util.zip.Adler32" "update" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.CRC32" "getValue" #f '() #f)
+(register-method-sig! "java.util.zip.CRC32" "reset" #f '() #f)
+(register-method-sig! "java.util.zip.CRC32" "update" #f '("int") #f)
+(register-method-sig! "java.util.zip.CRC32" "update" #f '("java.nio.ByteBuffer") #f)
+(register-method-sig! "java.util.zip.CRC32" "update" #f '("[B") #f)
+(register-method-sig! "java.util.zip.CRC32" "update" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.Deflater" "deflate" #f '("java.nio.ByteBuffer") #f)
+(register-method-sig! "java.util.zip.Deflater" "deflate" #f '("[B") #f)
+(register-method-sig! "java.util.zip.Deflater" "deflate" #f '("java.nio.ByteBuffer" "int") #f)
+(register-method-sig! "java.util.zip.Deflater" "deflate" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.Deflater" "deflate" #f '("[B" "int" "int" "int") #f)
+(register-method-sig! "java.util.zip.Deflater" "end" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "finish" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "finished" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "getAdler" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "getBytesRead" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "getBytesWritten" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "getTotalIn" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "getTotalOut" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "needsInput" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "reset" #f '() #f)
+(register-method-sig! "java.util.zip.Deflater" "setDictionary" #f '("[B") #f)
+(register-method-sig! "java.util.zip.Deflater" "setDictionary" #f '("java.nio.ByteBuffer") #f)
+(register-method-sig! "java.util.zip.Deflater" "setDictionary" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.Deflater" "setInput" #f '("java.nio.ByteBuffer") #f)
+(register-method-sig! "java.util.zip.Deflater" "setInput" #f '("[B") #f)
+(register-method-sig! "java.util.zip.Deflater" "setInput" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.Deflater" "setLevel" #f '("int") #f)
+(register-method-sig! "java.util.zip.Deflater" "setStrategy" #f '("int") #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "available" #f '() #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "close" #f '() #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "mark" #f '("int") #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "markSupported" #f '() #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "read" #f '() #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "read" #f '("[B") #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "read" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "readAllBytes" #f '() "[B")
+(register-method-sig! "java.util.zip.DeflaterInputStream" "readNBytes" #f '("int") "[B")
+(register-method-sig! "java.util.zip.DeflaterInputStream" "readNBytes" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "reset" #f '() #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "skip" #f '("long") #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "skipNBytes" #f '("long") #f)
+(register-method-sig! "java.util.zip.DeflaterInputStream" "transferTo" #f '("java.io.OutputStream") #f)
+(register-method-sig! "java.util.zip.DeflaterOutputStream" "close" #f '() #f)
+(register-method-sig! "java.util.zip.DeflaterOutputStream" "finish" #f '() #f)
+(register-method-sig! "java.util.zip.DeflaterOutputStream" "flush" #f '() #f)
+(register-method-sig! "java.util.zip.DeflaterOutputStream" "write" #f '("int") #f)
+(register-method-sig! "java.util.zip.DeflaterOutputStream" "write" #f '("[B") #f)
+(register-method-sig! "java.util.zip.DeflaterOutputStream" "write" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.Inflater" "end" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "finished" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "getAdler" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "getBytesRead" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "getBytesWritten" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "getRemaining" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "getTotalIn" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "getTotalOut" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "inflate" #f '("[B") #f)
+(register-method-sig! "java.util.zip.Inflater" "inflate" #f '("java.nio.ByteBuffer") #f)
+(register-method-sig! "java.util.zip.Inflater" "inflate" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.Inflater" "needsDictionary" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "needsInput" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "reset" #f '() #f)
+(register-method-sig! "java.util.zip.Inflater" "setDictionary" #f '("java.nio.ByteBuffer") #f)
+(register-method-sig! "java.util.zip.Inflater" "setDictionary" #f '("[B") #f)
+(register-method-sig! "java.util.zip.Inflater" "setDictionary" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.Inflater" "setInput" #f '("[B") #f)
+(register-method-sig! "java.util.zip.Inflater" "setInput" #f '("java.nio.ByteBuffer") #f)
+(register-method-sig! "java.util.zip.Inflater" "setInput" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "available" #f '() #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "close" #f '() #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "mark" #f '("int") #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "markSupported" #f '() #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "read" #f '() #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "read" #f '("[B") #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "read" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "readAllBytes" #f '() "[B")
+(register-method-sig! "java.util.zip.InflaterInputStream" "readNBytes" #f '("int") "[B")
+(register-method-sig! "java.util.zip.InflaterInputStream" "readNBytes" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "reset" #f '() #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "skip" #f '("long") #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "skipNBytes" #f '("long") #f)
+(register-method-sig! "java.util.zip.InflaterInputStream" "transferTo" #f '("java.io.OutputStream") #f)
+(register-method-sig! "java.util.zip.ZipEntry" "clone" #f '() "java.lang.Object")
+(register-method-sig! "java.util.zip.ZipEntry" "getComment" #f '() "java.lang.String")
+(register-method-sig! "java.util.zip.ZipEntry" "getCompressedSize" #f '() #f)
+(register-method-sig! "java.util.zip.ZipEntry" "getCrc" #f '() #f)
+(register-method-sig! "java.util.zip.ZipEntry" "getCreationTime" #f '() "java.nio.file.attribute.FileTime")
+(register-method-sig! "java.util.zip.ZipEntry" "getExtra" #f '() "[B")
+(register-method-sig! "java.util.zip.ZipEntry" "getLastAccessTime" #f '() "java.nio.file.attribute.FileTime")
+(register-method-sig! "java.util.zip.ZipEntry" "getLastModifiedTime" #f '() "java.nio.file.attribute.FileTime")
+(register-method-sig! "java.util.zip.ZipEntry" "getMethod" #f '() #f)
+(register-method-sig! "java.util.zip.ZipEntry" "getName" #f '() "java.lang.String")
+(register-method-sig! "java.util.zip.ZipEntry" "getSize" #f '() #f)
+(register-method-sig! "java.util.zip.ZipEntry" "getTime" #f '() #f)
+(register-method-sig! "java.util.zip.ZipEntry" "getTimeLocal" #f '() "java.time.LocalDateTime")
+(register-method-sig! "java.util.zip.ZipEntry" "hashCode" #f '() #f)
+(register-method-sig! "java.util.zip.ZipEntry" "isDirectory" #f '() #f)
+(register-method-sig! "java.util.zip.ZipEntry" "setComment" #f '("java.lang.String") #f)
+(register-method-sig! "java.util.zip.ZipEntry" "setCompressedSize" #f '("long") #f)
+(register-method-sig! "java.util.zip.ZipEntry" "setCrc" #f '("long") #f)
+(register-method-sig! "java.util.zip.ZipEntry" "setCreationTime" #f '("java.nio.file.attribute.FileTime") "java.util.zip.ZipEntry")
+(register-method-sig! "java.util.zip.ZipEntry" "setExtra" #f '("[B") #f)
+(register-method-sig! "java.util.zip.ZipEntry" "setLastAccessTime" #f '("java.nio.file.attribute.FileTime") "java.util.zip.ZipEntry")
+(register-method-sig! "java.util.zip.ZipEntry" "setLastModifiedTime" #f '("java.nio.file.attribute.FileTime") "java.util.zip.ZipEntry")
+(register-method-sig! "java.util.zip.ZipEntry" "setMethod" #f '("int") #f)
+(register-method-sig! "java.util.zip.ZipEntry" "setSize" #f '("long") #f)
+(register-method-sig! "java.util.zip.ZipEntry" "setTime" #f '("long") #f)
+(register-method-sig! "java.util.zip.ZipEntry" "setTimeLocal" #f '("java.time.LocalDateTime") #f)
+(register-method-sig! "java.util.zip.ZipEntry" "toString" #f '() "java.lang.String")
+(register-method-sig! "java.util.zip.ZipFile" "close" #f '() #f)
+(register-method-sig! "java.util.zip.ZipFile" "entries" #f '() "java.util.Enumeration")
+(register-method-sig! "java.util.zip.ZipFile" "getComment" #f '() "java.lang.String")
+(register-method-sig! "java.util.zip.ZipFile" "getEntry" #f '("java.lang.String") "java.util.zip.ZipEntry")
+(register-method-sig! "java.util.zip.ZipFile" "getInputStream" #f '("java.util.zip.ZipEntry") "java.io.InputStream")
+(register-method-sig! "java.util.zip.ZipFile" "getName" #f '() "java.lang.String")
+(register-method-sig! "java.util.zip.ZipFile" "size" #f '() #f)
+(register-method-sig! "java.util.zip.ZipFile" "stream" #f '() "java.util.stream.Stream")
+(register-method-sig! "java.util.zip.ZipInputStream" "available" #f '() #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "close" #f '() #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "closeEntry" #f '() #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "getNextEntry" #f '() "java.util.zip.ZipEntry")
+(register-method-sig! "java.util.zip.ZipInputStream" "mark" #f '("int") #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "markSupported" #f '() #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "read" #f '() #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "read" #f '("[B") #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "read" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "readAllBytes" #f '() "[B")
+(register-method-sig! "java.util.zip.ZipInputStream" "readNBytes" #f '("int") "[B")
+(register-method-sig! "java.util.zip.ZipInputStream" "readNBytes" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "reset" #f '() #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "skip" #f '("long") #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "skipNBytes" #f '("long") #f)
+(register-method-sig! "java.util.zip.ZipInputStream" "transferTo" #f '("java.io.OutputStream") #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "close" #f '() #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "closeEntry" #f '() #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "finish" #f '() #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "flush" #f '() #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "putNextEntry" #f '("java.util.zip.ZipEntry") #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "setComment" #f '("java.lang.String") #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "setLevel" #f '("int") #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "setMethod" #f '("int") #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "write" #f '("int") #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "write" #f '("[B") #f)
+(register-method-sig! "java.util.zip.ZipOutputStream" "write" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.io.InputStream" "available" #f '() #f)
+(register-method-sig! "java.io.InputStream" "close" #f '() #f)
+(register-method-sig! "java.io.InputStream" "mark" #f '("int") #f)
+(register-method-sig! "java.io.InputStream" "markSupported" #f '() #f)
+(register-method-sig! "java.io.InputStream" "nullInputStream" #t '() "java.io.InputStream")
+(register-method-sig! "java.io.InputStream" "read" #f '() #f)
+(register-method-sig! "java.io.InputStream" "read" #f '("[B") #f)
+(register-method-sig! "java.io.InputStream" "read" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.io.InputStream" "readAllBytes" #f '() "[B")
+(register-method-sig! "java.io.InputStream" "readNBytes" #f '("int") "[B")
+(register-method-sig! "java.io.InputStream" "readNBytes" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.io.InputStream" "reset" #f '() #f)
+(register-method-sig! "java.io.InputStream" "skip" #f '("long") #f)
+(register-method-sig! "java.io.InputStream" "skipNBytes" #f '("long") #f)
+(register-method-sig! "java.io.InputStream" "transferTo" #f '("java.io.OutputStream") #f)
+(register-method-sig! "java.io.FilterInputStream" "available" #f '() #f)
+(register-method-sig! "java.io.FilterInputStream" "close" #f '() #f)
+(register-method-sig! "java.io.FilterInputStream" "mark" #f '("int") #f)
+(register-method-sig! "java.io.FilterInputStream" "markSupported" #f '() #f)
+(register-method-sig! "java.io.FilterInputStream" "read" #f '() #f)
+(register-method-sig! "java.io.FilterInputStream" "read" #f '("[B") #f)
+(register-method-sig! "java.io.FilterInputStream" "read" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.io.FilterInputStream" "readAllBytes" #f '() "[B")
+(register-method-sig! "java.io.FilterInputStream" "readNBytes" #f '("int") "[B")
+(register-method-sig! "java.io.FilterInputStream" "readNBytes" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.io.FilterInputStream" "reset" #f '() #f)
+(register-method-sig! "java.io.FilterInputStream" "skip" #f '("long") #f)
+(register-method-sig! "java.io.FilterInputStream" "skipNBytes" #f '("long") #f)
+(register-method-sig! "java.io.FilterInputStream" "transferTo" #f '("java.io.OutputStream") #f)
+(register-method-sig! "java.io.OutputStream" "close" #f '() #f)
+(register-method-sig! "java.io.OutputStream" "flush" #f '() #f)
+(register-method-sig! "java.io.OutputStream" "nullOutputStream" #t '() "java.io.OutputStream")
+(register-method-sig! "java.io.OutputStream" "write" #f '("[B") #f)
+(register-method-sig! "java.io.OutputStream" "write" #f '("int") #f)
+(register-method-sig! "java.io.OutputStream" "write" #f '("[B" "int" "int") #f)
+(register-method-sig! "java.io.FilterOutputStream" "close" #f '() #f)
+(register-method-sig! "java.io.FilterOutputStream" "flush" #f '() #f)
+(register-method-sig! "java.io.FilterOutputStream" "write" #f '("[B") #f)
+(register-method-sig! "java.io.FilterOutputStream" "write" #f '("int") #f)
+(register-method-sig! "java.io.FilterOutputStream" "write" #f '("[B" "int" "int") #f)
+;; the boot's registrations are done (register-method-sig!)
+(set! method-sigs-frozen? #t)

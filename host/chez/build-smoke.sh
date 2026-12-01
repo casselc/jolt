@@ -1,9 +1,16 @@
 #!/bin/sh
+
 # build smoke: `jolt build` compiles a multi-namespace app (macro + cross-ns +
 # clojure.string) into a standalone binary, which then runs with no jolt source
 # or Chez install on the path — args reach -main, output matches.
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
+
+# The app's emitted Scheme is several files since the build compiles (and
+# caches) one unit per namespace: flat.ss is the prologue, app-N.ss each
+# namespace, app-post.ss the launcher. A check about what the app emitted reads
+# all of them — one over flat.ss alone passes an absence check vacuously.
+appsrc() { cat "$1/flat.ss" "$1"/app-[0-9]*.ss "$1/app-post.ss" 2>/dev/null; }
 
 # JOLT_BIN overrides the jolt under test. The gate targets point it at the
 # freshly built target/release/jolt: a `jolt build` costs ~2.5s through the
@@ -37,36 +44,7 @@ export JOLT_CHEZ_CSV="$csv"
 
 app="$root/test/chez/build-app"
 out="$(mktemp -d)/app-bin"
-cache_writer_pid=
-cache_barrier=
-cache_writer_at_barrier=
-cleanup() {
-  # Never strand the deterministic cache writer if an assertion below fails.
-  # A writer known to be at our test barrier can be released normally. If it
-  # failed to reach that barrier, terminate it; in both cases bound the wait so
-  # the smoke's own timeout cannot turn into an unbounded EXIT-trap wait.
-  if [ -n "$cache_writer_pid" ]; then
-    if [ -n "$cache_writer_at_barrier" ] && [ -n "$cache_barrier" ]; then
-      : > "$cache_barrier.go"
-    else
-      kill "$cache_writer_pid" 2>/dev/null || true
-    fi
-    cleanup_i=0
-    while kill -0 "$cache_writer_pid" 2>/dev/null && [ "$cleanup_i" -lt 100 ]; do
-      cleanup_i=$((cleanup_i + 1))
-      sleep 0.05
-    done
-    if kill -0 "$cache_writer_pid" 2>/dev/null; then
-      kill -KILL "$cache_writer_pid" 2>/dev/null || true
-      # Do not wait on a process that ignored the bounded graceful interval;
-      # shell exit will reap it without extending this cleanup deadline.
-    else
-      wait "$cache_writer_pid" 2>/dev/null || true
-    fi
-  fi
-  rm -rf "$(dirname "$out")"
-}
-trap cleanup EXIT
+trap 'rm -rf "$(dirname "$out")"' EXIT
 trap 'exit 1' HUP INT TERM
 
 echo "build smoke: compiling app.core -> $out"
@@ -75,6 +53,31 @@ if ! JOLT_PWD="$app" "$jolt" build -m app.core -o "$out" >/dev/null 2>&1; then
   exit 1
 fi
 [ -x "$out" ] || { echo "  FAIL: no executable produced"; exit 1; }
+
+# Parallel compile workers: a built jolt compiles the app's units in copies of
+# itself, spawned directly (no /bin/sh), each logging into the build dir. A
+# worker that never starts is invisible otherwise, since the parent compiles
+# whatever a child did not produce, so the workers' own closing lines are the
+# evidence. Cache off so every unit is a miss; source mode has no binary to
+# spawn and compiles in process.
+# Built twice into the same output: the build dir persists across builds, and
+# each worker's log holds that build's run only.
+if [ "$jolt" != "bin/jolt" ]; then
+  wout="$(dirname "$out")/app-workers"
+  for pass in 1 2; do
+    if ! JOLT_PWD="$app" JOLT_BUILD_CACHE=0 JOLT_BUILD_JOBS=2 "$jolt" build -m app.core -o "$wout" >/dev/null 2>&1; then
+      echo "  FAIL: jolt build with two workers exited non-zero (build $pass)"; exit 1
+    fi
+    nw="$(cat "$wout.build"/jobs-*.edn.log 2>/dev/null | grep -c '^jolt-build-worker: [0-9]* units$' || true)"
+    if [ "$nw" -ne 2 ]; then
+      echo "  FAIL: want 2 compile workers to report, got $nw (build $pass):"
+      ls "$wout.build" | grep jobs- ; cat "$wout.build"/jobs-*.log 2>/dev/null | head -10
+      exit 1
+    fi
+  done
+  [ "$(cd / && "$wout" alpha bb ccc 2>&1 | tail -1)" = "$(cd / && "$out" alpha bb ccc 2>&1 | tail -1)" ] \
+    || { echo "  FAIL: the worker-compiled binary runs differently"; exit 1; }
+fi
 
 # Run from a neutral cwd with args. The first line is an embedded resource
 # (deps.edn :jolt/build :embed), proving io/resource resolves from the binary with
@@ -127,21 +130,87 @@ done
 # throughput lever the perf audit identified) AND run wp-infer — both were opt-in
 # (--direct-link / --opt) before. $out is still the plain release build here.
 
+# A build runs no ns form, but what the form declares about the namespace still
+# reads back, attr-map value evaluated.
+nsmeta_got="$(cd / && "$out" --nsmeta 2>&1 | head -1)"
+nsmeta_want='{:tagged true, :doc "util doc", :owner 2}'
+if [ "$nsmeta_got" != "$nsmeta_want" ]; then
+  echo "  FAIL: namespace metadata in a built binary"
+  echo "--- want ---"; echo "$nsmeta_want"
+  echo "--- got ----"; echo "$nsmeta_got"
+  exit 1
+fi
+
+# And a build refuses the ns a load would refuse, though it never runs one.
+badapp="$(dirname "$out")/badns"
+mkdir -p "$badapp/src"
+echo '{:paths ["src"]}' > "$badapp/deps.edn"
+cat > "$badapp/src/badns.clj" <<'BADNS'
+(ns badns "split " doc " string")
+(defn -main [& _] (println "built"))
+BADNS
+if badout="$(JOLT_PWD="$badapp" "$jolt" build -m badns -o "$badapp/bin" 2>&1)"; then
+  echo "  FAIL: jolt build accepted a malformed ns"
+  exit 1
+fi
+case "$badout" in
+  *"not a reference clause, got: doc"*) ;;
+  *) echo "  FAIL: a malformed ns failed the build with the wrong report:"; echo "$badout"; exit 1 ;;
+esac
+
+# The success-type check in a build: a call that can never succeed fails it,
+# located at the call; a likely mistake that could still be meant builds and
+# prints its warning once, on every build (the emit walk reports it, so an AOT-
+# cached load phase can't hide it).
+tcapp="$(dirname "$out")/tcapp"
+mkdir -p "$tcapp/src/tc"
+echo '{:paths ["src"]}' > "$tcapp/deps.edn"
+cat > "$tcapp/src/tc/core.clj" <<'TCERR'
+(ns tc.core)
+(defn helper [x] (if (keyword? x) (count x) 0))
+(defn -main [& _] (println (helper 1)))
+TCERR
+if tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" 2>&1)"; then
+  echo "  FAIL: jolt build accepted a call that can never succeed"; exit 1
+fi
+case "$tcout" in
+  *"analyze/type-error"*"always throws"*"core.clj:2:35"*) ;;
+  *) echo "  FAIL: a provably-wrong call failed the build with the wrong report:"; echo "$tcout"; exit 1 ;;
+esac
+cat > "$tcapp/src/tc/core.clj" <<'TCWARN'
+(ns tc.core)
+(defn hinted [^String s] (+ s 1))
+(defn -main [& _] (println "built"))
+TCWARN
+for tcpass in 1 2; do
+  if ! tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" 2>&1)"; then
+    echo "  FAIL: a warning-only app did not build (build $tcpass)"; echo "$tcout"; exit 1
+  fi
+  tcn="$(printf '%s\n' "$tcout" | grep -c 'core.clj:2:26: warning: `+` requires a number, but argument 1 (`s`) is hinted as a string')"
+  if [ "$tcn" != 1 ]; then
+    echo "  FAIL: build $tcpass printed the hint warning $tcn times, not once"; echo "$tcout"; exit 1
+  fi
+done
+if [ "$("$tcapp/bin")" != built ]; then
+  echo "  FAIL: the warning-only app's binary"; exit 1
+fi
+rm -rf "$tcapp"
+
 # The cross-ns app.core -> app.util/shout reference is direct-linked in the plain
 # release build, not var-routed.
 #
-# Asserted on the BINDING, not on a (jv$app.util$shout ...) call form. Release
+# Asserted on the BINDING, not on a (jv$app.util/shout ...) call form. Release
 # inlines now (jolt-mbcm.6), and shout is small enough to be spliced into its
 # caller, so there is no call left to find -- the old assertion failed on a build
 # that had done MORE than it asked for. The binding is emitted for every
 # direct-linked def whether or not any particular call to it survives, and it is
 # absent entirely under --no-direct-link, so it still discriminates.
-if ! grep -q 'define jv\$app.util\$shout' "$out.build/flat.ss"; then
+if ! appsrc "$out.build" | grep -q 'define jv\$app.util/shout'; then
   echo "  FAIL: release build did not direct-link the app->app call"; exit 1
 fi
 # ...and nothing reads it through its var, which is the thing direct-linking is
 # for. This holds whether the call was spliced or left as a jv$ application.
-if grep -q '(jolt-var "app.util" "shout")\|(var-deref "app.util" "shout")' "$out.build/flat.ss"; then
+if appsrc "$out.build" | grep -q '(jolt-var "app.util" "shout")\|(var-deref "app.util" "shout")'; then
   echo "  FAIL: release build still var-routed the app->app call"; exit 1
 fi
 
@@ -152,8 +221,8 @@ fi
 if ! JOLT_PWD="$app" JOLT_NO_WP_INFER=1 "$jolt" build -m app.core -o "$out.noop" >/dev/null 2>&1; then
   echo "  FAIL: JOLT_NO_WP_INFER build exited non-zero"; exit 1
 fi
-default_fl=$(grep -c '#3%fl' "$out.build/flat.ss" || true)
-noop_fl=$(grep -c '#3%fl' "$out.noop.build/flat.ss" || true)
+default_fl=$(appsrc "$out.build" | grep -c '#3%fl' || true)
+noop_fl=$(appsrc "$out.noop.build" | grep -c '#3%fl' || true)
 if [ "$default_fl" -le "$noop_fl" ]; then
   echo "  FAIL: wp-infer added no fl-ops to the release build (default=$default_fl noop=$noop_fl)"; exit 1
 fi
@@ -163,13 +232,13 @@ fi
 # no fixpoint needed), so flat.ss carries the inline native and NO
 # record-method-dispatch "startsWith" anywhere. Runtime shape is asserted below
 # via --strd; this is the emit-level proof.
-if ! grep -q 'str-starts-with?' "$out.build/flat.ss"; then
+if ! appsrc "$out.build" | grep -q 'str-starts-with?'; then
   echo "  FAIL: str-target .startsWith did not lower to the string native"; exit 1
 fi
-if grep -q 'record-method-dispatch.*startsWith' "$out.build/flat.ss"; then
+if appsrc "$out.build" | grep -q 'record-method-dispatch.*startsWith'; then
   echo "  FAIL: str-target .startsWith still routes through record-method-dispatch"; exit 1
 fi
-if ! grep -q 'str-starts-with?' "$out.noop.build/flat.ss"; then
+if ! appsrc "$out.noop.build" | grep -q 'str-starts-with?'; then
   echo "  FAIL: str-target lowering depended on the wp fixpoint (str-ret table is per-form)"; exit 1
 fi
 
@@ -181,10 +250,10 @@ fi
 # sym elsewhere) don't false-positive; the positive one matches kwsym's exact
 # emission (the bare (jolt-symbol (keyword-t-ns …)) shape also appears in the
 # runtime section, so it alone would not prove the stamp fired).
-if ! grep -qF '(jolt-symbol (keyword-t-ns k) (keyword-t-name k))' "$out.build/flat.ss"; then
+if ! appsrc "$out.build" | grep -qF '(jolt-symbol (keyword-t-ns k) (keyword-t-name k))'; then
   echo "  FAIL: kw-target .sym did not lower to the inline keyword arm"; exit 1
 fi
-if grep -qE 'record-method-dispatch [^ ()]+"sym"' "$out.build/flat.ss"; then
+if appsrc "$out.build" | grep -qE 'record-method-dispatch [^ ()]+"sym"'; then
   echo "  FAIL: kw-target .sym still routes through record-method-dispatch"; exit 1
 fi
 
@@ -194,13 +263,13 @@ fi
 # that local and route no "append"/"toString" on it through the jhost method table.
 # The negative grep anchors the method name right after the target so unrelated
 # record-method-dispatch lines elsewhere in the closure cannot false-positive.
-if ! grep -qF '(sb-append! sb (render-piece' "$out.build/flat.ss"; then
+if ! appsrc "$out.build" | grep -qF '(sb-append! sb (sb-piece'; then
   echo "  FAIL: sb-target .append did not lower to the inline sb-append!"; exit 1
 fi
-if ! grep -qF '(sb-str sb)' "$out.build/flat.ss"; then
+if ! appsrc "$out.build" | grep -qF '(sb-str sb)'; then
   echo "  FAIL: sb-target .toString did not lower to the inline sb-str"; exit 1
 fi
-if grep -qE 'record-method-dispatch [^ ()]+"append"' "$out.build/flat.ss"; then
+if appsrc "$out.build" | grep -qE 'record-method-dispatch [^ ()]+"append"'; then
   echo "  FAIL: sb-target .append still routes through record-method-dispatch"; exit 1
 fi
 
@@ -212,10 +281,10 @@ fi
 # classes are referenced nowhere, so that provider must stay out. The greps
 # target ns EMISSION (set-chez-ns!), not bare strings — the runtime section of
 # flat.ss always mentions both providers in its autoload tables.
-if ! grep -q 'set-chez-ns! "jolt\.time"' "$out.build/flat.ss"; then
+if ! appsrc "$out.build" | grep -q 'set-chez-ns! "jolt\.time"'; then
   echo "  FAIL: a jolt.time class ref did not pull the provider ns into flat.ss"; exit 1
 fi
-if grep -q 'set-chez-ns! "jolt\.crypto"' "$out.build/flat.ss"; then
+if appsrc "$out.build" | grep -q 'set-chez-ns! "jolt\.crypto"'; then
   echo "  FAIL: unreferenced lib provider jolt.crypto leaked into flat.ss"; exit 1
 fi
 
@@ -248,13 +317,13 @@ check_fnid() {  # check_fnid <binary> <label>
 if ! JOLT_PWD="$app" "$jolt" build -m app.core -o "$out.nodl" --no-direct-link >/dev/null 2>&1; then
   echo "  FAIL: jolt build --no-direct-link exited non-zero"; exit 1
 fi
-if grep -q 'define jv\$app.util\$shout' "$out.nodl.build/flat.ss"; then
+if appsrc "$out.nodl.build" | grep -q 'define jv\$app.util/shout'; then
   echo "  FAIL: --no-direct-link still direct-linked the app->app call"; exit 1
 fi
 check_fnid "$out.nodl" "the --no-direct-link build"
 # and it IS var-routed there -- without this the check above would pass on a
 # build that emitted no reference to shout at all.
-if ! grep -q '(jolt-var "app.util" "shout")\|(var-deref "app.util" "shout")' "$out.nodl.build/flat.ss"; then
+if ! appsrc "$out.nodl.build" | grep -q '(jolt-var "app.util" "shout")\|(var-deref "app.util" "shout")'; then
   echo "  FAIL: --no-direct-link did not var-route the app->app call"; exit 1
 fi
 # An OPEN-WORLD build maps its frames too. emit-def-cached only emits a source
@@ -278,6 +347,29 @@ if ! printf '%s' "$got_rd" | grep -q '^redef: :patched$'    || ! printf '%s' "$g
   echo "  FAIL: ^:redef/:dynamic opt-out — want 'redef: :patched' and 'dyn: :bound' lines"
   echo "--- got ----"; echo "$got_rd"; exit 1
 fi
+
+# jolt#1009: a PLAIN def (no ^:redef/^:dynamic) is direct-linked, and a root write
+# must reach the jv$ binding a compiled value READ goes to — or the var cell and
+# the binding split and never rejoin. The first three lines print the compiled
+# read and the var-cell read of the SAME var; before the fix the left half stayed
+# nil/:original in a built binary while the right half moved, and only in a built
+# binary. fn-direct pins the other half of the closed world, unchanged: an
+# inlined direct CALL keeps the body it was compiled with, and ^:redef opts out.
+got_vr="$(cd / && "$out" --varroot 2>&1)"
+# grep per line, not one equality: -main prints its unconditional output around
+# these, exactly as the --redef check above works around.
+for line in 'same-ns: :set / :set' \
+            'cross-ns: :set / :set' \
+            'fn-value: :patched / :patched' \
+            'fn-direct: :original' \
+            'with-redefs: :bound' \
+            'after-redefs: :set'; do
+  if ! printf '%s\n' "$got_vr" | grep -qxF "$line"; then
+    echo "  FAIL: alter-var-root/with-redefs of a plain def — want '$line'"
+    echo "--- got ----"; echo "$got_vr"
+    exit 1
+  fi
+done
 
 check_fnid "$out" "the direct-linked release build"
 
@@ -307,20 +399,24 @@ hm_off="$(JOLT_MAX_HEAP=off heap_max)"
 if [ "$hm_off" != "9223372036854775807" ]; then
   echo "  FAIL: JOLT_MAX_HEAP=off gave $hm_off, want Long/MAX_VALUE"; exit 1
 fi
-# and exceeding one is an error the program can catch, not a SIGKILL. 256m, not
-# something smaller: a built binary's own baseline live heap is ~83MB here, and a
-# ceiling under that cannot be satisfied at all (checked separately below).
+# and exceeding one is an error the program can catch, not a SIGKILL.
 hm_oom="$(cd / && JOLT_MAX_HEAP=256m "$out" --heap-oom 2>&1 | sed -n 's/^heap-oom: //p')"
 if [ "$hm_oom" != ":caught-oom" ]; then
   echo "  FAIL: exceeding a 256m ceiling gave '$hm_oom', want :caught-oom"; exit 1
 fi
-# a ceiling below the runtime's own live heap is rejected AS a bad setting, named
-# as such, rather than failing somewhere inside namespace initialization
-hm_low="$(cd / && JOLT_MAX_HEAP=16m "$out" --heap 2>&1 | head -2)"
+# a ceiling too small to use is rejected AS a bad setting, named as such, rather
+# than failing somewhere inside namespace initialization. The ceiling leaves out
+# the boot image, so what a built program holds at startup is next to nothing;
+# the floor is the JVM's instead: 2m starts, 1m is "Too small maximum heap".
+hm_low="$(cd / && JOLT_MAX_HEAP=1m "$out" --heap 2>&1 | head -2)"
 case "$hm_low" in
-  *"smaller than the runtime's own live heap"*) : ;;
-  *) echo "  FAIL: a 16m ceiling should be refused with a clear message, got: $hm_low"; exit 1 ;;
+  *"JOLT_MAX_HEAP is too small"*) : ;;
+  *) echo "  FAIL: a 1m ceiling should be refused with a clear message, got: $hm_low"; exit 1 ;;
 esac
+hm_two="$(JOLT_MAX_HEAP=2m heap_max)"
+if [ "$hm_two" != "2097152" ]; then
+  echo "  FAIL: a 2m ceiling, the JVM's floor, gave $hm_two, want 2097152"; exit 1
+fi
 
 # A NAMED inner fn inside a spliced callee (jolt-pzos). Two claims:
 #  - the alpha-rename the splicer applies for hygiene (step-boom -> step-boom__ilN)
@@ -342,6 +438,20 @@ n_inner="$(printf '%s\n' "$got_if" | grep -c 'app\.util/inner-boom')"
 if [ "$n_inner" != "1" ]; then
   echo "  FAIL: inner-fn trace names app.util/inner-boom $n_inner times, want 1"
   echo "--- got ----"; echo "$got_if"; exit 1
+fi
+# ...and the same trace with the build directory gone. A frame's line comes from
+# the markers in the unit file it was compiled from; read off the disk, a binary
+# whose .build dir was cleaned (or that was copied elsewhere) fell back to defn
+# lines and lost every spliced frame, and so did one built from cached units,
+# which name the directory of the build that first compiled them. The build bakes
+# each unit's table into the unit (build.ss bld-append-marker-table!).
+mv "$out.build" "$out.build-away"
+got_if_nodir="$(cd / && "$out" --innerfn 2>&1)"
+mv "$out.build-away" "$out.build"
+if [ "$got_if_nodir" != "$got_if" ]; then
+  echo "  FAIL: the trace changed once the build directory was gone"
+  echo "--- with it ----"; echo "$got_if"
+  echo "--- without ----"; echo "$got_if_nodir"; exit 1
 fi
 
 # --tree-shake must not cost the trace its inlined frames. A callee whose every
@@ -382,6 +492,302 @@ for line in 'dd-apply: second' 'dd-call:  second' 'dd-late:  second'; do
   fi
 done
 
+# A symbol compiled BEFORE a same-ns redefinition must resolve to the
+# clojure.core var in the built binary, exactly as under `jolt run` (the
+# in-order load) and on the JVM. The emit walk re-analyzes app source against
+# the fully-loaded process — where app.util/get already exists — and resolving
+# that ns-local redef made (fwd-get m "K") call the http helper on a map
+# backwards: (assoc "K" :url m ...) — "class java.lang.String cannot be cast to
+# class clojure.lang.Associative" in the compiled binary, fine under `jolt run`
+# (kmet's proxy code is this exact shape; jolt-lang/jolt#451). fwd-first pins
+# the same for a second core fn, and fwd-late pins the complementary half: a
+# caller AFTER the redefs must get the ns-local fns in BOTH modes.
+# Those redefs replace core refers, so `jolt run` also prints the JVM's "already
+# refers to" warnings while it compiles them; the built binary compiled them at
+# build time and does not repeat them (jolt-xfhjz). The `jolt run` side of each
+# binary-vs-run comparison drops those lines.
+strip_refer_warnings() { grep -v '^WARNING: .* already refers to: '; }
+got_fwd="$(cd / && "$out" --fwdref 2>&1)"
+want_fwd="$(cd "$app" && JOLT_PWD="$app" "$joltabs" run -m app.core --fwdref 2>&1 | strip_refer_warnings)"
+if [ "$got_fwd" != "$want_fwd" ]; then
+  echo "  FAIL: forward-reference resolution diverges between the binary and jolt run"
+  echo "--- binary ----"; echo "$got_fwd"
+  echo "--- jolt run --"; echo "$want_fwd"; exit 1
+fi
+for line in 'fwd-get:   41' 'fwd-first: 7' 'fwd-late:  [{K 5, :url K, :method :get} {:req K, :seen-first true}]'; do
+  if ! printf '%s' "$got_fwd" | grep -qF "$line"; then
+    echo "  FAIL: forward-ref — want '$line'"
+    echo "--- got ----"; echo "$got_fwd"; exit 1
+  fi
+done
+
+# A runtime require of a namespace the image already loaded must be a no-op.
+# App namespaces are pre-registered (intern-ns!) at boot but were never
+# ldr-mark-loaded!'d, so the loader's dedup missed and re-read the embedded
+# source, re-evaluating the namespace in place — the #451 reload window again,
+# from the runtime side, outside the emit walk that fix gated. A re-evaluated
+# fwd-get links the now-visible ns-local `get`, so the binary threw
+# String→Associative where `jolt run` was fine (reported against kmet: its
+# extension loader requires host namespaces at startup). --rerequire pins both
+# the stamp identity and that call against the in-order run.
+got_rr="$(cd / && "$out" --rerequire 2>&1)"
+want_rr="$(cd "$app" && JOLT_PWD="$app" "$joltabs" run -m app.core --rerequire 2>&1 | strip_refer_warnings)"
+if [ "$got_rr" != "$want_rr" ]; then
+  echo "  FAIL: a runtime require of an image namespace re-evaluates it"
+  echo "--- binary ----"; echo "$got_rr"
+  echo "--- jolt run --"; echo "$want_rr"; exit 1
+fi
+if ! printf '%s' "$got_rr" | grep -qF 're-require same-stamp: true'; then
+  echo "  FAIL: --rerequire re-evaluated app.embedded in the built binary"
+  echo "--- got ----"; echo "$got_rr"; exit 1
+fi
+
+# A runtime require of clojure.core.async in a binary that never included its
+# overlay: the boot's channel primitives make the namespace exist, so the loader
+# used to mark that partial namespace loaded and return, leaving alts!!, mult,
+# pipeline… missing until some caller died on "No such var" (#1628). It must
+# fail at the require and name the fix; `jolt run`, with the source roots, loads
+# the whole namespace.
+got_ar="$(cd / && "$out" --async-require 2>&1)"
+if ! printf '%s' "$got_ar" | grep -qF 'async-require threw:' \
+   || ! printf '%s' "$got_ar" | grep -qF -- '--include clojure.core.async'; then
+  echo "  FAIL: a runtime require of an un-included clojure.core.async should name --include"
+  echo "--- got ----"; echo "$got_ar"; exit 1
+fi
+got_ar_run="$(cd "$app" && JOLT_PWD="$app" "$joltabs" run -m app.core --async-require 2>&1)"
+if ! printf '%s' "$got_ar_run" | grep -qF 'async-require alts!!: true'; then
+  echo "  FAIL: jolt run should load the whole clojure.core.async on a runtime require"
+  echo "--- got ----"; echo "$got_ar_run"; exit 1
+fi
+
+# ...and the same with a WARM AOT cache, which is how a user meets this: the
+# cache is on by default in a built jolt, and the report that opened this said
+# "jolt run works fine once aot kicks in". A cached namespace loads from its
+# compiled artifact, and those defs run outside the reader walk that stamps the
+# def ordinals — so pass 1 would hand the emit walk an unstamped program, every
+# var would read as visible from form 0, and the binary would resolve the
+# ns-local redefinition again. The build's pass 1 DOES load from the cache (a
+# rebuild used to recompile every namespace from source just to load it, #1059),
+# so what keeps the stamps is the artifact replaying the ones its source load made
+# (loader.ss aot-replay-def-ordinals!); nothing else in this gate builds an app
+# whose cache a run has already warmed, so without this case that replay could
+# be removed and every check above would still pass.
+# Its own cache dir (under the temp dir the trap removes) so the gate neither
+# reads nor writes the user's ~/.jolt cache.
+fwd_cache="$(dirname "$out")/aot-cache"
+warm_out="$(dirname "$out")/app-warm"
+# JOLT_AOT_ASYNC=0: the check below reads the artifact as soon as the run exits,
+# and a built jolt otherwise hands the compile to a worker that may still be at it.
+(cd "$app" && JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$fwd_cache" \
+   "$joltabs" run -m app.core --fwdref >/dev/null 2>&1)
+# ...and the run has to have actually cached something, or this case proves
+# nothing while still passing — the failure mode a warm-cache gate is most
+# likely to rot into.
+if ! ls "$fwd_cache"/*/*/app.util-*.so >/dev/null 2>&1; then
+  echo "  FAIL: the warm-cache case is vacuous — no AOT artifact for app.util under $fwd_cache"
+  exit 1
+fi
+if ! JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$fwd_cache" \
+     "$jolt" build -m app.core -o "$warm_out" >/dev/null 2>&1; then
+  echo "  FAIL: jolt build over a warm AOT cache exited non-zero"
+  exit 1
+fi
+got_warm="$(cd / && "$warm_out" --fwdref 2>&1)"
+if [ "$got_warm" != "$want_fwd" ]; then
+  echo "  FAIL: a build over a warm AOT cache resolves forward references differently"
+  echo "--- warm binary ----"; echo "$got_warm"
+  echo "--- jolt run -------"; echo "$want_fwd"; exit 1
+fi
+
+echo "build smoke: a loaded file is part of the binary"
+# (load "x") with a literal path, at top level or as (:load "x") in the ns form,
+# compiles into the namespace, so the binary needs neither the file nor the compiler.
+nsl_app="$(dirname "$out")/nsl-app"
+mkdir -p "$nsl_app/src/nsl/more"
+printf '{:paths ["src"]}\n' > "$nsl_app/deps.edn"
+cat > "$nsl_app/src/nsl/core.clj" <<'NSL_EOF'
+(ns nsl.core "doc" (:load "core_extra") (:load "clause_uses") (:load "clause_later"))
+(load "core_top" "more/nested")
+(declare sib-declared)
+(load "sib_zero" "sib_uses" "sib_later")
+;; defined after the loads: code in the loaded files still means core's
+(defn second [_] :shadow)
+(defn -main [& _]
+  (println "helper:" (extra-helper 4) (:doc (meta (find-ns 'nsl.core))))
+  (println "top:" (top-helper) (uses-core-second [1 2]) (later-in-extra))
+  (println "nested:" (nested-helper) (str/upper-case "required by a loaded file") (second [1 2]))
+  (println "siblings:" (sib-uses-first [1 2]) (sib-uses-both) (sib-uses-declared) (first [1 2]) (sib-both))
+  (println "clauses:" (clause-uses-last [1 2]) (last [1 2])))
+NSL_EOF
+# Files named by one load form share the outer file's form ordinal, so what tells
+# them apart is their order: a later sibling's def is not visible to an earlier one,
+# while an earlier sibling's, or one the outer file declared first, stays visible.
+cat > "$nsl_app/src/nsl/sib_zero.clj" <<'NSL_EOF'
+(in-ns 'nsl.core)
+(defn sib-both [] :zero)
+NSL_EOF
+cat > "$nsl_app/src/nsl/sib_uses.clj" <<'NSL_EOF'
+(in-ns 'nsl.core)
+(defn sib-uses-first [c] (first c))
+(defn sib-uses-both [] (sib-both))
+(defn sib-uses-declared [] (sib-declared))
+NSL_EOF
+cat > "$nsl_app/src/nsl/sib_later.clj" <<'NSL_EOF'
+(in-ns 'nsl.core)
+(defn first [_] :shadow-first)
+(defn sib-both [] :later)
+(defn sib-declared [] :declared)
+NSL_EOF
+cat > "$nsl_app/src/nsl/clause_uses.clj" <<'NSL_EOF'
+(in-ns 'nsl.core)
+(defn clause-uses-last [c] (last c))
+NSL_EOF
+cat > "$nsl_app/src/nsl/clause_later.clj" <<'NSL_EOF'
+(in-ns 'nsl.core)
+(defn last [_] :shadow-last)
+NSL_EOF
+cat > "$nsl_app/src/nsl/core_extra.clj" <<'NSL_EOF'
+(in-ns 'nsl.core)
+(defn extra-helper [n] (* n 10))
+(defn later-in-extra [] (extra-helper 5))
+NSL_EOF
+cat > "$nsl_app/src/nsl/core_top.clj" <<'NSL_EOF'
+(in-ns 'nsl.core)
+(require '[clojure.string :as str])
+(defn top-helper [] (extra-helper 1))
+(defn uses-core-second [c] (second c))
+NSL_EOF
+cat > "$nsl_app/src/nsl/more/nested.clj" <<'NSL_EOF'
+(in-ns 'nsl.core)
+(load "/nsl/more/deep")
+(defn nested-helper [] (deep-helper))
+NSL_EOF
+cat > "$nsl_app/src/nsl/more/deep.clj" <<'NSL_EOF'
+(in-ns 'nsl.core)
+(defn deep-helper [] :deep)
+NSL_EOF
+nsl_want='helper: 40 doc
+top: 10 2 50
+nested: :deep REQUIRED BY A LOADED FILE :shadow
+siblings: 1 :later :declared :shadow-first :later
+clauses: 2 :shadow-last'
+if ! nsl_build="$(JOLT_PWD="$nsl_app" "$jolt" build -m nsl.core -o "$nsl_app/bin" 2>&1)"; then
+  echo "  FAIL: an app with loaded files did not build:"; echo "$nsl_build"; exit 1
+fi
+nsl_run="$(cd "$nsl_app" && JOLT_PWD="$nsl_app" "$joltabs" run -m nsl.core 2>&1 | strip_refer_warnings)"
+if [ "$nsl_run" != "$nsl_want" ]; then
+  echo "  FAIL: loaded files under jolt run:"; echo "$nsl_run"; exit 1
+fi
+mv "$nsl_app/src" "$nsl_app/src.away"
+nsl_got="$(cd / && "$nsl_app/bin" 2>&1)"
+mv "$nsl_app/src.away" "$nsl_app/src"
+if [ "$nsl_got" != "$nsl_want" ]; then
+  echo "  FAIL: loaded files in a binary with the source gone:"; echo "$nsl_got"; exit 1
+fi
+case "$nsl_build" in
+  *"dropping compiler image"*) ;;
+  *) echo "  FAIL: a literal (load) kept the compiler in the binary:"; echo "$nsl_build"; exit 1 ;;
+esac
+# A file that switches namespace can't compile into this one, so it stays a runtime
+# load, and the build says so.
+nsr_app="$(dirname "$out")/nsr-app"
+mkdir -p "$nsr_app/src/nsr"
+printf '{:paths ["src"]}\n' > "$nsr_app/deps.edn"
+cat > "$nsr_app/src/nsr/core.clj" <<'NSR_EOF'
+(ns nsr.core (:require [nsr.sub.core]))
+(load "other")
+(defn -main [& _] (println "other:" ((resolve 'nsr.elsewhere/f))))
+NSR_EOF
+cat > "$nsr_app/src/nsr/other.clj" <<'NSR_EOF'
+(ns nsr.elsewhere)
+(defn f [] :elsewhere)
+NSR_EOF
+mkdir -p "$nsr_app/src/nsr/sub"
+printf '(ns nsr.sub.core)\n(load "other")\n' > "$nsr_app/src/nsr/sub/core.clj"
+printf '(ns nsr.sub.elsewhere)\n' > "$nsr_app/src/nsr/sub/other.clj"
+if ! nsr_build="$(JOLT_PWD="$nsr_app" "$jolt" build -m nsr.core -o "$nsr_app/bin" 2>&1)"; then
+  echo "  FAIL: an app loading a file in another namespace did not build:"; echo "$nsr_build"; exit 1
+fi
+case "$nsr_build" in
+  *'nsr.core, (load "other") stays a runtime load'*'nsr.sub.core, (load "other") stays a runtime load'*) ;;
+  *'nsr.sub.core, (load "other") stays a runtime load'*'nsr.core, (load "other") stays a runtime load'*) ;;
+  *) echo "  FAIL: no note per namespace about the runtime load:"; echo "$nsr_build"; exit 1 ;;
+esac
+nsr_got="$(cd "$nsr_app" && JOLT_PWD="$nsr_app" "$nsr_app/bin" 2>&1)"
+if [ "$nsr_got" != "other: :elsewhere" ]; then
+  echo "  FAIL: a runtime load in a binary: $nsr_got"; exit 1
+fi
+
+# The same in-order rule across a (load) INSIDE a namespace — the multi-file
+# namespace shape (clojure.core's own (load "core_deftype"), a library split
+# over foo.clj + foo_impl.clj). The loaded file's defs land in the enclosing
+# namespace at the ordinal of the form that loaded it, so a reference ABOVE the
+# (load) still belongs to clojure.core and one below gets the ns-local name.
+# When pass 1 stamped the loaded file's defs under the loaded file alone, the
+# enclosing file's own forward references were ungated: this app built the same
+# ClassCastException shape as #451 while `jolt run` was fine. Its own fixture —
+# the shared build-app is built ~30 times here, and a top-level (load) changes
+# what every one of those emits.
+echo "build smoke: forward reference across a (load) in the same namespace"
+mfn_app="$(mktemp -d)/mfn-app"
+mkdir -p "$mfn_app/src/mf"
+printf '{:paths ["src"]}\n' > "$mfn_app/deps.edn"
+cat > "$mfn_app/src/mf/util.clj" <<'MFN_EOF'
+(ns mf.util)
+
+;; compiled BEFORE the (load) below, whose file redefines `second`
+(defn fwd-second [coll] (second coll))
+
+(load "util_extra")
+
+;; ...and after it: the ns-local redefinition and the loaded helper both win
+(defn after-load [req] [(second req) (extra-helper 4)])
+MFN_EOF
+cat > "$mfn_app/src/mf/util_extra.clj" <<'MFN_EOF'
+(in-ns 'mf.util)
+
+(defn extra-helper [n] (* n 10))
+(defn second [req] (assoc req :seen-second true))
+MFN_EOF
+cat > "$mfn_app/src/mf/core.clj" <<'MFN_EOF'
+(ns mf.core (:require [mf.util :as u]))
+(defn -main [& _]
+  (println "mfn-second:" (u/fwd-second [7 8]))
+  (println "mfn-after: " (u/after-load {:req "K"})))
+MFN_EOF
+mfn_out="$(dirname "$out")/mfn-bin"
+# twice over one private AOT cache: the second build's pass 1 loads mf.util from
+# the artifact the first one cached, so its outer-frame stamps (the loaded file's
+# defs, stamped against mf.util at the (load) form) come from the replay
+mfn_cache="$(dirname "$out")/mfn-aot-cache"
+for mfn_i in 1 2; do
+  if ! JOLT_PWD="$mfn_app" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$mfn_cache" \
+       "$jolt" build -m mf.core -o "$mfn_out.$mfn_i" >/dev/null 2>&1; then
+    echo "  FAIL: multi-file-namespace app build $mfn_i exited non-zero"; exit 1
+  fi
+done
+if ! ls "$mfn_cache"/*/*/mf.util-*.so >/dev/null 2>&1; then
+  echo "  FAIL: the warm (load) case is vacuous — no AOT artifact for mf.util under $mfn_cache"
+  exit 1
+fi
+# the same program under jolt run is the reference
+want_mfn="$(cd "$mfn_app" && JOLT_PWD="$mfn_app" "$joltabs" run -m mf.core 2>&1 | strip_refer_warnings)"
+for mfn_i in 1 2; do
+  got_mfn="$(cd / && "$mfn_out.$mfn_i" 2>&1)"
+  if [ "$got_mfn" != "$want_mfn" ]; then
+    echo "  FAIL: a (load)ed redefinition resolves differently in binary $mfn_i and under jolt run"
+    echo "--- binary ----"; echo "$got_mfn"
+    echo "--- jolt run --"; echo "$want_mfn"; exit 1
+  fi
+  for line in 'mfn-second: 8' 'mfn-after:  [{:req K, :seen-second true} 40]'; do
+    if ! printf '%s' "$got_mfn" | grep -qF "$line"; then
+      echo "  FAIL: (load)ed redefinition (build $mfn_i) — want '$line'"
+      echo "--- got ----"; echo "$got_mfn"; exit 1
+    fi
+  done
+done
+rm -rf "$(dirname "$mfn_app")"
+
 # A closure returned by a SPLICED callee must still travel in a state image, and
 # the built binary must agree with `jolt run` about it. Only a built binary
 # splices, and the splicer used to drop the fn's source registration -- so the
@@ -401,7 +807,7 @@ done
 # Compared against `jolt run` because the bug is a DIVERGENCE between the two,
 # then against the literal so the two cannot agree on a shared failure.
 got_dt="$(cd / && "$out" --dtlookup 2>&1)"
-want_dt="$(cd "$app" && JOLT_PWD="$app" "$joltabs" run -m app.core --dtlookup 2>&1)"
+want_dt="$(cd "$app" && JOLT_PWD="$app" "$joltabs" run -m app.core --dtlookup 2>&1 | strip_refer_warnings)"
 if [ "$got_dt" != "$want_dt" ]; then
   echo "  FAIL: a deftype's declared valAt does not answer the same as under jolt run"
   echo "--- binary ----"; echo "$got_dt"
@@ -416,7 +822,7 @@ done
 
 fasl="$(dirname "$out")/closure.fasl"
 got_cl="$(cd / && "$out" --closure "$fasl" 2>&1)"
-want_cl="$(cd "$app" && JOLT_PWD="$app" "$joltabs" run -m app.core --closure "$fasl" 2>&1)"
+want_cl="$(cd "$app" && JOLT_PWD="$app" "$joltabs" run -m app.core --closure "$fasl" 2>&1 | strip_refer_warnings)"
 if [ "$got_cl" != "$want_cl" ]; then
   echo "  FAIL: a spliced callee's closure does not travel the same as under jolt run"
   echo "--- binary ----"; echo "$got_cl"
@@ -473,6 +879,26 @@ got_rl="$(cd / && "$out" --resloader 2>&1)"
 if ! printf '%s' "$got_rl" | grep -q '^resloader: true true 1 true true$'; then
   echo "  FAIL: ClassLoader resource surface — want 'resloader: true true 1 true true'"
   echo "--- got ----"; echo "$got_rl"; exit 1
+fi
+
+# A loader root over the binary's EMBEDDED resources: a root spelled
+# "embed:<prefix>" resolves namespaces and resources straight out of the heap,
+# with nothing on disk — what a shipped app uses to run a plugin or extension
+# bundle it carries. Its own app: nothing in the project's closure requires the
+# fixture namespaces, so a jolt.loader context is the only way they exist in the
+# binary, and the run is from / so a filesystem answer cannot pass it by
+# accident. Only a built binary has an embedded store to resolve against, which
+# is why the check lives here.
+echo "build smoke: embedded loader root (namespace + resource from the heap)"
+elapp="$root/test/chez/embedloader-app"
+elout="$(dirname "$out")/embedloader-bin"
+if ! JOLT_PWD="$elapp" "$jolt" build -m app.core -o "$elout" >/dev/null 2>&1; then
+  echo "  FAIL: jolt build of the embedded-root app exited non-zero"; exit 1
+fi
+got_el="$(cd / && "$elout" --embedloader 2>&1)"
+if ! printf '%s' "$got_el" | grep -q '^embedloader: true true true true true true true true true$'; then
+  echo "  FAIL: embedded loader root — want 'embedloader: true true true true true true true true true'"
+  echo "--- got ----"; echo "$got_el"; exit 1
 fi
 
 # With no -o and JOLT_PWD unset -- the built jolt started in the project -- the
@@ -557,12 +983,12 @@ if [ "$got_dl" != "$want" ]; then
   echo "--- got ----"; echo "$got_dl"
   exit 1
 fi
-if ! grep -q 'define jv\$app.util\$shout' "$out.build/flat.ss"; then
+if ! appsrc "$out.build" | grep -q 'define jv\$app.util/shout'; then
   echo "  FAIL: --direct-link did not emit a direct app->app call"; exit 1
 fi
 # A direct-link build registers fn sources, so an uncaught throw prints a Clojure
 # stack trace mapping each native frame back to ns/name (file:line).
-if ! grep -q 'jolt-register-source!' "$out.build/flat.ss"; then
+if ! appsrc "$out.build" | grep -q 'jolt-register-source!'; then
   echo "  FAIL: --direct-link did not emit source registrations"; exit 1
 fi
 boom_err="$(cd / && "$out" --boom 2>&1 >/dev/null)"
@@ -596,14 +1022,35 @@ fi
 # pure?/total? treated it as discardable and elim-let-structs dropped the whole
 # map binding — the release binary printed 1 instead of throwing.
 inline_throw_app="$root/test/chez/inline-throw-app"
-inline_throw_out="$(dirname "$out")/inline-throw-bin"
-if ! JOLT_PWD="$inline_throw_app" "$jolt" build -m app.core -o "$inline_throw_out" --opt --direct-link >/dev/null 2>&1; then
-  echo "  FAIL: inline-throw --opt --direct-link build exited non-zero"; exit 1
-fi
-inline_throw_got="$(cd "$inline_throw_app" && "$inline_throw_out" 2>&1)"
 inline_throw_want="$(printf 'THROW OK\nTHROW2 OK')"
-if [ "$inline_throw_got" != "$inline_throw_want" ]; then
-  echo "  FAIL: pure-fn fold discarded a throwing op — got \`$inline_throw_got\`, want \`$inline_throw_want\`"; exit 1
+for mode in --opt --dev; do
+  inline_throw_out="$(dirname "$out")/inline-throw-bin${mode}"
+  if ! JOLT_PWD="$inline_throw_app" "$jolt" build -m app.core -o "$inline_throw_out" "$mode" >/dev/null 2>&1; then
+    echo "  FAIL: inline-throw $mode build exited non-zero"; exit 1
+  fi
+  inline_throw_got="$(cd "$inline_throw_app" && "$inline_throw_out" 2>&1)"
+  if [ "$inline_throw_got" != "$inline_throw_want" ]; then
+    echo "  FAIL: inline-throw $mode produced $inline_throw_got, expected $inline_throw_want"; exit 1
+  fi
+done
+
+# scalar-replace moves a dropped record binding's field args to each field
+# read. Moved into a fn literal they left the literal's captures naming the
+# dropped local, so the image maker the site calls hit an unbound variable (the
+# ray tracer's "variable vertical is not bound"); moved under a let/loop/fn/catch
+# binder that rebinds a local they read, they computed the wrong value (12 and
+# 5 for 3 and 6). A field value that allocates, moved to two reads (or one read
+# in a loop body), made a new object per read where the binding held one.
+# Every build gets the pass, so the default build is the one checked.
+scalar_capture_app="$root/test/chez/scalar-capture-app"
+scalar_capture_out="$(dirname "$out")/scalar-capture-bin"
+if ! JOLT_PWD="$scalar_capture_app" "$jolt" build -m app.core -o "$scalar_capture_out" >/dev/null 2>&1; then
+  echo "  FAIL: scalar-capture build exited non-zero"; exit 1
+fi
+scalar_capture_got="$(cd "$scalar_capture_app" && "$scalar_capture_out" 2>&1)"
+scalar_capture_want="$(printf '16\n3\n6\n[3 3]\n3\n[true true 2 2]\ntrue')"
+if [ "$scalar_capture_got" != "$scalar_capture_want" ]; then
+  echo "  FAIL: scalar-replace moved field args out of scope — got \`$scalar_capture_got\`, want \`$scalar_capture_want\`"; exit 1
 fi
 
 # Under --opt inference proves a nil-bound local is :nil, so nil? folds true and
@@ -618,6 +1065,82 @@ nil_fold_got="$(cd "$nil_fold_app" && "$nil_fold_out" 2>&1)"
 nil_fold_want="$(printf ':a\n:n')"
 if [ "$nil_fold_got" != "$nil_fold_want" ]; then
   echo "  FAIL: nil?/some? fold inverted — got \`$nil_fold_got\`, want \`$nil_fold_want\`"; exit 1
+fi
+
+# A ^String/^Keyword hint is a contract for interop, not a proof of the value.
+# Inference trusted it as one, so under --opt a hinted parameter folded string?
+# true and nil? false, carried the "proof" into the unhinted helper it called,
+# and lowered count/str to the string natives: ring-codec's form-encode* (whose
+# ^String encoding is a Charset) called Charset/forName on a Charset, and this
+# app printed [:named :utf-8] / true / false and crashed in string-length. The
+# hint still drives interop, directly and through a let.
+hint_proof_app="$root/test/chez/hint-proof-app"
+hint_proof_out="$(dirname "$out")/hint-proof-bin"
+if ! JOLT_PWD="$hint_proof_app" "$jolt" build -m app.core -o "$hint_proof_out" --opt >/dev/null 2>&1; then
+  echo "  FAIL: hint-proof --opt build exited non-zero"; exit 1
+fi
+hint_proof_got="$(cd "$hint_proof_app" && "$hint_proof_out" 2>&1)"
+hint_proof_want="$(printf ':utf-8\n:utf-8\nfalse\ntrue\nfalse\n3\n12\ntrue\nAB\n3')"
+if [ "$hint_proof_got" != "$hint_proof_want" ]; then
+  echo "  FAIL: a type hint taken as proof of the value — got \`$hint_proof_got\`, want \`$hint_proof_want\`"; exit 1
+fi
+
+# A ^Record hint on a parameter is the same kind of declaration: (:x p),
+# record? and nil? look at the value whatever the hint says. Inference seeded the
+# param with the record type, so (:x p) read a fixed slot with no check and a
+# map, nil or another record crashed the binary ($record-oops ... not of type
+# jrec2). The hinted body now runs under a type test on the parameter, and only
+# its proven branch reads slots directly.
+rec_hint_app="$root/test/chez/rec-hint-app"
+rec_hint_out="$(dirname "$out")/rec-hint-bin"
+if ! JOLT_PWD="$rec_hint_app" "$jolt" build -m app.core -o "$rec_hint_out" --opt >/dev/null 2>&1; then
+  echo "  FAIL: rec-hint --opt build exited non-zero"; exit 1
+fi
+rec_hint_got="$(cd "$rec_hint_app" && "$rec_hint_out" 2>&1)"
+rec_hint_want="$(printf '1\nnil\nnil\n9\nfalse\ntrue\n25\n[:a 2.0]\n:fn\n:sp\n[:m 2.0 4]\n[7 :w :z]\n[7 4.0 nil]\n[7 4.0 6]\n7 25.0')"
+if [ "$rec_hint_got" != "$rec_hint_want" ]; then
+  echo "  FAIL: a ^Record hint taken as proof of the value — got \`$rec_hint_got\`, want \`$rec_hint_want\`"; exit 1
+fi
+
+# A body the inline pass splices into its callers keeps what the fn it came
+# from does: one object per literal site (a quoted form, a regex, a constant
+# collection), a ^long return that truncates rather than raises, a lazy-seq
+# thunk whose captures read nil on a rerun, and an ArityException for a
+# wrong-arity direct call. The expected lines are the JVM's.
+splice_app="$root/test/chez/splice-semantics-app"
+splice_out="$(dirname "$out")/splice-semantics-bin"
+if ! JOLT_PWD="$splice_app" "$jolt" build -m app.core -o "$splice_out" --opt >/dev/null 2>&1; then
+  echo "  FAIL: splice-semantics --opt build exited non-zero"; exit 1
+fi
+splice_got="$(cd "$splice_app" && "$splice_out" 2>&1)"
+splice_want="$(printf 'true true true true true true\n[0 5 -9223372036854775808 0]\n[9223372036854775807 -9223372036854775808 0 9223372036854775807 3]\n[0 0 3]\n[boom2 (:locals-cleared) true]\nWrong number of args (1) passed to: app.core/f2')"
+if [ "$splice_got" != "$splice_want" ]; then
+  echo "  FAIL: a spliced body diverged from its fn — got \`$splice_got\`, want \`$splice_want\`"; exit 1
+fi
+
+# The accumulator of a reduce closure is the init only on the FIRST call; after
+# that it is whatever the closure returned. Inference seeded it from the init
+# alone, so under --opt a nil init proved acc :nil (nil?/some? folded to constants)
+# and a string init proved acc :str (string? folded true, count lowered to
+# string-length): a release build printed 7 / [3] and crashed on (string-length 3).
+# The seed is now the fixpoint of init joined with the closure's return. The app
+# also pins the rest of the class end to end in a built binary — a 0.0 init whose
+# closure returns a long (was coerced to 2.0), the accumulator handed to a defn
+# (whole-program param joins), a nested reduce, the loop/recur analogue — and that
+# a 0.0 init whose closure returns a flonum still unboxes (fl+ in flat.ss). The
+# per-form emission rows live in host/chez/run-accfix.ss (make accfix).
+reduce_acc_app="$root/test/chez/reduce-acc-app"
+reduce_acc_out="$(dirname "$out")/reduce-acc-bin"
+if ! JOLT_PWD="$reduce_acc_app" "$jolt" build -m app.core -o "$reduce_acc_out" --opt >/dev/null 2>&1; then
+  echo "  FAIL: reduce-acc --opt build exited non-zero"; exit 1
+fi
+reduce_acc_got="$(cd "$reduce_acc_app" && "$reduce_acc_out" 2>&1)"
+reduce_acc_want="$(printf '1\n[1 2 3]\n8\n14.0\n2\n1\n1\n1')"
+if [ "$reduce_acc_got" != "$reduce_acc_want" ]; then
+  echo "  FAIL: reduce accumulator typed from its init alone — got \`$reduce_acc_got\`, want \`$reduce_acc_want\`"; exit 1
+fi
+if ! appsrc "$reduce_acc_out.build" | grep -q '#3%fl+'; then
+  echo "  FAIL: a 0.0-seeded reduce closure returning a flonum lost its fl+"; exit 1
 fi
 
 # Only a proven-NON-NIL receiver may devirtualize. A devirt site resolves the impl
@@ -733,15 +1256,52 @@ if [ "$got_do" != "$(printf '1\nalive')" ]; then
   echo "  FAIL: --tree-shake defonce binary output mismatch"
   echo "--- got ----"; echo "$got_do"; exit 1
 fi
-if grep -q '"app.core" "dead"' "$doout.build/flat.ss"; then
+if appsrc "$doout.build" | grep -q '"app.core" "dead"'; then
   echo "  FAIL: --tree-shake did not drop the unreferenced def app.core/dead"; exit 1
 fi
 [ -f "$doout.build/runtime.ss" ] || { echo "  FAIL: --tree-shake did not emit the shaken core as its own runtime unit"; exit 1; }
-if grep -q 'def-var! "clojure.core" "group-by"' "$doout.build/runtime.ss"; then
+if grep -Eq 'def-var[a-z!-]*! "clojure.core" "group-by"' "$doout.build/runtime.ss"; then
   echo "  FAIL: --tree-shake kept an unreachable clojure.core fn (group-by)"; exit 1
 fi
 if grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$doout.build/runtime.ss"; then
   echo "  FAIL: --tree-shake kept the compiler image in a no-eval app"; exit 1
+fi
+# A shaken app that KEEPS the compiler without bailing — it writes an image
+# (jolt.image/dump! needs the fasl writer and the backend's munge-name) or
+# evaluates Scheme text (jolt.scheme/eval-string) but never restores or evals
+# jolt code — must still boot. The compiler image is direct-linked against the
+# whole clojure.core, so it can only be inlined over an UNSHAKEN core: such a
+# build prunes the app half and keeps the prelude whole, saying why. It once
+# shook the core anyway and died at boot on jolt.op-registry's `keep`.
+ckapp="$(dirname "$out")/compilekeep"
+mkdir -p "$ckapp/src/ck"
+printf '{:paths ["src"]}\n' > "$ckapp/deps.edn"
+printf '(ns ck.main (:require [jolt.image :as img] [jolt.scheme :as scm]))\n(defn dead [] (group-by odd? [1 2 3]))\n(defn -main [& _]\n  (img/dump! "%s" {:answer 42})\n  (println "scheme:" (scm/eval-string "(+ 40 2)")))\n' "$ckapp/out.img" > "$ckapp/src/ck/main.clj"
+ckout="$(dirname "$out")/compilekeep-bin"
+if ! JOLT_PWD="$ckapp" "$jolt" build -m ck.main -o "$ckout" --tree-shake >"$ckout.log" 2>&1; then
+  echo "  FAIL: jolt build --tree-shake of the image-writing app exited non-zero"; cat "$ckout.log"; exit 1
+fi
+if grep -q 'tree-shake skipped' "$ckout.log"; then
+  echo "  FAIL: an image-writing app has no bail reference and must not skip the shake"; cat "$ckout.log"; exit 1
+fi
+if ! grep -q 'core kept whole' "$ckout.log"; then
+  echo "  FAIL: a shaken build that keeps the compiler must say the core stays whole"; cat "$ckout.log"; exit 1
+fi
+got_ck="$(cd / && "$ckout" 2>&1)"; rc_ck=$?
+if [ "$rc_ck" != "0" ] || [ "$got_ck" != "scheme: 42" ]; then
+  echo "  FAIL: the shaken image-writing binary — want 'scheme: 42' rc 0, got rc $rc_ck:"
+  echo "$got_ck"; exit 1
+fi
+# ...and the image it wrote is a real one: the unshaken jolt reads it back.
+got_img="$(JOLT_PWD="$ckapp" "$jolt" -e "(require 'jolt.image) (println (:answer (jolt.image/read-image \"$ckapp/out.img\")))" 2>&1)"
+if [ "$got_img" != "42" ]; then
+  echo "  FAIL: the image the shaken binary wrote does not read back — got: $got_img"; exit 1
+fi
+if appsrc "$ckout.build" | grep -q '"ck.main" "dead"'; then
+  echo "  FAIL: the compiler-keeping shake did not prune the app half (ck.main/dead)"; exit 1
+fi
+if ! grep -Eq 'def-var[a-z!-]*! "clojure.core" "group-by"' "$ckout.build/runtime.ss"; then
+  echo "  FAIL: the compiler-keeping shake pruned the core the compiler image is linked against"; exit 1
 fi
 # A registered data reader that returns a CODE form must be compiled into the
 # binary (the emit path applies it too, not just the interpreted loader): the
@@ -867,6 +1427,42 @@ fi
 got_um_bin="$(cd / && "$umout" 2>&1 | tail -1)"
 if [ "$got_um_bin" != "$umwant" ]; then
   echo "  FAIL: top-level (set! *unchecked-math* …) in a built binary — want \`$umwant\`, got \`$got_um_bin\`"; exit 1
+fi
+
+# Negative constants past the fixnum range are bignums, and a built binary's
+# units are vfasl images. Stock Chez's vfasl writer stored a negative bignum's
+# two's-complement bits as its magnitude, so -2^60-1 printed as
+# -17293822569102704639N (chez-patches/0012). -2^63 is in the list because it
+# is the one value that survived by coincidence. `run -m` never vfasls, so it is
+# the same app's control.
+nbapp="$root/test/chez/negative-bignum-app"
+nbwant="-1152921504606846977 -9223372036854775808 -9223372036854775807 -7046029254386353131 -18446744073709551621N -18446744073709551621/2 -6832837858993532755"
+nbout="$(dirname "$out")/negative-bignum-bin"
+if ! JOLT_PWD="$nbapp" "$jolt" build -m nbapp.main -o "$nbout" >/dev/null 2>&1; then
+  echo "  FAIL: jolt build of the negative-bignum app exited non-zero"; exit 1
+fi
+got_nb_bin="$(cd / && "$nbout" 2>&1 | tail -1)"
+if [ "$got_nb_bin" != "$nbwant" ]; then
+  echo "  FAIL: negative bignum constants in a built binary — want \`$nbwant\`, got \`$got_nb_bin\`"; exit 1
+fi
+
+# -main is user code after the load, so both the CLI's `run -m` and a built
+# binary's launcher run it under clojure.main's compiler-flag frame: a set! in
+# -main is legal and reads back. Before the fix both threw "Can't
+# change/establish root binding".
+efapp="$root/test/chez/entry-flags-app"
+efwant="ENTRY-FLAGS true false"
+got_ef_src="$(cd "$efapp" && JOLT_PWD="$efapp" "$joltabs" run -m eflags.main 2>&1 | tail -1)"
+if [ "$got_ef_src" != "$efwant" ]; then
+  echo "  FAIL: (set! *warn-on-reflection* …) in -main from source — want \`$efwant\`, got \`$got_ef_src\`"; exit 1
+fi
+efout="$(dirname "$out")/entry-flags-bin"
+if ! JOLT_PWD="$efapp" "$jolt" build -m eflags.main -o "$efout" >/dev/null 2>&1; then
+  echo "  FAIL: jolt build of an entry-flags app exited non-zero"; exit 1
+fi
+got_ef_bin="$(cd / && "$efout" 2>&1 | tail -1)"
+if [ "$got_ef_bin" != "$efwant" ]; then
+  echo "  FAIL: (set! *warn-on-reflection* …) in -main in a built binary — want \`$efwant\`, got \`$got_ef_bin\`"; exit 1
 fi
 
 # A built binary must have the vendored babashka.fs (via jolt.fs) available and
@@ -1016,6 +1612,50 @@ got_ord="$(cd / && "$ord_out" 2>&1)"
 rm -rf "$(dirname "$ord_app")"
 if [ "$got_ord" != "ord: 42" ]; then
   echo "  FAIL: install-owned dep emitted after its caller — want 'ord: 42', got \`$got_ord\`"; exit 1
+fi
+
+# A provider the CLASS scan pulls in — never reached by the entry's own requires —
+# whose install namespace calls, at load time, into a namespace the entry DID
+# load. jolt.time is that shape once a project depends on the git library: the
+# formatter half arrives from the dep root and registers its types with
+# jolt.time.impl, which the embedded stdlib half already served when the entry's
+# def touched LocalDateTime. Ordering the never-loaded set by the static graph
+# alone put the caller first, and the binary died before -main with "Attempting
+# to call unbound fn: #'jolt.time.impl/register-type!" (#944). Offline stand-in:
+# a :local/root provider declaring com.example.Split, split the same way — the
+# entry requires impl, only -main names the class, so only the scan sees install.
+echo "build smoke: class-scan provider ordered after the dependency the entry loaded"
+psp_app="$(mktemp -d)/psp-app"
+mkdir -p "$psp_app/src/psp" "$psp_app/lib/src/provsplit"
+cat > "$psp_app/deps.edn" <<'PSP_EOF'
+{:paths ["src"] :deps {local/provsplit {:local/root "lib"}}}
+PSP_EOF
+cat > "$psp_app/lib/deps.edn" <<'PSP_EOF'
+{:paths ["src"] :jolt/provides {provsplit.install ["com.example.Split"]}}
+PSP_EOF
+cat > "$psp_app/lib/src/provsplit/impl.clj" <<'PSP_EOF'
+(ns provsplit.impl)
+(def registry (atom {}))
+(defn register! [k v] (swap! registry assoc k v) nil)
+PSP_EOF
+cat > "$psp_app/lib/src/provsplit/install.clj" <<'PSP_EOF'
+(ns provsplit.install (:require [provsplit.impl :as impl]))
+(impl/register! :split 42)
+(__register-class-statics! "com.example.Split"
+                           {"answer" (fn [] (get @impl/registry :split))})
+PSP_EOF
+cat > "$psp_app/src/psp/core.clj" <<'PSP_EOF'
+(ns psp.core (:require [provsplit.impl :as impl]))
+(defn -main [& _] (println "split:" (com.example.Split/answer)))
+PSP_EOF
+psp_out="$(dirname "$out")/psp-bin"
+if ! JOLT_PWD="$psp_app" "$jolt" build -m psp.core -o "$psp_out" >"$psp_out.log" 2>&1; then
+  echo "  FAIL: split-provider app build exited non-zero"; tail -5 "$psp_out.log"; exit 1
+fi
+got_psp="$(cd / && "$psp_out" 2>&1)"
+rm -rf "$(dirname "$psp_app")"
+if [ "$got_psp" != "split: 42" ]; then
+  echo "  FAIL: class-scan provider emitted before the dependency the entry loaded — want 'split: 42', got \`$got_psp\`"; exit 1
 fi
 
 # A live VALUE a macro put in its expansion has to reach the BINARY. jolt rebuilds
@@ -1230,6 +1870,52 @@ if [ -x "$(dirname "$out")/stray-bin" ]; then
   echo "  FAIL: build produced a binary from a file it could not read"; exit 1
 fi
 
+# (char x) is a :coerce node with no numeric kind (the analyzer's cast table).
+# The types pass, which only a BUILD runs, once answered such a node with its
+# operand's type: (number? (char 97)) folded to true, a char param got a
+# ^double seed from its callers and threw on the first fixnum, and a record
+# field holding a char took the unsafe fl+ (invalid memory reference). jolt run
+# never showed it. The four shapes below are the ones that broke.
+echo "build smoke: a char cast is typed as a char by the build's inference"
+chcast="$(dirname "$out")/chcast"; mkdir -p "$chcast/src/app"
+printf '{}\n' > "$chcast/deps.edn"
+{ echo '(ns app.core)'
+  echo '(defrecord P [c])'
+  echo '(defn f1 [x] (let [c (char x)] [(number? c) (char? c)]))'
+  echo '(defn f2 [^double d] (let [c (char d)] [(number? c) (char? c)]))'
+  echo '(defn kind [x n] (if (pos? n) (kind x (dec n)) (if (char? x) :char :other)))'
+  echo '(defn sumc [p q n] (if (pos? n) (sumc p q (dec n)) (+ (:c p) (:c q))))'
+  echo '(defn -main [& _]'
+  echo '  (println (f1 97) (f2 97.0) (kind (char 97.0) 3)'
+  echo '           (try (sumc (->P (char 99.0)) (->P (char 100.0)) 3) (catch ClassCastException _ :cce))))'
+} > "$chcast/src/app/core.clj"
+JOLT_PWD="$chcast" "$joltabs" build -m app.core -o "$(dirname "$out")/chcast-bin" > /dev/null 2>&1 || { echo "  FAIL: the char-cast app did not build"; exit 1; }
+chcast_out="$(cd /tmp && "$(dirname "$out")/chcast-bin" 2>&1 || true)"
+if [ "$chcast_out" != "[false true] [false true] :char :cce" ]; then
+  echo "  FAIL: a built (char x) is not typed as a char"
+  echo "--- expected ---"; echo "[false true] [false true] :char :cce"
+  echo "--- got ---"; echo "$chcast_out"; exit 1
+fi
+
+# A build types a hintless param :double when every caller passes a double, and
+# that fact is worth the fast path, but the JVM still boxes such a param: outside
+# the window the cast answers as a boxed one, as `jolt run` of the same code does.
+echo "build smoke: a param seeded :double keeps the boxed cast's answers"
+seedcast="$(dirname "$out")/seedcast"; mkdir -p "$seedcast/src/app"
+printf '{}\n' > "$seedcast/deps.edn"
+{ echo '(ns app.core)'
+  echo '(defn nb [x n] (if (pos? n) (nb x (dec n)) (byte x)))'
+  echo '(defn nc [x n] (if (pos? n) (nc x (dec n)) (let [y x] (int (char y)))))'
+  echo '(defn -main [& _] (println (nb 127.9 3) (nb (/ 0.0 0.0) 3) (nc (/ 0.0 0.0) 3)))'
+} > "$seedcast/src/app/core.clj"
+JOLT_PWD="$seedcast" "$joltabs" build -m app.core -o "$(dirname "$out")/seedcast-bin" > /dev/null 2>&1 || { echo "  FAIL: the seeded-cast app did not build"; exit 1; }
+seedcast_out="$(cd /tmp && "$(dirname "$out")/seedcast-bin" 2>&1 || true)"
+if [ "$seedcast_out" != "127 0 0" ]; then
+  echo "  FAIL: a seeded param's cast answered as a primitive one"
+  echo "--- expected ---"; echo "127 0 0"
+  echo "--- got ---"; echo "$seedcast_out"; exit 1
+fi
+
 # A set literal mixing an auto keyword with a plain one of the same alias text
 # must BUILD. ::o/x and :o/x are distinct, but the require scan reads in scan mode,
 # where an unresolved alias keeps its text, so both read as :o/x — and the
@@ -1256,7 +1942,7 @@ aaout="$(dirname "$out")/as-alias-bin"
 if ! JOLT_PWD="$root/test/chez/as-alias-app" "$joltabs" build -m app.core -o "$aaout" >/dev/null 2>&1; then
   echo "  FAIL: as-alias-app build exited non-zero"; exit 1
 fi
-if grep -q 'set-chez-ns! "app.other"' "$aaout.build/flat.ss"; then
+if appsrc "$aaout.build" | grep -q 'set-chez-ns! "app.other"'; then
   echo "  FAIL: :as-alias pulled app.other into the binary"; exit 1
 fi
 got_aa="$(cd / && "$aaout" 2>&1)"
@@ -1281,7 +1967,7 @@ fi
 [ -f "$splitout.build/runtime.ss" ] || { echo "  FAIL: no runtime.ss — the split did not happen"; exit 1; }
 # clojure.core lives in the runtime half only; finding it in flat.ss means the app
 # half still carries the runtime and nothing was actually separated.
-if grep -q 'def-var! "clojure.core" "group-by"' "$splitout.build/flat.ss"; then
+if appsrc "$splitout.build" | grep -Eq 'def-var[a-z!-]*! "clojure.core" "group-by"'; then
   echo "  FAIL: runtime defs still in flat.ss after the split"; exit 1
 fi
 if [ "$(ls "$cachedir"/*.so 2>/dev/null | wc -l | tr -d ' ')" != "1" ]; then
@@ -1317,107 +2003,41 @@ if [ "$got_split" != "$want" ] || [ "$got_split2" != "$want" ] || [ "$got_nospli
   exit 1
 fi
 
-# --- atomic runtime-cache publication under two cold writers -----------------
-# Pause writer A after its private cache temp is complete but before publication.
-# Writer B must see the final name as absent, compile independently, and publish
-# a complete entry. Releasing A must leave one usable entry and no private temp.
-echo "build smoke: atomic runtime fasl cache publication"
-atomic_cache="$(dirname "$out")/rtcache-atomic"
-cache_barrier="$(dirname "$out")/rtcache-publish"
-atomic_a="$(dirname "$out")/atomic-a"
-atomic_b="$(dirname "$out")/atomic-b"
-atomic_warm="$(dirname "$out")/atomic-warm"
-atomic_a_log="$(dirname "$out")/atomic-a.log"
-atomic_b_log="$(dirname "$out")/atomic-b.log"
-atomic_warm_log="$(dirname "$out")/atomic-warm.log"
-
-JOLT_PWD="$app" JOLT_RUNTIME_CACHE_DIR="$atomic_cache" \
-  JOLT_TEST_RUNTIME_CACHE_PUBLISH_BARRIER="$cache_barrier" \
-  "$joltabs" build -m app.core -o "$atomic_a" --opt >"$atomic_a_log" 2>&1 &
-cache_writer_pid=$!
-
-i=0
-while [ ! -f "$cache_barrier.ready" ]; do
-  if ! kill -0 "$cache_writer_pid" 2>/dev/null; then
-    wait "$cache_writer_pid" || true
-    cache_writer_pid=
-    echo "  FAIL: first cold writer exited before the publication barrier"
-    sed -n '1,160p' "$atomic_a_log"
-    exit 1
-  fi
-  i=$((i + 1))
-  if [ "$i" -ge 600 ]; then
-    echo "  FAIL: timed out waiting for the first cold writer"
-    exit 1
-  fi
-  sleep 0.05
-done
-cache_writer_at_barrier=1
-
-for f in "$atomic_cache"/runtime-*.so; do
-  if [ -e "$f" ]; then
-    echo "  FAIL: final cache entry became visible before publication"
-    exit 1
+# --- app unit cache (#1059) -----------------------------------------------------
+# The app half compiles as one unit per namespace, cached on the unit's text. A
+# rebuild of unchanged source compiles nothing; an edit to one namespace
+# recompiles that namespace's unit and no other — which only holds if a unit's
+# text depends on its own namespace and not on how many names the namespaces
+# before it (or the build's own load phase) used. Each binary must still behave
+# exactly like the reference.
+echo "build smoke: app unit cache (rebuild compiles only what changed)"
+ucapp="$(dirname "$out")/unitcache-app"
+ucache="$(dirname "$out")/unitcache"
+rm -rf "$ucapp" "$ucache"
+cp -R "$app" "$ucapp"
+ucbuild() { # $1 = output; answers the profile's "compile app units (m/n compiled)" line
+  JOLT_PWD="$ucapp" JOLT_BUILD_CACHE_DIR="$ucache" JOLT_BUILD_PROFILE=1 "$joltabs" build -m app.core -o "$1" 2>"$1.prof" >/dev/null \
+    || { echo "  FAIL: unit-cache build $1 exited non-zero"; sed -n '1,20p' "$1.prof"; exit 1; }
+  sed -n 's/.*compile app units (\([0-9]*\)\/\([0-9]*\) compiled).*/\1 \2/p' "$1.prof"
+}
+uc1="$(ucbuild "$(dirname "$out")/uc-bin1")"
+uc2="$(ucbuild "$(dirname "$out")/uc-bin2")"
+[ -n "$uc1" ] || { echo "  FAIL: no 'compile app units' profile line"; exit 1; }
+if [ "${uc2%% *}" != "0" ]; then
+  echo "  FAIL: an unchanged rebuild compiled units ($uc2 — want 0 compiled)"; exit 1
+fi
+printf '\n(defn added-later [x] (str "later " x))\n' >> "$ucapp/src/app/util.clj"
+uc3="$(ucbuild "$(dirname "$out")/uc-bin3")"
+if [ "${uc3%% *}" != "1" ]; then
+  echo "  FAIL: editing one namespace recompiled ${uc3%% *} units (want 1; units: ${uc1#* })"; exit 1
+fi
+for b in uc-bin1 uc-bin2 uc-bin3; do
+  got_uc="$(cd / && "$(dirname "$out")/$b" alpha bb ccc 2>&1)"
+  if [ "$got_uc" != "$want" ]; then
+    echo "  FAIL: $b disagrees with the reference output"
+    echo "--- want ---"; echo "$want"; echo "--- got ---"; echo "$got_uc"; exit 1
   fi
 done
-
-if ! JOLT_PWD="$app" JOLT_RUNTIME_CACHE_DIR="$atomic_cache" \
-  "$joltabs" build -m app.core -o "$atomic_b" --opt >"$atomic_b_log" 2>&1; then
-  echo "  FAIL: second cold writer exited non-zero"
-  sed -n '1,160p' "$atomic_b_log"
-  exit 1
-fi
-
-: > "$cache_barrier.go"
-if ! wait "$cache_writer_pid"; then
-  cache_writer_pid=
-  echo "  FAIL: first cold writer exited non-zero after release"
-  sed -n '1,160p' "$atomic_a_log"
-  exit 1
-fi
-cache_writer_pid=
-cache_barrier=
-cache_writer_at_barrier=
-
-for f in "$atomic_cache"/*.tmp-*; do
-  if [ -e "$f" ]; then
-    echo "  FAIL: private cache publication temp was left behind: $f"
-    exit 1
-  fi
-done
-atomic_entries=0
-for f in "$atomic_cache"/runtime-*.so; do
-  if [ -e "$f" ]; then atomic_entries=$((atomic_entries + 1)); fi
-done
-if [ "$atomic_entries" != "1" ]; then
-  echo "  FAIL: concurrent cold writers did not leave exactly one cache entry"
-  ls -la "$atomic_cache"
-  exit 1
-fi
-
-if ! JOLT_PWD="$app" JOLT_RUNTIME_CACHE_DIR="$atomic_cache" JOLT_BUILD_PROFILE=1 \
-  "$joltabs" build -m app.core -o "$atomic_warm" --opt >"$atomic_warm_log" 2>&1; then
-  echo "  FAIL: warm build after concurrent publication exited non-zero"
-  sed -n '1,160p' "$atomic_warm_log"
-  exit 1
-fi
-if ! grep -q 'runtime fasl (cached)' "$atomic_warm_log"; then
-  echo "  FAIL: warm build did not reuse the concurrently published cache entry"
-  sed -n 's/^jolt build: \[profile\]/    /p' "$atomic_warm_log"
-  exit 1
-fi
-
-got_atomic_a="$(cd / && "$atomic_a" alpha bb ccc 2>&1)"
-got_atomic_b="$(cd / && "$atomic_b" alpha bb ccc 2>&1)"
-got_atomic_warm="$(cd / && "$atomic_warm" alpha bb ccc 2>&1)"
-if [ "$got_atomic_a" != "$want" ] || [ "$got_atomic_b" != "$want" ] || [ "$got_atomic_warm" != "$want" ]; then
-  echo "  FAIL: binaries from concurrent/warm cache paths disagree with the reference"
-  echo "--- want ---";        echo "$want"
-  echo "--- writer A ---";    echo "$got_atomic_a"
-  echo "--- writer B ---";    echo "$got_atomic_b"
-  echo "--- warm hit ---";    echo "$got_atomic_warm"
-  exit 1
-fi
 
 # --boot picks how the boot image is encoded (jolt-lang/jolt#886): `fast` (the
 # default) is vfasl+LZ4, `small` is vfasl+gzip, `plain` skips vfasl entirely.
@@ -1524,5 +2144,294 @@ verdict_case evaldef verdict.evaldef "VERDICT-EVALDEF ok" keep
 verdict_case varargs verdict.varargs "VERDICT-VARARGS ok" keep
 verdict_case sproc   verdict.sproc   "VERDICT-SPROC 42"   drop
 verdict_case seval   verdict.seval   "VERDICT-SEVAL 42"   keep
+# A require by a COMPUTED name loads source at run time, so the verdict must
+# keep the compiler; the binary runs from the project dir, where its source
+# root is, since the namespace it loads is deliberately not in the binary.
+vout="$(dirname "$out")/verdict-dynreq"
+if ! JOLT_PWD="$verdictapp" "$jolt" build -m verdict.dynreq -o "$vout" >"$vout.log" 2>&1; then
+  echo "  FAIL: verdict fixture dynreq did not build"; tail -5 "$vout.log"; exit 1
+fi
+if grep -q '^jolt build: dropping compiler image' "$vout.log"; then
+  echo "  FAIL: verdict fixture dynreq — a require by a computed name must keep the compiler"; exit 1
+fi
+vgot="$(cd "$verdictapp" && "$vout" 2>&1 | tail -1)"
+if [ "$vgot" != "VERDICT-DYNREQ true" ]; then
+  echo "  FAIL: verdict fixture dynreq — want 'VERDICT-DYNREQ true', got \`$vgot\`"; exit 1
+fi
 
-echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + atomic-runtime-cache + boot-modes + compiler-verdict)"
+# java.util.zip in a built app and in a tree-shaken one (#916). The zlib the
+# binary links must be reachable from both. Both builds drop the compiler; the
+# shaken one drops most of the remaining definitions too, and the host's zip
+# classes must survive that.
+echo "build smoke: gzip round trip (plain and --tree-shake)"
+gzapp="$(dirname "$out")/gzip-app"
+mkdir -p "$gzapp/src/gz"
+printf '{:paths ["src"]}\n' > "$gzapp/deps.edn"
+cat > "$gzapp/src/gz/main.clj" <<'EOF'
+(ns gz.main)
+(defn -main [& _]
+  (let [b (java.io.ByteArrayOutputStream.)]
+    (with-open [o (java.util.zip.GZIPOutputStream. b)]
+      (.write o (.getBytes (apply str (repeat 1000 "zip")) "UTF-8")))
+    (let [s (slurp (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. (.toByteArray b))))]
+      (println "GZIP" (count s) (< (.size b) 100)))))
+EOF
+# One mode: build, check the build did what the mode says, then run it. Without
+# the log check a --tree-shake that stopped shaking would pass here, because
+# both modes print the same line.
+gz_case() {
+  gzmode="$1"; shift
+  gzout="$(dirname "$out")/gzip-$gzmode"
+  if ! JOLT_PWD="$gzapp" "$jolt" build -m gz.main -o "$gzout" "$@" >"$gzout.log" 2>&1; then
+    echo "  FAIL: the gzip app ($gzmode) did not build"; tail -5 "$gzout.log"; return 1
+  fi
+  if [ "$gzmode" = shake ]; then
+    if ! grep -q 'tree-shake kept' "$gzout.log"; then
+      echo "  FAIL: the gzip app (shake) was not shaken"; tail -5 "$gzout.log"; return 1
+    fi
+  elif grep -q 'tree-shake kept' "$gzout.log"; then
+    echo "  FAIL: the gzip app (plain) was shaken"; return 1
+  fi
+  gzgot="$(cd / && "$gzout" 2>&1 | tail -1)"
+  if [ "$gzgot" != "GZIP 3000 true" ]; then
+    echo "  FAIL: the gzip app ($gzmode) — want 'GZIP 3000 true', got \`$gzgot\`"; return 1
+  fi
+}
+gz_case plain || exit 1
+gz_case shake --tree-shake || exit 1
+
+# --signable (#1064): force the cc-linked path for an ordinary same-machine
+# executable, so the result is a structurally complete image `codesign --verify
+# --strict` accepts rather than a boot appended past the end of a stub copy.
+#
+# The flag reaches build.ss through a POSITIONAL optional-arg slot (bld-opt-bool
+# opt 4, behind target/target-pack/boot-mode/allow-dynamic), so an opt inserted
+# ahead of it — or a reordering of jolt.host/build-binary's trailing args —
+# turns --signable into a silent no-op that still builds a perfectly good,
+# perfectly unsignable binary. Nothing else here would notice.
+#
+# The two paths name themselves: build-self-contained's verdict says
+# ", self-contained)" and build-with-cc's does not. A dev jolt carries no
+# embedded stub and takes the cc path either way, so the assertion against THIS
+# jolt is that --signable builds and runs; it becomes the real differential the
+# moment JOLT_BIN points at a packaged jolt, which is where the bug lives.
+echo "build smoke: --signable takes the cc-linked path"
+sgout="$(dirname "$out")/signable"
+if ! JOLT_PWD="$gzapp" "$jolt" build -m gz.main -o "$sgout" --signable >"$sgout.log" 2>&1; then
+  echo "  FAIL: --signable did not build"; tail -20 "$sgout.log"; exit 1
+fi
+if grep -q 'self-contained' "$sgout.log"; then
+  echo "  FAIL: --signable took the self-contained path (the appended boot is what codesign --strict refuses)"
+  tail -5 "$sgout.log"; exit 1
+fi
+sggot="$(cd / && "$sgout" 2>&1 | tail -1)"
+if [ "$sggot" != "GZIP 3000 true" ]; then
+  echo "  FAIL: the --signable binary — want 'GZIP 3000 true', got \`$sggot\`"; exit 1
+fi
+# Say which of the two things was actually proved, so a green run from a dev
+# jolt is not mistaken for coverage of the stub-carrying case.
+if grep -q 'self-contained' "$(dirname "$out")/gzip-plain.log"; then
+  # A stub-carrying jolt also carries the kernel, so --signable compiles in
+  # process and links against that — no Chez install, only cc (#1255).
+  if ! grep -q 'embedded kernel, cc-linked' "$sgout.log"; then
+    echo "  FAIL: this jolt carries the kernel, but --signable did not link against it"
+    tail -5 "$sgout.log"; exit 1
+  fi
+  echo "  (this jolt carries the embedded stub: --signable diverted it off that path)"
+else
+  echo "  (this jolt carries no embedded stub: both paths are cc-linked here)"
+fi
+
+# --include NS / :jolt/build {:include […]} bakes a namespace the require scan
+# cannot see. The motivating shape is an app that reaches a namespace only by a
+# runtime lookup (requiring-resolve): a built binary has no source roots, so
+# without the include the lookup dies at the call and nothing else in the build
+# notices. Both spellings are exercised, plus the two edges — the same app with
+# NO include must miss, and an include nothing can emit must fail the build —
+# so neither assertion can pass for the wrong reason.
+echo "build smoke: --include bakes a dynamically looked-up namespace"
+inc_app="$(mktemp -d)/inc-app"
+mkdir -p "$inc_app/src/inc"
+printf '(ns inc.plugin)\n(defn hello [] "plugin-load")\n' > "$inc_app/src/inc/plugin.clj"
+cat > "$inc_app/src/inc/core.clj" <<'INC_CORE_EOF'
+(ns inc.core)
+(defn -main [& _]
+  (println "include:" (if-let [f (requiring-resolve 'inc.plugin/hello)] (f) :missing)))
+INC_CORE_EOF
+printf '{:paths ["src"]}\n' > "$inc_app/deps.edn"
+incbin="$(dirname "$out")/inc-bin"
+if ! JOLT_PWD="$inc_app" "$jolt" build -m inc.core -o "$incbin" --include inc.plugin >/dev/null 2>&1; then
+  echo "  FAIL: --include build exited non-zero"; exit 1
+fi
+got_inc="$(cd / && "$incbin" 2>&1)"
+if [ "$got_inc" != "include: plugin-load" ]; then
+  echo "  FAIL: --include binary — want 'include: plugin-load', got \`$got_inc\`"; exit 1
+fi
+# the deps.edn spelling of the same thing (symbols, not strings)
+printf '{:paths ["src"] :jolt/build {:include [inc.plugin]}}\n' > "$inc_app/deps.edn"
+incdeps="$(dirname "$out")/inc-deps-bin"
+if ! JOLT_PWD="$inc_app" "$jolt" build -m inc.core -o "$incdeps" >/dev/null 2>&1; then
+  echo "  FAIL: :jolt/build {:include […]} build exited non-zero"; exit 1
+fi
+got_incdeps="$(cd / && "$incdeps" 2>&1)"
+if [ "$got_incdeps" != "include: plugin-load" ]; then
+  echo "  FAIL: deps.edn :include binary — want 'include: plugin-load', got \`$got_incdeps\`"; exit 1
+fi
+# ...and with neither spelling the lookup MISSES — the passes above are only
+# meaningful against a baseline that fails.
+printf '{:paths ["src"]}\n' > "$inc_app/deps.edn"
+incnone="$(dirname "$out")/inc-none-bin"
+if ! JOLT_PWD="$inc_app" "$jolt" build -m inc.core -o "$incnone" >/dev/null 2>&1; then
+  echo "  FAIL: plain include-less build exited non-zero"; exit 1
+fi
+got_incnone="$(cd / && "$incnone" 2>&1 || true)"
+if ! printf '%s' "$got_incnone" | grep -q 'Could not locate inc/plugin'; then
+  echo "  FAIL: without an include the lookup must miss — got \`$got_incnone\`"; exit 1
+fi
+# a name nothing can emit fails the build instead of silently baking nothing
+if JOLT_PWD="$inc_app" "$jolt" build -m inc.core -o "$(dirname "$out")/inc-bad-bin" --include no.such.ns >"$(dirname "$out")/inc-bad.log" 2>&1; then
+  echo "  FAIL: an unemittable --include name was accepted"; exit 1
+fi
+if ! grep -q 'cannot include no.such.ns' "$(dirname "$out")/inc-bad.log"; then
+  echo "  FAIL: the include failure did not name the namespace"; tail -5 "$(dirname "$out")/inc-bad.log"; exit 1
+fi
+rm -rf "$(dirname "$inc_app")"
+
+# --- dependencies' resources are baked in, like an uberjar (#1232) ----------
+# A library that reads its OWN resource (selmer.validator slurps its error
+# template at load) found it through the build machine's absolute dependency
+# roots, so the binary worked where it was built and died everywhere else. The
+# dependencies here are deleted before the binary runs — the "other machine".
+# One dep is a directory, one a jar; the png is not valid UTF-8 and must come
+# back byte-for-byte; the project's own resources/ copy of shared.txt shadows
+# the dependency's, as the project's paths come first on a classpath. Sources
+# are baked only where the binary still reads them: dirlib.core is compiled into
+# the image, so its .clj is left out, but the file it (load)s runs in the binary.
+# ClojureScript sources are never baked: jolt does not load them. A file the
+# project excludes (:jolt/build {:exclude-resources …}, #1245) is not baked
+# either — here ClojureScript externs, while a plain .js beside them still is.
+echo "build smoke: dependency resources embedded (uberjar-style)"
+dr="$(mktemp -d)"
+mkdir -p "$dr/app/src/dr" "$dr/app/resources" "$dr/dirlib/src/dirlib" "$dr/dirlib/resources/dirlib" "$dr/jarlib/src/jarlib" "$dr/jarlib/res"
+printf '{:paths ["src" "resources"]}\n' > "$dr/dirlib/deps.edn"
+printf 'dir template' > "$dr/dirlib/resources/dirlib/template.txt"
+printf 'from the dep' > "$dr/dirlib/resources/shared.txt"
+printf '\211PNG\r\n\032\n\377\000\376' > "$dr/dirlib/resources/dirlib/pixel.png"
+cat > "$dr/dirlib/src/dirlib/core.clj" <<'DR_EOF'
+(ns dirlib.core (:require [clojure.java.io :as io]))
+(def template (slurp (io/resource "dirlib/template.txt")))
+(load "core_impl")
+DR_EOF
+cat > "$dr/dirlib/src/dirlib/core_impl.clj" <<'DR_EOF'
+(in-ns 'dirlib.core)
+(def loaded "from a (load)ed file")
+DR_EOF
+printf '(ns dirlib.core)' > "$dr/dirlib/src/dirlib/core.cljs"
+mkdir -p "$dr/dirlib/resources/cljsjs/dirlib/common"
+printf 'var Dirlib = {};' > "$dr/dirlib/resources/cljsjs/dirlib/common/dirlib.ext.js"
+printf 'console.log(1);' > "$dr/dirlib/resources/dirlib/app.js"
+printf 'jar template' > "$dr/jarlib/res/jarlib.txt"
+cat > "$dr/jarlib/src/jarlib/core.clj" <<'DR_EOF'
+(ns jarlib.core (:require [clojure.java.io :as io]))
+(def template (slurp (io/resource "jarlib.txt")))
+DR_EOF
+(cd "$dr/jarlib/src" && zip -qr "$dr/jarlib.jar" .) && (cd "$dr/jarlib/res" && zip -qr "$dr/jarlib.jar" .)
+printf 'from the project' > "$dr/app/resources/shared.txt"
+printf '{:paths ["src" "resources"]\n :deps {dr/dirlib {:local/root "%s"} dr/jarlib {:local/root "%s"}}\n :jolt/build {:exclude-resources ["**.ext.js"]}}\n' \
+  "$dr/dirlib" "$dr/jarlib.jar" > "$dr/app/deps.edn"
+cat > "$dr/app/src/dr/core.clj" <<'DR_EOF'
+(ns dr.core
+  (:require [clojure.java.io :as io] [dirlib.core :as d] [jarlib.core :as j]))
+(defn -main [& _]
+  (println "dir:" d/template)
+  (println "jar:" j/template)
+  (println "shared:" (some-> (io/resource "shared.txt") slurp))
+  (println "png:" (with-open [in (io/input-stream (io/resource "dirlib/pixel.png"))]
+                    (let [out (java.io.ByteArrayOutputStream.)]
+                      (io/copy in out)
+                      (vec (.toByteArray out)))))
+  (println "load:" d/loaded)
+  (println "baked source:" (io/resource "dirlib/core.clj"))
+  (println "cljs:" (io/resource "dirlib/core.cljs"))
+  (println "externs:" (io/resource "cljsjs/dirlib/common/dirlib.ext.js"))
+  (println "js:" (some-> (io/resource "dirlib/app.js") slurp)))
+DR_EOF
+if ! JOLT_PWD="$dr/app" "$jolt" build -m dr.core -o "$dr/bin" >"$dr/build.log" 2>&1; then
+  echo "  FAIL: dependency-resource build exited non-zero"; tail -20 "$dr/build.log"; exit 1
+fi
+rm -rf "$dr/dirlib" "$dr/jarlib" "$dr/jarlib.jar"
+got_dr="$(cd "$dr/app" && JOLT_PWD="$dr/app" "$dr/bin" 2>&1)"
+want_dr='dir: dir template
+jar: jar template
+shared: from the project
+png: [-119 80 78 71 13 10 26 10 -1 0 -2]
+load: from a (load)ed file
+baked source: nil
+cljs: nil
+externs: nil
+js: console.log(1);'
+if [ "$got_dr" != "$want_dr" ]; then
+  echo "  FAIL: dependency resources did not travel with the binary"
+  echo "--- want ---"; echo "$want_dr"
+  echo "--- got ----"; echo "$got_dr"
+  exit 1
+fi
+rm -rf "$dr"
+
+# --- defs named after heads the back end emits bare ----------------------------
+# A def is a Scheme define in the app unit, so one named vector shadowed the
+# (vector ...) the record ctor emits, and 0.8.21 failed to compile it.
+sh_d="$(mktemp -d)"; mkdir -p "$sh_d/src/sh"
+cat > "$sh_d/src/sh/core.clj" <<'SH_EOF'
+(ns sh.core)
+(defrecord P [a b])
+(defn vector [x] [:mine x])
+(defn cons [x] (list :mine x))
+(defn not [x] (if x :no :yes))
+(defn fx+ [x] (try (inc x) (finally nil)))
+(defn -main [& _] (println (vector 1) (cons 2) (not nil) (fx+ 3) (:b (->P 4 5))))
+SH_EOF
+for dl in "" "--direct-link"; do
+  if ! JOLT_PWD="$sh_d" "$jolt" build -m sh.core -o "$sh_d/bin" $dl >"$sh_d/build.log" 2>&1; then
+    echo "  FAIL: a def named after an emitted head broke the build $dl"; tail -5 "$sh_d/build.log"; exit 1
+  fi
+  got_sh="$("$sh_d/bin" 2>&1)"
+  if [ "$got_sh" != "[:mine 1] (:mine 2) :yes 4 5" ]; then
+    echo "  FAIL: defs named after emitted heads $dl: got $got_sh"; exit 1
+  fi
+done
+rm -rf "$sh_d"
+
+# --- a host shim the build left out (lazy-shims.ss) ---------------------------
+# Class/forName of a class whose shim the build did not link is the JVM's
+# ClassNotFoundException, an Exception, so feature detection falls back; a
+# constructor compiled against such a class is NoClassDefFoundError. A class the
+# source names is linked and works.
+ls_d="$(mktemp -d)"; mkdir -p "$ls_d/src/ls"
+cat > "$ls_d/src/ls/core.clj" <<'LS_EOF'
+(ns ls.core)
+(defn probe [nm]
+  (try (.getName (Class/forName nm))
+       (catch Exception e
+         (str "fallback " (.getName (class e)) " " (boolean (re-find #":import" (.getMessage e)))))))
+(defn -main [& _]
+  (println (probe (str "java.util." "St" "ack")))
+  (println (probe (str "java.util.concurrent." "Sema" "phore")))
+  (println (.size (doto (java.util.ArrayDeque.) (.add 1)))))
+LS_EOF
+if ! JOLT_PWD="$ls_d" "$jolt" build -m ls.core -o "$ls_d/bin" >"$ls_d/build.log" 2>&1; then
+  echo "  FAIL: lazy-shim app build"; tail -5 "$ls_d/build.log"; exit 1
+fi
+got_ls="$("$ls_d/bin" 2>&1)"
+want_ls='fallback java.lang.ClassNotFoundException true
+fallback java.lang.ClassNotFoundException true
+1'
+if [ "$got_ls" != "$want_ls" ]; then
+  echo "  FAIL: a left-out host shim"
+  echo "--- want ---"; echo "$want_ls"
+  echo "--- got ----"; echo "$got_ls"
+  exit 1
+fi
+rm -rf "$ls_d"
+
+echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent)"

@@ -5,14 +5,16 @@
 ;; receiver's descriptor identity (an eq? scan over <= jolt-pic-n cached descs +
 ;; a global epoch guard) instead of re-walking the protocol string tables each
 ;; call. This gate pins the emission and the runtime contract:
-;;   * the emitted form carries the PIC machinery (jolt-pic-make/install/rebuild,
+;;   * the emitted form carries the PIC machinery (jolt-pic-empty/add,
 ;;     jrec-pic-desc, the jolt-proto-epoch guard) and NOT the devirt cell — a
 ;;     monomorphic site keeps the faster devirt path;
 ;;   * evaluating the def and calling it across distinct record types returns each
 ;;     type's own impl (megamorphic correctness), and stays correct on a repeat
 ;;     (the warmed cache serves the hit);
 ;;   * after an extend-type re-registers an impl at runtime (bumping the epoch),
-;;     a subsequent call returns the NEW impl — the cache invalidated and rebuilt.
+;;     a subsequent call returns the NEW impl — the cache invalidated and rebuilt;
+;;   * threads sharing one site across more types than it caches each get their
+;;     own receiver's impl, every call (jolt#1284).
 ;;
 ;;   chez --script host/chez/run-pic.ss
 (import (chezscheme))
@@ -57,9 +59,8 @@
 
 (let ((e (pic-emit)))
   ;; emission: the PIC machinery is present.
-  (gate-check "emit uses the PIC cache vector" (gate-sub? e "jolt-pic-make") #t)
-  (gate-check "emit installs on miss"          (gate-sub? e "jolt-pic-install") #t)
-  (gate-check "emit rebuilds on stale epoch"   (gate-sub? e "jolt-pic-rebuild") #t)
+  (gate-check "emit uses the PIC cache vector" (gate-sub? e "jolt-pic-empty") #t)
+  (gate-check "emit builds a new cache on miss" (gate-sub? e "jolt-pic-add") #t)
   (gate-check "emit reads the desc identity"   (gate-sub? e "jrec-pic-desc") #t)
   (gate-check "emit guards on the epoch"       (gate-sub? e "jolt-proto-epoch") #t)
   ;; a polymorphic site is NOT the monomorphic devirt path.
@@ -76,7 +77,58 @@
   ;; protocol-method bumps jolt-proto-epoch), so the cached site must rebuild and
   ;; serve the NEW impl rather than the stale cached one.
   (evals "(extend-type Circle Shape (area [s] (* (:r s) 100)))")
-  (gate-check "PIC invalidates after extend-type" (jolt-invoke (var-deref "user" "usearea") (var-deref "user" "c")) 700))
+  (gate-check "PIC invalidates after extend-type" (jolt-invoke (var-deref "user" "usearea") (var-deref "user" "c")) 700)
+  ;; one site, eight receiver types (twice the cache width, so every thread keeps
+  ;; missing), eight threads. Each call must get its own receiver's impl: a cache
+  ;; written in place by several threads handed a desc another type's impl, or
+  ;; overran the vector into its epoch slot.
+  (evals "(defprotocol Tag (tag [x]))")
+  (evals "(do (defrecord T0 [v]) (defrecord T1 [v]) (defrecord T2 [v]) (defrecord T3 [v])
+              (defrecord T4 [v]) (defrecord T5 [v]) (defrecord T6 [v]) (defrecord T7 [v]))")
+  (evals "(extend-protocol Tag T0 (tag [_] 0) T1 (tag [_] 1) T2 (tag [_] 2) T3 (tag [_] 3)
+                               T4 (tag [_] 4) T5 (tag [_] 5) T6 (tag [_] 6) T7 (tag [_] 7))")
+  (evals "(def tag-xs (vec (for [i (range 50) k (range 8)]
+                            ((nth [->T0 ->T1 ->T2 ->T3 ->T4 ->T5 ->T6 ->T7] k) k))))")
+  (let* ((dn  (analyze (make-analyze-ctx "user") (jolt-ce-read "(def usetag (fn [x] (tag x)))")))
+         (ar0 (jolt-nth (jolt-get (jolt-get dn (kw "init")) (kw "arities")) 0))
+         (inv (jolt-get ar0 (kw "body")))
+         (dn2 (jolt-assoc dn (kw "init")
+                          (jolt-assoc (jolt-get dn (kw "init")) (kw "arities")
+                                      (jolt-vector (jolt-assoc ar0 (kw "body")
+                                                               (jolt-assoc inv (kw "proto") "user/Tag" (kw "method") "tag"))))))
+         (_ (set-direct-link! #t))
+         (e (emit-top-form dn2)))
+    (set-direct-link! #f)
+    (run-emit e)
+    (jolt-mark-mt!)
+    (let* ((usetag (var-deref "user" "usetag"))
+           (xs (map (lambda (i) (jolt-nth (var-deref "user" "tag-xs") i))
+                    (iota (jolt-count (var-deref "user" "tag-xs")))))
+           (bad 0)
+           (m (make-mutex))
+           (left 8))
+      (define (work)
+        (let loop ((n 0) (wrong 0))
+          (if (fx= n 200)
+              wrong
+              (loop (fx+ n 1)
+                    (fold-left (lambda (w x)
+                                 (if (guard (c (#t #f))
+                                       (eqv? (jolt-invoke usetag x) (jolt-get x (kw "v"))))
+                                     w (fx+ w 1)))
+                               wrong xs)))))
+      (do ((i 0 (fx+ i 1))) ((fx= i 8))
+        (fork-thread
+         (lambda ()
+           (let ((w (work)))
+             (jolt-with-mutex m
+               (set! bad (fx+ bad w))
+               (set! left (fx- left 1)))))))
+      (let wait ()
+        (unless (fx= 0 (jolt-with-mutex m left))
+          (sleep (make-time 'time-duration 1000000 0))
+          (wait)))
+      (gate-check "PIC shared by 8 threads over 8 types: no wrong impl" bad 0))))
 
 ;; a monomorphic site (the inference proved one receiver type) keeps the devirt
 ;; path, not the PIC: annotate :devirt-type and confirm no PIC machinery emits.
@@ -92,7 +144,7 @@
   (let ((e (emit-top-form dn2)))
     (set-direct-link! #f)
     (gate-check "monomorphic site uses devirt, not PIC" (gate-sub? e "devirt-resolve") #t)
-    (gate-check "monomorphic site emits no PIC vector"   (gate-sub? e "jolt-pic-make") #f)))
+    (gate-check "monomorphic site emits no PIC vector"   (gate-sub? e "jolt-pic-empty") #f)))
 
 ;; ---- per-descriptor fast path regression (perf/round1 fix) ----------------  
 ;; find-protocol-method-desc must return non-#f for ALL types registered in
@@ -106,21 +158,23 @@
   (gate-check "Square desc ptable resolves" (not (not (find-protocol-method-desc sd "user/Shape" "area"))) #t)
   (gate-check "Triangle desc ptable resolves" (not (not (find-protocol-method-desc td "user/Shape" "area"))) #t))
 
-;; re-def Circle via defrecord to test old-desc invalidation. The old desc's
-;; ptable must be set to #f so pre-redef instances fall back to the string
-;; registry; the new desc resolves via its own ptable.
+;; re-def Circle via defrecord. The old desc is RETIRED, not invalidated: it is
+;; the old class, whose instances keep its impls (its ptable stays and resolves
+;; the OLD impl), while the new desc resolves the new one via its own ptable.
 (let* ((old-desc (hashtable-ref chez-tag-desc "user.Circle" #f))
+       (old-impl (find-protocol-method-desc old-desc "user/Shape" "area"))
        (_ (evals "(defrecord Circle [r] Shape (area [s] (:r s)))"))
        (new-desc (hashtable-ref chez-tag-desc "user.Circle" #f)))
-  (gate-check "old desc invalidated after redef"     (jrdesc-ptable old-desc) #f)
-  (gate-check "find-protocol-method-desc misses on old desc"
-         (find-protocol-method-desc old-desc "user/Shape" "area") #f)
+  (gate-check "old desc retired after redef"         (jrdesc-retired? old-desc) #t)
+  (gate-check "old desc keeps its own impl"
+         (eq? (find-protocol-method-desc old-desc "user/Shape" "area") old-impl) #t)
   (gate-check "new desc ptable resolves after redef"
          (not (not (find-protocol-method-desc new-desc "user/Shape" "area"))) #t)
-  ;; protocol-resolve on a pre-redef instance still works (falls back to string
-  ;; registry when the desc's ptable is #f).
+  (gate-check "new desc resolves the new impl"
+         (eq? (find-protocol-method-desc new-desc "user/Shape" "area") old-impl) #f)
+  ;; protocol-resolve on a pre-redef instance answers the old class's impl
   (gate-check "protocol-resolve old instance after redef"
-         (not (not (protocol-resolve "user/Shape" "area" (var-deref "user" "c")))) #t))
+         (eq? (protocol-resolve "user/Shape" "area" (var-deref "user" "c")) old-impl) #t))
 
 ;; ---- contagion: a PIC (megamorphic) site never resolves a contagion clone ------
 ;; Contagion clones are gated to monomorphic devirt sites by construction — only the
@@ -149,7 +203,42 @@
     (contagion-prepass! U (jolt-vector ring-def ddn2) "user")
     (contagion-prepass-done! U)
     (let ((e (pic-emit)))
-      (gate-check "PIC over eligible impl still uses the PIC path" (gate-sub? e "jolt-pic-make") #t)
+      (gate-check "PIC over eligible impl still uses the PIC path" (gate-sub? e "jolt-pic-empty") #t)
       (gate-check "PIC over eligible impl never emits devirt-resolve-fl" (gate-sub? e "devirt-resolve-fl") #f))))
+
+;; ---- :extend-via-metadata: a call the receiver's type alone cannot answer -------
+;; A protocol defined with :extend-via-metadata true consults the value's metadata
+;; between the type's own impls and extend's, which only its method shim does
+;; (protocol-resolve-meta). An optimizing compile must therefore leave the call to
+;; the shim: neither a PIC nor a devirtualized resolve may stand in for it, or a
+;; built binary answers the extended impl, or a dispatch miss, where the JVM (and
+;; jolt run) answer the metadata's.
+(let* ((set-record-shapes!    (var-deref "jolt.passes.types" "set-record-shapes!"))
+       (set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
+       (run-passes            (var-deref "jolt.passes" "run-passes")))
+  (define (opt-emit src)
+    (set-optimize! #t)
+    (set-record-shapes! U (chez-record-shapes-map))
+    (set-protocol-methods! U (chez-protocol-methods-map))
+    (let ((r ((var-deref "jolt.backend-scheme" "emit")
+              (run-passes (analyze (make-analyze-ctx "user") (jolt-ce-read src))
+                          (make-analyze-ctx "user") U))))
+      (set-optimize! #f)
+      r))
+  (evals "(defprotocol MP :extend-via-metadata true (mp [x]))")
+  (evals "(defrecord ME [a])")
+  (evals "(extend-protocol MP ME (mp [_] :extended))")
+  (let ((e (opt-emit "(defn mp-any [x] (mp x))")))
+    (gate-check "via-metadata call emits no PIC" (gate-sub? e "jolt-pic") #f)
+    (run-emit e)
+    (gate-check "...and answers a vector's metadata impl"
+                (jolt-final-str (evals "(pr-str (mp-any (with-meta [1] {`mp (fn [_] :meta)})))")) ":meta")
+    (gate-check "...and a record's metadata ahead of extend"
+                (jolt-final-str (evals "(pr-str (mp-any (with-meta (->ME 1) {`mp (fn [_] :meta)})))")) ":meta"))
+  (let ((e (opt-emit "(defn mp-rec [] (mp (with-meta (->ME 1) {`mp (fn [_] :meta)})))")))
+    (gate-check "via-metadata call on a proven record does not devirtualize" (gate-sub? e "devirt-resolve") #f)
+    (run-emit e)
+    (gate-check "...and answers the metadata impl"
+                (jolt-final-str (evals "(pr-str (mp-rec))")) ":meta")))
 
 (gate-summary "pic")

@@ -55,9 +55,35 @@
 (gate-check "text scan catches var-cell-lookup literal" (has? "app.core/target" (dce-sexp-refs-str str4)) #t)
 (gate-check "union catches var-cell-lookup form" (has? "app.core/target" (dce-app-refs ir str4)) #t)
 
+;; Boot-time identity guards can miss when the shaker omits a Var. The
+;; optional capture neither creates a cell nor turns a non-procedure root
+;; into a match. A normal lookup of that same Var remains visible to the scan.
+(let* ((ns "dce.gate")
+       (name "guard-target")
+       (optional "(capture-optional-guard-procedure \"dce.gate\" \"guard-target\")")
+       (missing (capture-optional-guard-procedure ns name)))
+  (gate-check "optional capture isn't a root" (dce-sexp-refs-str optional) '())
+  (gate-check "optional capture leaves the Var absent" (var-cell-lookup ns name) #f)
+  (gate-check "missing capture does not match false" (eq? missing #f) #f)
+  (let* ((cell (jolt-var ns name))
+         (unbound (var-cell-root cell)))
+    (gate-check "unbound capture does not match the unbound root"
+                (eq? (capture-optional-guard-procedure ns name) unbound) #f)
+    (def-var! ns name list)
+    (let ((standard (capture-optional-guard-procedure ns name)))
+      (gate-check "present capture matches the original procedure" (eq? standard list) #t)
+      (var-root-set! cell #f)
+      (gate-check "a rebound root misses the captured procedure"
+                  (eq? standard (var-cell-root cell)) #f)
+      (gate-check "optional capture of a non-procedure root does not match it"
+                  (eq? (capture-optional-guard-procedure ns name) #f) #f)))
+  (let ((both (string-append "(begin " optional " (var-cell-lookup \"dce.gate\" \"guard-target\"))")))
+    (gate-check "the runtime scan catches a mandatory lookup beside an optional one"
+                (dce-sexp-refs (read (open-input-string both)) '()) '("dce.gate/guard-target"))))
+
 ;; --- dce-runtime-core-roots guard -------------------------------------------
 ;; A runtime .ss shim that references a clojure.core fn by name (a literal
-;; (var-deref "clojure.core" "NAME") or jolt-var) is invisible to the app IR
+;; var-deref, jolt-var or var-cell-lookup) is invisible to the app IR
 ;; graph, so the named fn must survive the prelude shake — i.e. be a root in
 ;; dce-runtime-core-roots — or a tree-shaken app silently ships a prunable var
 ;; the shim dereferences at runtime. Scan the runtime shims (everything under
@@ -66,6 +92,9 @@
 ;; clojure.core FN reference (dynamic vars, names starting with *, are never
 ;; pruned and are excluded) is rooted. A new shim reference that isn't rooted
 ;; fails this gate instead of shipping a shakeable root.
+;; capture-optional-guard-procedure in post-prelude.ss explicitly tolerates
+;; absence. Its callers' ordinary dispatch still needs the linked Var, which
+;; is visible in the app's emitted Scheme.
 (define (dce-shim-files)
   (let ((skip? (lambda (f)
                  (or (and (fx>? (string-length f) 4)
@@ -137,8 +166,8 @@
 ;; 6-8x here from memory effects alone). A bad rewrite that copies the
 ;; REMAINING work per visit is O(work-list^2): ~V^2/2 copies on the wide graph
 ;; and nothing extra on the chain, so the ratio explodes (~250x at this V).
-;; Judged best-of-3 within this one process; V is small enough that a REGRESSED
-;; walk (~112M copies) still finishes and fails rather than hanging the gate.
+;; V is small enough that a REGRESSED walk (~112M copies) still finishes and
+;; fails rather than hanging the gate.
 (define (dce-gate-wide-graph v)
   (let ((edges (make-hashtable string-hash string=?)))
     (hashtable-set! edges "root"
@@ -157,27 +186,45 @@
                         (list (string-append "c" (number->string (fx+ i 1)))))
         (loop (fx+ i 1))))
     edges))
-;; No explicit GC before timing (collect is Chez-only and portcheck-blocked):
-;; a collection landing inside one run is absorbed by the best-of-3 minimum.
-(define (dce-gate-reach-ms edges root want)
-  (let ((t0 (current-time 'time-monotonic)))
-    (let ((r (dce-reachable edges (list root))))
-      (let ((t1 (current-time 'time-monotonic)))
-        (gate-check "reachable: closure size" (hashtable-size r) want)
-        (+ (* 1000.0 (- (time-second t1) (time-second t0)))
-           (/ (- (time-nanosecond t1) (time-nanosecond t0)) 1000000.0))))))
-(define (dce-gate-best-of k thunk)
-  (let loop ((i 1) (best (thunk)))
-    (if (fx=? i k) best (loop (fx+ i 1) (min best (thunk))))))
+;; Timed as test/complexity_test.clj times its rows. The two arms alternate, one
+;; sample of each per round with the order swapped every round, so a busy stretch
+;; lands on both instead of on one arm's whole best-of block (this took best-of-3
+;; of the wide walk and then best-of-3 of the chain). Each arm is judged on its
+;; fastest sample over all rounds, since interference only ever makes a walk
+;; slower; each round starts from a full collection (sa-gc-collect, the
+;; adapter's portable System.gc); a sample is one walk of 2-7ms on the nanosecond
+;; clock; and a miss is measured once more before it counts. There is no
+;; fail-on-sight threshold: the work-list-copying walk reads ~250 on the
+;; re-measure too.
+(define (dce-gate-walk-ns edges root)
+  (let ((t0 (sa-monotonic-ns)))
+    (dce-reachable edges (list root))
+    (- (sa-monotonic-ns) t0)))
+(define (dce-gate-wide/chain wide chain)
+  (let loop ((i 0) (tw +inf.0) (tc +inf.0))
+    (if (fx=? i 7)
+        (list (/ tw 1e6) (/ tc 1e6) (/ tw (max tc 1.0)))
+        (begin
+          (sa-gc-collect)
+          (if (even? i)
+              (let* ((a (dce-gate-walk-ns wide "root")) (b (dce-gate-walk-ns chain "c0")))
+                (loop (fx+ i 1) (min tw a) (min tc b)))
+              (let* ((b (dce-gate-walk-ns chain "c0")) (a (dce-gate-walk-ns wide "root")))
+                (loop (fx+ i 1) (min tw a) (min tc b))))))))
 (let* ((v1 15000)
        (wide (dce-gate-wide-graph v1))          ; v1+2 nodes, work list ~v1 deep
-       (chain (dce-gate-chain-graph (* 2 v1)))  ; 2*v1+1 nodes, work list ~1 deep
-       (tw (dce-gate-best-of 3 (lambda () (dce-gate-reach-ms wide "root" (+ v1 2)))))
-       (tc (max 0.05 (dce-gate-best-of 3 (lambda () (dce-gate-reach-ms chain "c0" (+ (* 2 v1) 1))))))
-       (ratio (/ tw tc)))
-  (printf "dce-reachable work-list independence: wide ~ams, chain ~ams, ratio ~a (independent ~~1, work-list-copying ~~250, ceiling 5)\n"
-          tw tc ratio)
-  (gate-check "reachable: cost independent of work-list depth" (<= ratio 5.0) #t))
+       (chain (dce-gate-chain-graph (* 2 v1)))) ; 2*v1+1 nodes, work list ~1 deep
+  ;; the closures are right before their cost is judged (and this warms both)
+  (gate-check "reachable: wide closure size" (hashtable-size (dce-reachable wide '("root"))) (+ v1 2))
+  (gate-check "reachable: chain closure size" (hashtable-size (dce-reachable chain '("c0"))) (+ (* 2 v1) 1))
+  (let* ((m1 (dce-gate-wide/chain wide chain))
+         (m (if (<= (caddr m1) 5.0)
+                m1
+                (begin (printf "dce-reachable work-list independence: ratio ~,2f over 5, measuring again\n" (caddr m1))
+                       (dce-gate-wide/chain wide chain)))))
+    (printf "dce-reachable work-list independence: wide ~,2fms, chain ~,2fms, ratio ~,2f (independent ~~1, work-list-copying ~~250, ceiling 5)\n"
+            (car m) (cadr m) (caddr m))
+    (gate-check "reachable: cost independent of work-list depth" (<= (caddr m) 5.0) #t)))
 
 ;; --- dce-def-var-form: which prelude records are prunable ---------------------
 ;; A def whose value holds an anonymous fn literal is minted with its source
@@ -188,7 +235,7 @@
 (let ((bare '(def-var! "app.core" "f" 1))
       (meta '(def-var-with-meta! "clojure.repl" "find-doc" (lambda (x) x) (jolt-hash-map)))
       (registered '(begin (let* ((_q$0 (jolt-symbol #f "fn*")))
-                            (image-register-fn-form! "jfn$clojure.repl$find-doc$0" _q$0 "clojure.repl" (jolt-vector)))
+                            (image-register-fn-form! "jfn$clojure.repl/find-doc$0" _q$0 "clojure.repl" (jolt-vector)))
                           (def-var-with-meta! "clojure.repl" "find-doc" (lambda (x) x) (jolt-hash-map))))
       (record-group '(begin (begin (def-var-plain! "clojure.pprint" "nl-t" 1)
                                    (def-var-plain! "clojure.pprint" "->nl-t" 2))
@@ -208,16 +255,16 @@
 ;; Registrations are emitted as sibling calls ahead of the def -- one per
 ;; literal, no let* header -- in both the var-routed and the linked mint; a
 ;; literal with no source rendering keeps the let* construction next to them.
-(let ((flat '(begin (image-register-fn-form! "jfn$app$f$0" (image-fn-form-src "(fn* [x] x)") "app" (jolt-vector))
-                    (image-register-fn-form! "jfn$app$f$1" (image-fn-form-src "(fn* [y] y)") "app" (jolt-vector))
+(let ((flat '(begin (image-register-fn-form! "jfn$app/f$0" (image-fn-form-src "(fn* [x] x)") "app" (jolt-vector))
+                    (image-register-fn-form! "jfn$app/f$1" (image-fn-form-src "(fn* [y] y)") "app" (jolt-vector))
                     (def-var-with-meta! "app" "f" (lambda (x) x) (jolt-hash-map))))
-      (linked '(begin (image-register-fn-form! "jfn$app$g$0" (image-fn-form-src "(fn* [x] x)") "app" (jolt-vector))
-                      (define jv$app$g (lambda (x) x))
-                      (def-var-linked! "app" "g" (quote jv$app$g) jv$app$g (lambda (v) (set! jv$app$g v)) (jolt-hash-map))
-                      (jolt-register-variadic! 1 jv$app$g)))
-      (mixed '(begin (image-register-fn-form! "jfn$app$h$0" (image-fn-form-src "(fn* [x] x)") "app" (jolt-vector))
+      (linked '(begin (image-register-fn-form! "jfn$app/g$0" (image-fn-form-src "(fn* [x] x)") "app" (jolt-vector))
+                      (define jv$app/g (lambda (x) x))
+                      (def-var-linked! "app" "g" (quote jv$app/g) jv$app/g (lambda (v) (set! jv$app/g v)) (jolt-hash-map))
+                      (jolt-register-variadic! 1 jv$app/g)))
+      (mixed '(begin (image-register-fn-form! "jfn$app/h$0" (image-fn-form-src "(fn* [x] x)") "app" (jolt-vector))
                      (let* ((_q$0 (jolt-symbol #f "fn*")))
-                       (image-register-fn-form! "jfn$app$h$1" _q$0 "app" (jolt-vector)))
+                       (image-register-fn-form! "jfn$app/h$1" _q$0 "app" (jolt-vector)))
                      (def-var-with-meta! "app" "h" (lambda (x) x) (jolt-hash-map)))))
   (gate-check "def-var-form: sibling registrations then def is the def"
               (dce-def-var-form flat) (list-ref flat 3))
@@ -378,6 +425,59 @@
     (gate-check "allow: a <form> bail lists the form" (gate-sub? out "  <form> -> clojure.core/resolve\n") #t)
     (gate-check "allow: a <form> bail prints no hint" (gate-sub? out ":jolt/tree-shake") #f)))
 
+;; --- :allow-dynamic covers a vouched def's computed require ------------------
+;; spec.gen's dynaload is a (require (symbol ns)) followed by a resolve, in one
+;; def. The require is a load from source at run time (jolt.host/load-namespace,
+;; a bail ref AND a compile ref), and a vouch that spared the resolve but not the
+;; load bailed again on the very key its hint had printed -- every spec app hit
+;; it. The vouch is one assertion for both refs: the site never runs in the
+;; binary, or names only what the build baked. So an allowed def's computed load
+;; is spared the bail and the compiler scan, like its resolve; eval and the other
+;; compile refs stay unvouchable (the block above). And the hint never names a
+;; def whose bail includes a ref no key can cover: the key would not proceed.
+(let* ((rec (lambda (fqn refs) (dce-rec #f fqn refs (string-append "(" fqn ")"))))
+       (dl (list (rec "gate.app/-main" '("gate.app/dynaload"))
+                 (rec "gate.app/dynaload" '("jolt.host/load-namespace" "clojure.core/resolve")))))
+  ;; unvouched: bails on both refs, and the hint offers the def -- a key covers it
+  (let* ((got-core 'unset) (got-drop 'unset)
+         (out (with-output-to-string
+                (lambda ()
+                  (let-values (((core-strs app-strs drop-compiler?)
+                                (dce-shake '() dl "gate.app/-main" '())))
+                    (set! got-core core-strs)
+                    (set! got-drop drop-compiler?))))))
+    (gate-check "dynload: an unvouched computed require bails" got-core #f)
+    (gate-check "dynload: ...and keeps the compiler image" got-drop #f)
+    (gate-check "dynload: the bail lists the load"
+                (gate-sub? out "  gate.app/dynaload -> jolt.host/load-namespace\n") #t)
+    (gate-check "dynload: the bail lists the resolve"
+                (gate-sub? out "  gate.app/dynaload -> clojure.core/resolve\n") #t)
+    (gate-check "dynload: the hint offers the def"
+                (gate-sub? out "  :jolt/tree-shake {:allow-dynamic [gate.app/dynaload]}\n") #t))
+  ;; vouched: shakes and drops the compiler -- the load is asserted never to run
+  (let-values (((core-strs app-strs drop-compiler?)
+                (dce-shake '() dl "gate.app/-main" '("gate.app/dynaload"))))
+    (gate-check "dynload: a vouched computed require does not bail" (and core-strs #t) #t)
+    (gate-check "dynload: ...and drops the compiler image" drop-compiler? #t)
+    (gate-check "dynload: the vouched def is kept because it is reachable"
+                (and (member "(gate.app/dynaload)" app-strs) #t) #t))
+  ;; the verdict every build runs agrees with the shake
+  (gate-check "dynload: the verdict drops the compiler for a vouched computed require"
+              (dce-needs-compiler? '() dl "gate.app/-main" '("gate.app/dynaload")) #f)
+  (gate-check "dynload: ...and keeps it for an unvouched one"
+              (dce-needs-compiler? '() dl "gate.app/-main" '()) #t)
+  ;; a def that resolves AND evals: the hint used to offer it on the strength of
+  ;; the resolve, and the key it printed could not proceed. No hint at all.
+  (let* ((ev (list (rec "gate.app/-main" '("gate.app/both"))
+                   (rec "gate.app/both" '("clojure.core/resolve" "clojure.core/eval"))))
+         (out (with-output-to-string
+                (lambda () (dce-shake '() ev "gate.app/-main" '())))))
+    (gate-check "dynload: a def that resolves AND evals is listed for both"
+                (and (gate-sub? out "  gate.app/both -> clojure.core/resolve\n")
+                     (gate-sub? out "  gate.app/both -> clojure.core/eval\n")) #t)
+    (gate-check "dynload: ...and gets no hint, since no key would proceed"
+                (gate-sub? out ":allow-dynamic [") #f)))
+
 ;; --- a bare varargs FFI binding names its compile entry ----------------------
 ;; jolt.ffi/foreign-fn with a BARE :& lowers to direct Scheme calls that no :var
 ;; names, so dce-collect-refs reads the :ffi-fn node itself: the host entry that
@@ -397,6 +497,39 @@
                    #t)
               #f))
 
+;; --- a require by a computed name is a load from source ----------------------
+;; (require 'a.b) and an ns form's clauses name constants the build walks into the
+;; binary, so the call no-ops at startup; (require (symbol nm)) names a namespace
+;; the build never saw and loads it from source at run time -- the compiler, and
+;; code the graph cannot follow. dce-collect-refs reads the :invoke node and
+;; adds the host entry that does the loading; both lists carry it. `compile`
+;; recompiles unconditionally and is one whatever its argument.
+(let ((refs-of (lambda (src)
+                 (dce-collect-refs '() (analyze (make-analyze-ctx "user") (jolt-ce-read src)))))
+      (dyn "jolt.host/load-namespace"))
+  (gate-check "dynamic load: (require (symbol nm)) refs jolt.host/load-namespace"
+              (and (member dyn (refs-of "(fn [nm] (require (symbol nm)))")) #t) #t)
+  (gate-check "dynamic load: a quoted spec with a computed flag is dynamic too"
+              (and (member dyn (refs-of "(fn [f] (require 'a.b f))")) #t) #t)
+  (gate-check "dynamic load: (use (symbol nm)) is one"
+              (and (member dyn (refs-of "(fn [nm] (use (symbol nm)))")) #t) #t)
+  (gate-check "dynamic load: (compile 'a.b) is one whatever its argument"
+              (and (member dyn (refs-of "(fn [] (compile 'a.b))")) #t) #t)
+  (gate-check "dynamic load: require handed on as a value -- (apply require specs) -- is one"
+              (and (member dyn (refs-of "(fn [specs] (apply require specs))")) #t) #t)
+  (gate-check "dynamic load: (run! require nss) is one"
+              (and (member dyn (refs-of "(fn [nss] (run! require nss))")) #t) #t)
+  (gate-check "dynamic load: a static require's callee is still counted as itself"
+              (and (member "clojure.core/require" (refs-of "(fn [] (require 'a.b))")) #t) #t)
+  (gate-check "dynamic load: (require 'a.b) is baked, not flagged"
+              (and (member dyn (refs-of "(fn [] (require 'a.b))")) #t) #f)
+  (gate-check "dynamic load: an ns form's clauses are baked, not flagged"
+              (and (member dyn (refs-of "(ns gate.x (:require [clojure.string :as str] [clojure.set]))")) #t) #f)
+  (gate-check "dynamic load: (require '[a.b :as c] :reload) is baked, not flagged"
+              (and (member dyn (refs-of "(fn [] (require '[a.b :as c] :reload))")) #t) #f)
+  (gate-check "dynamic load: the ref is in the bail list" (and (member dyn dce-bail-refs) #t) #t)
+  (gate-check "dynamic load: the ref is in the compile list" (and (member dyn dce-compile-refs) #t) #t))
+
 ;; --- the default build's verdict roots every def whose init RUNS at load -----
 ;; Nothing is pruned there, so (def x (eval …)) needs the compiler whether or
 ;; not -main reaches x; a defn's init is a fn literal and only binds, so an
@@ -414,5 +547,67 @@
               (needs? (list (dce-rec #f "gate.app/-main" '("gate.app/helper") "" #f)
                             (dce-rec #f "gate.app/helper" '("clojure.core/eval") "" #f)))
               #t))
+
+;; --- namespace-gated top-level forms ------------------------------------------
+;; The prelude carries clojure.pprint, clojure.set, clojure.main ... beside
+;; clojure.core. A namespace's top-level forms (defmethods, declares, fn-form
+;; registrations) run when it loads, so the shake keeps them only when the
+;; namespace is live: required by the app (an "ns:" ref), or holding a def the
+;; graph reaches. Kept as roots unconditionally, they kept 227 of pprint's 245
+;; defs in a hello app.
+(let* ((rec (lambda (fqn refs) (dce-rec #f fqn refs (string-append "(" fqn ")"))))
+       (opt (list (dce-rec-gated '("gate.opt/helper") "(gate.opt-effect)" "gate.opt")
+                  (rec "gate.opt/helper" '())
+                  (rec "gate.opt/api" '("gate.opt/helper"))))
+       (strs (lambda (app) (let-values (((core-strs app-strs dc) (dce-shake opt app "gate.app/-main" '())))
+                             core-strs))))
+  (let ((core (strs (list (rec "gate.app/-main" '())))))
+    (gate-check "gated: an unloaded namespace's top-level form is dropped"
+                (and (member "(gate.opt-effect)" core) #t) #f)
+    (gate-check "gated: ...and so is what only it referenced"
+                (and (member "(gate.opt/helper)" core) #t) #f))
+  (let ((core (strs (list (rec "gate.app/-main" '("gate.opt/api"))))))
+    (gate-check "gated: reaching a def makes its namespace live (form kept)"
+                (and (member "(gate.opt-effect)" core) #t) #t)
+    (gate-check "gated: ...and the live form's references are roots"
+                (and (member "(gate.opt/helper)" core) #t) #t))
+  (let ((core (strs (list (rec "gate.app/-main" '()) (dce-rec #t #f '("ns:gate.opt") "(require-it)")))))
+    (gate-check "gated: a required namespace is live without any def reached"
+                (and (member "(gate.opt-effect)" core) #t) #t)))
+
+;; A static (require 'x.y) names its namespaces as ns: refs, so a namespace the
+;; code requires at run time keeps its load effects.
+(let ((req (analyze (make-analyze-ctx "app.core")
+                    (jolt-ce-read "(fn [] (require '[clojure.pprint :as pp]))"))))
+  (gate-check "a static require yields an ns: ref"
+              (has? "ns:clojure.pprint" (dce-collect-refs '() req)) #t))
+
+;; Prelude forms: a def is prunable by its var, a form whose only effect is one
+;; var's metadata or declaration goes with that var, a namespace's other forms
+;; are gated on it, and clojure.core's are always kept.
+(let ((cls (lambda (src) (let ((r (dce-blob-form-record (with-input-from-string src read))))
+                           (list (dce-rec-keep? r) (dce-rec-fqn r) (dce-rec-gate-ns r))))))
+  (gate-check "prelude: doc metadata goes with its var"
+              (cls "(guard (e (#t #f)) (jv$clojure.core/attach-core-doc-meta! \"clojure.core\" \"frequencies\" \"doc\" (jolt-list)))")
+              '(#f "clojure.core/frequencies" #f))
+  ;; the shape the seed mints it in: the linked call through a local
+  (gate-check "prelude: doc metadata through a linked-call local goes with its var"
+              (cls "(guard (e (#t #f)) (let ((_lp$1 jv$clojure.core/attach-core-doc-meta!) (_la$2 \"clojure.core\") (_la$3 \"frequencies\") (_la$4 \"doc\") (_la$5 (jolt-list))) (if (#3%procedure? _lp$1) (_lp$1 _la$2 _la$3 _la$4 _la$5 jolt-nil) (jolt-invoke _lp$1 _la$2 _la$3 _la$4 _la$5 jolt-nil))))")
+              '(#f "clojure.core/frequencies" #f))
+  (gate-check "prelude: a linked call of another var stays clojure.core's own effect"
+              (cls "(guard (e (#t #f)) (let ((_lp$1 jv$clojure.core/println) (_la$2 \"clojure.core\") (_la$3 \"frequencies\")) (if (#3%procedure? _lp$1) (_lp$1 _la$2 _la$3) (jolt-invoke _lp$1 _la$2 _la$3))))")
+              '(#t #f #f))
+  (gate-check "prelude: a declare with its meta goes with its var"
+              (cls "(guard (e (#t #f)) (begin (set-var-meta! \"clojure.pprint\" \"emit-nl\" (jolt-hash-map)) (declare-var! \"clojure.pprint\" \"emit-nl\")))")
+              '(#f "clojure.pprint/emit-nl" #f))
+  (gate-check "prelude: another namespace's top-level form is gated on it"
+              (cls "(guard (e (#t #f)) (begin (image-register-fn-form! \"jfn$clojure.pprint/$9\" (image-fn-form-src \"(fn* [x] x)\") \"clojure.pprint\" (jolt-vector)) (jolt-invoke2 (var-deref \"clojure.core\" \"x\") 1 2)))")
+              '(#t #f "clojure.pprint"))
+  (gate-check "prelude: a form reaching into one other namespace is gated on it"
+              (cls "(guard (e (#t #f)) (let* ((a (var-deref \"clojure.core\" \"alter-var-root\")) (b (jolt-var \"clojure.pprint\" \"*print-pprint-dispatch*\")) (c (var-deref \"clojure.pprint\" \"simple-dispatch\"))) (jolt-invoke2 a b c)))")
+              '(#t #f "clojure.pprint"))
+  (gate-check "prelude: clojure.core's top-level form is always kept"
+              (cls "(guard (e (#t #f)) (jolt-invoke2 (var-deref \"clojure.core\" \"__import\") 1 2))")
+              '(#t #f #f)))
 
 (gate-summary "dce-refs")

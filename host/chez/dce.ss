@@ -21,7 +21,14 @@
 ;; or a constant) -- see dce-def-init-runs?. Optional, #f when not given: keep
 ;; records are roots anyway and prelude records are never rooted by it.
 (define (dce-rec keep? fqn refs str . init-runs)
-  (vector keep? fqn refs str (and (pair? init-runs) (car init-runs) #t)))
+  (vector keep? fqn refs str (and (pair? init-runs) (car init-runs) #t) #f))
+;; A top-level form of namespace NS other than clojure.core (a defmethod, a
+;; declare, a fn-form registration): it runs when NS loads, so it is kept, and
+;; its refs are roots, only when NS is live -- required (an "ns:NS" ref) or
+;; holding a reached def. See dce-reach.
+(define (dce-rec-gated refs str ns)
+  (vector #t #f refs str #f ns))
+(define (dce-rec-gate-ns r) (vector-ref r 5))
 (define (dce-rec-init-runs? r) (vector-ref r 4))
 (define (dce-rec-keep? r) (vector-ref r 0))
 (define (dce-rec-fqn r)   (vector-ref r 1))
@@ -56,12 +63,85 @@
          (> (jolt-count at) 0)
          (let ((last (jolt-peek at)))
            (and (string? last) (or (string=? last "&") (string=? last "varargs")))))))
+;; A require the graph can READ is baked: every (require 'a.b) and every ns
+;; form's clauses name their namespaces as constants, bld-require-closure walks
+;; them into the binary, and the call no-ops at startup because the namespace
+;; is already defined. A require whose argument is COMPUTED -- (require (symbol
+;; nm)), a plugin loaded by name, (require ns :reload) over shipped source --
+;; names a namespace the build never saw, so at run time it is a load from
+;; source: the compiler, and code the static graph cannot follow. Same for
+;; `use` and `load-libs`, and for `compile`, which recompiles unconditionally.
+;; A built binary that did this worked in 0.8.6 because every binary carried
+;; the compiler; with the verdict dropping it by default such a program died
+;; at the require on "variable jolt-aot-capture-file is not bound" (the loader
+;; refuses by name now, loader.ss ldr-need-compiler!, for the one way left to
+;; get there: a wrong :allow-dynamic vouch). The ref is the host entry that
+;; does the loading, jolt.host/load-namespace, which both lists carry.
+(define dce-kw-invoke (keyword #f "invoke"))
+(define dce-kw-args   (keyword #f "args"))
+(define dce-kw-quote  (keyword #f "quote"))
+(define dce-dynamic-load-ref "jolt.host/load-namespace")
+(define dce-load-by-name-fns
+  '("clojure.core/require" "clojure.core/use" "clojure.core/load-libs"))
+(define (dce-static-arg? a)
+  (let ((op (jolt-get a dce-kw-op)))
+    (or (eq? op dce-kw-const) (eq? op dce-kw-quote))))
+(define (dce-invoke-fqn node)
+  (let ((f (jolt-get node dce-kw-fn)))
+    (and (not (jolt-nil? f))
+         (eq? (jolt-get f dce-kw-op) dce-kw-var)
+         (string-append (jolt-get f dce-kw-ns) "/" (jolt-get f dce-kw-name)))))
+(define (dce-loader-fqn? fqn)
+  (or (string=? fqn "clojure.core/compile") (and (member fqn dce-load-by-name-fns) #t)))
+;; An INVOKE of one of them is static when every argument is a constant (and
+;; compile never is); the var in any other position -- (apply require specs),
+;; (run! require nss), a value handed on -- is a load by a name the graph
+;; cannot read, so it is dynamic wherever it is used.
+(define (dce-dynamic-load? node)
+  (let ((fqn (dce-invoke-fqn node)))
+    (and fqn
+         (dce-loader-fqn? fqn)
+         (or (string=? fqn "clojure.core/compile")
+             (let ((args (jolt-seq (jolt-get node dce-kw-args))))
+               (and (not (jolt-nil? args))
+                    (not (for-all dce-static-arg? (seq->list args)))))))))
+;; "ns:<name>" for every symbol in a static load's constant argument -- the
+;; namespace names, and harmlessly its aliases and :refer names too: an ns: ref
+;; only matters for a namespace with gated forms.
+(define (dce-ns-ref name) (string-append "ns:" name))
+(define dce-kw-form (keyword #f "form"))
+(define (dce-const-ns-refs v acc)
+  (cond ((symbol-t? v) (cons (dce-ns-ref (symbol-t-name v)) acc))
+        ((or (string? v) (keyword-t? v) (number? v) (char? v) (boolean? v) (jolt-nil? v)) acc)
+        (else
+         (let ((s (guard (e (#t jolt-nil)) (jolt-seq v))))
+           (if (jolt-nil? s)
+               acc
+               (fold-left (lambda (a x) (dce-const-ns-refs x a)) acc (seq->list s)))))))
 (define (dce-collect-refs acc node)
   (let ((op (jolt-get node dce-kw-op)))
     (cond ((or (eq? op dce-kw-var) (eq? op dce-kw-the-var))
-           (cons (string-append (jolt-get node dce-kw-ns) "/" (jolt-get node dce-kw-name)) acc))
+           (let ((fqn (string-append (jolt-get node dce-kw-ns) "/" (jolt-get node dce-kw-name))))
+             (if (dce-loader-fqn? fqn)
+                 (cons dce-dynamic-load-ref (cons fqn acc))
+                 (cons fqn acc))))
           ((and (eq? op dce-kw-ffi-fn) (dce-ffi-bare-varargs? node))
            (dce-reduce-children dce-collect-refs (cons dce-ffi-varargs-ref acc) node))
+          ((and (eq? op dce-kw-invoke) (dce-invoke-fqn node) (dce-loader-fqn? (dce-invoke-fqn node)))
+           ;; the callee var is counted as itself, never as a dynamic load; the
+           ;; arguments decide that, and are walked for what they reference
+           (let ((acc (cons (dce-invoke-fqn node)
+                            (if (dce-dynamic-load? node) (cons dce-dynamic-load-ref acc) acc))))
+             (let ((args (jolt-seq (jolt-get node dce-kw-args))))
+               (if (jolt-nil? args)
+                   acc
+                   ;; a static load names its namespaces: each is live (dce-reach)
+                   (let ((acc (if (dce-dynamic-load? node)
+                                  acc
+                                  (fold-left (lambda (a arg)
+                                               (dce-const-ns-refs (jolt-get arg dce-kw-form) a))
+                                             acc (seq->list args)))))
+                     (fold-left dce-collect-refs acc (seq->list args)))))))
           (else (dce-reduce-children dce-collect-refs acc node)))))
 
 ;; The fqn of a bare top-level def (the only prunable IR form), else #f.
@@ -93,7 +173,7 @@
   '("clojure.core/eval" "clojure.core/resolve" "clojure.core/ns-resolve"
     "clojure.core/requiring-resolve" "clojure.core/find-var" "clojure.core/intern"
     "clojure.core/load-string" "clojure.core/load-file" "clojure.core/load-reader"
-    "clojure.core/load"
+    "clojure.core/load" "jolt.host/eval-string"
     ;; Reflective enumeration — a program that walks a namespace's var table at
     ;; runtime via ns-publics/ns-interns/&c finds vars invisible to the static
     ;; IR graph, so any such reference bails the shake.
@@ -110,12 +190,16 @@
     ;; wrappers are one-line defns the inline pass splices into their callers,
     ;; after which only the host call is left in the caller's refs — and an
     ;; unspliced wrapper still reaches the host call through its own record.
-    "jolt.host/image-read" "jolt.host/image-restore-world!"))
+    "jolt.host/image-read" "jolt.host/image-restore-world!"
+    ;; A require/use/load-libs by a COMPUTED name, or `compile`: a load of source
+    ;; the graph never saw (dce-dynamic-load?, above).
+    "jolt.host/load-namespace"))
 
 ;; A reference that needs the analyzer/back end at runtime (compile-from-source). If
 ;; reachable code uses none of these, the compiler image is dropped from the binary —
-;; an AOT app is fully compiled. (resolve/require don't need it: resolve is a
-;; var-table lookup; a require of a baked ns no-ops.)
+;; an AOT app is fully compiled. (resolve doesn't need it: it is a var-table
+;; lookup; a require of a baked ns no-ops, and a require the build could not
+;; bake is a dce-dynamic-load ref.)
 ;;
 ;; NOTE: every CORE entry in dce-compile-refs (eval, load-string, …) is also a
 ;; dce-bail-ref -- the static graph cannot track what the compiler will compile,
@@ -123,17 +207,25 @@
 ;; missing -- so reaching one keeps the compiler AND everything else. The
 ;; converse does not hold: the two lists answer two questions. Bail is "can the
 ;; shake trust the graph"; compile is "does this program compile at run time".
-;; Writing an image needs the fasl writer in scheme.boot and shakes fine; a bare
-;; varargs FFI binding compiles a foreign-procedure per tail shape and shakes
-;; fine. A def :allow-dynamic vouches for is spared the bail for a RESOLUTION
-;; ref only: a ref that runs the compiler bails regardless, because the
-;; compiler image is direct-linked against the whole core and cannot run over
-;; a shaken one (dce-bail-scan). drop-compiler? is (and (not bail) (not
+;; Writing an image needs the fasl writer in scheme.boot and the back end's
+;; munge-name; a bare varargs FFI binding compiles a foreign-procedure per tail
+;; shape; Scheme text is eval'd by Chez. None of those resolve jolt vars by
+;; name, so the APP half still shakes -- but the compiler image they keep is
+;; direct-linked against the whole clojure.core (its own top-level forms run
+;; core fns at boot: jolt.op-registry's `keep`), so the CORE is kept whole
+;; (dce-shake). It once shook the core under a kept compiler and the binary
+;; died at boot on the first pruned core var. A def :allow-dynamic vouches for
+;; is spared the bail for a RESOLUTION ref and for a load by a COMPUTED name
+;; (jolt.host/load-namespace, the one compile ref a vouch covers): a ref that
+;; runs the compiler on code bails regardless, because eval'd code can name any
+;; core var (dce-bail-scan). drop-compiler? is (and (not bail) (not
 ;; needs-compiler)): a bail keeps the compiler too, since a requiring-resolve
 ;; may load and compile source at runtime.
 (define dce-compile-refs
   '("clojure.core/eval" "clojure.core/load-string" "clojure.core/load-file"
     "clojure.core/load-reader" "clojure.core/load"
+    ;; load-string without its *ns* binding, for a REPL's own entries
+    "jolt.host/eval-string"
     ;; Images. Restoring one compiles the fn SOURCES it carries (state-image.ss
     ;; image-compile-eval-seam), so a program that reads one back needs the
     ;; compiler as surely as one that evals; and WRITING one goes through the
@@ -148,16 +240,16 @@
     ;; top-level lookup and lives in the runtime half, so it is not one.
     "jolt.host/scheme-eval-string"
     ;; the bare varargs FFI binding, see dce-collect-refs
-    "jolt.host/ffi-varargs-compile"))
+    "jolt.host/ffi-varargs-compile"
+    ;; a require/use/load-libs by a computed name, or `compile` -- a load from
+    ;; source at run time, see dce-collect-refs
+    "jolt.host/load-namespace"))
 
 ;; clojure.core fns the runtime .ss shims reference by name (via var-deref) — they
 ;; aren't visible in the IR call graph, so seed them as roots. (Found by grepping the
 ;; runtime shims; run-dce-refs.ss's core-root guard now keeps this list honest — a
 ;; new shim reference that isn't here fails that gate instead of shipping a prunable
-;; var a tree-shaken app dereferences at runtime.) `send` is rooted because the STM
-;; commit path (refs.ss) dispatches every queued agent send — including send-off /
-;; send-via queued inside a dosync — through clojure.core/send, so an app that uses
-;; send-off in a transaction roots send-off but not send in its own IR.
+;; var a tree-shaken app dereferences at runtime.)
 (define dce-runtime-core-roots
   '("clojure.core/identity" "clojure.core/isa?" "clojure.core/line-seq"
     "clojure.core/make-hierarchy" "clojure.core/read" "clojure.core/read-string"
@@ -165,12 +257,14 @@
     ;; post-prelude's read-line wrapper routes a host reader in *in* to its own
     ;; readLine and closes over the overlay version for the reify reader
     "clojure.core/read-line"
-    "clojure.core/send"
     ;; the LispReader$StringReader shim (host-static-methods.ss) pulls the literal
     ;; off the reader it is handed, a line at a time, through the IReader method
     "clojure.core/-read-line"
      ;; post-prelude taxonomy wrappers close over the overlay versions
-     "clojure.core/ifn?" "clojure.core/seqable?" "clojure.core/inst-ms"
+     "clojure.core/ifn?" "clojure.core/seqable?"
+     ;; post-prelude's coll? (deftype and reify collections) closes over the
+     ;; overlay version too
+     "clojure.core/coll?"
      ;; post-prelude's native sequential? closes over the overlay version for
      ;; the exotic-value fallback
      "clojure.core/sequential?"
@@ -179,6 +273,8 @@
      "clojure.core/counted?"
     ;; the fn print form wraps the overlay __print1
     "clojure.core/__print1"
+    ;; load-reader (compile-eval.ss) drains its reader through slurp
+    "clojure.core/slurp"
     ;; the multimethod dispatch cache resolves the hierarchy value per call
     ;; (mm-current-hierarchy, multimethods.ss); mm-prefers? walks parents
     "clojure.core/global-hierarchy" "clojure.core/parents"
@@ -188,7 +284,21 @@
     ;; find's call sites lower to jolt-find2 (host-table.ss), which answers for a
     ;; native map itself and resolves find-other by name for every other type — so
     ;; an app that only ever calls find has no IR edge to it
-    "clojure.core/find-other"))
+    "clojure.core/find-other"
+    ;; java.util.TreeMap (java/tree-map.ss) makes its tree's sorted map with
+    ;; sorted-map-by; rt.ss names the comparison fns by name
+    "clojure.core/sorted-map-by"
+    "clojure.core/<" "clojure.core/<=" "clojure.core/>" "clojure.core/>="
+    ;; PersistentTreeMap/EMPTY and PersistentTreeSet/EMPTY (host-static-methods.ss)
+    ;; make their value with these, by name, on first read
+    "clojure.core/sorted-map" "clojure.core/sorted-set"
+    ;; the Persistent*/create statics (host-static-methods.ss) build with these
+    "clojure.core/sorted-set-by" "clojure.core/into" "clojure.core/map?"
+    ;; the printer hands each value to print-dup under *print-dup* (io-streams.ss)
+    "clojure.core/print-dup"
+    ;; FileTime.from(Instant) (nio-file.ss) reads the Instant's epoch millis
+    ;; through inst-ms, so fs/set-last-modified-time with an Instant needs it
+    "clojure.core/inst-ms"))
 
 ;; --- reading a minted blob (prelude.ss) into records ------------------------
 ;; The prelude is a flat list of (guard CLAUSE (def-var! "ns" "name" V)) forms (+ the
@@ -277,9 +387,9 @@
 ;; under one of their names is unsound.
 ;; A direct-linked seed def (bootstrap.ss) is minted as
 ;;   (begin [(image-register-fn-form! ...)... | (let* <quote pool> (image-register-fn-form! ...)...)]
-;;          (define jv$ns$name <init>)
-;;          (def-var-linked! "ns" "name" 'jv$ns$name jv$ns$name (lambda (v) (set! jv$ns$name v)) meta)
-;;          [(jolt-register-variadic! n jv$ns$name)])
+;;          (define jv$ns/name <init>)
+;;          (def-var-linked! "ns" "name" 'jv$ns/name jv$ns/name (lambda (v) (set! jv$ns/name v)) meta)
+;;          [(jolt-register-variadic! n jv$ns/name)])
 ;; — the same single-fqn def, so it prunes under that name too. The walk below
 ;; admits exactly these siblings, in this order; any other begin stays a keep form.
 (define (dce-def-var-form b)
@@ -310,6 +420,109 @@
             (car xs))))
     (else #f)))
 
+;; --- prelude form classification ----------------------------------------------
+;; Ops whose only effect is on the one var they name.
+(define dce-var-attached-ops
+  '(set-var-meta! declare-var! mark-macro! jv$clojure.core/attach-core-doc-meta!))
+;; FORM's statements: the body of its guard, with nested begins flattened.
+(define (dce-statements form)
+  (let flat ((xs (if (and (pair? form) (eq? (car form) 'guard) (pair? (cdr form)))
+                     (cddr form)
+                     (list form))))
+    (cond ((null? xs) '())
+          ((and (pair? (car xs)) (eq? (caar xs) 'begin))
+           (append (flat (cdar xs)) (flat (cdr xs))))
+          (else (cons (car xs) (flat (cdr xs)))))))
+;; A call through a linked var's jv$ binding is emitted through a local (backend
+;; calls.clj linked-call):
+;;   (let ((_lp$N jv$f) (_la$M <operand>) ...)
+;;     (if (#3%procedure? _lp$N) (_lp$N a ...) (jolt-invoke _lp$N a ...)))
+;; Read back as the plain (jv$f operand ...) it stands for, each _la$ temp
+;; replaced by the operand it binds, so a doc-metadata form is still seen as
+;; attaching to its one var. Any other form comes back unchanged.
+(define (dce-unlink-call x)
+  (define (prefixed? s pre)
+    (and (symbol? s)
+         (let ((t (symbol->string s)))
+           (and (fx>= (string-length t) (string-length pre))
+                (string=? (substring t 0 (string-length pre)) pre)))))
+  (define (binding? b) (and (pair? b) (pair? (cdr b)) (null? (cddr b)) (symbol? (car b))))
+  (or (and (pair? x) (eq? (car x) 'let)
+           (pair? (cdr x)) (list? (cadr x)) (pair? (cadr x)) (for-all binding? (cadr x))
+           (pair? (cddr x)) (null? (cdddr x))
+           (let* ((binds (cadr x)) (p (caar binds)) (callee (cadar binds)) (body (caddr x)))
+             (and (prefixed? p "_lp$") (prefixed? callee "jv$")
+                  (list? body) (= (length body) 4) (eq? (car body) 'if)
+                  (list? (caddr body)) (eq? (car (caddr body)) p)
+                  (cons callee
+                        (map (lambda (a)
+                               (let ((b (and (prefixed? a "_la$") (assq a (cdr binds)))))
+                                 (if b (cadr b) a)))
+                             (cdr (caddr body)))))))
+      x))
+(define (dce-var-op-target x0 ops)
+  (define x (dce-unlink-call x0))
+  (and (pair? x) (memq (car x) ops)
+       (pair? (cdr x)) (string? (cadr x)) (pair? (cddr x)) (string? (caddr x))
+       (string-append (cadr x) "/" (caddr x))))
+;; "ns/name" when every statement of FORM only attaches to that one var (its doc
+;; metadata, its declaration, its macro flag): such a form lives or dies with
+;; the var, as its def does. Without this, clojure.core's docstrings were kept
+;; for every var a shake dropped (295KB of prelude source).
+(define (dce-var-attached-fqn form)
+  (let ((xs (dce-statements form)))
+    (and (pair? xs)
+         (let ((t (dce-var-op-target (car xs) dce-var-attached-ops)))
+           (and t (for-all (lambda (x) (equal? (dce-var-op-target x dce-var-attached-ops) t)) (cdr xs))
+                t)))))
+;; The namespace FORM was compiled in, when it says: the ns of a fn form it
+;; registers, else of the first var it defines or attaches to; #f when none.
+(define dce-ns-ops (append '(def-var! def-var-with-meta! def-var-plain! def-var-linked!) dce-var-attached-ops))
+(define (dce-find-pair x pred)
+  (and (pair? x)
+       (if (pred x)
+           x
+           (let loop ((ys x))
+             (and (pair? ys)
+                  (or (dce-find-pair (car ys) pred) (loop (cdr ys))))))))
+;; With neither, REFS decide: a form that reaches into exactly one namespace
+;; besides clojure.core belongs to it -- pprint's
+;; (alter-var-root #'*print-pprint-dispatch* (constantly simple-dispatch))
+;; names no def of its own, and kept as core's it rooted all of pprint.
+(define (dce-refs-ns refs)
+  (let ((nss (fold-left (lambda (acc r)
+                          (let ((ns (dce-fqn-ns r)))
+                            (if (and ns (not (string=? ns "clojure.core")) (not (member ns acc)))
+                                (cons ns acc)
+                                acc)))
+                        '() refs)))
+    (and (= (length nss) 1) (car nss))))
+(define (dce-form-ns form refs)
+  (let ((reg (dce-find-pair form
+               (lambda (x) (and (eq? (car x) 'image-register-fn-form!)
+                                (list? x) (fx>= (length x) 4) (string? (cadddr x)))))))
+    (if reg
+        (cadddr reg)
+        (let ((op (dce-find-pair form (lambda (x) (dce-var-op-target x dce-ns-ops)))))
+          (if op (cadr (dce-unlink-call op)) (dce-refs-ns refs))))))
+;; One prelude FORM as a DCE record: a def is prunable by its var; a form that
+;; only attaches to one var is prunable by that var; another namespace's
+;; top-level form is gated on the namespace (dce-rec-gated); the rest
+;; (clojure.core's own effects) is always kept.
+(define (dce-blob-form-record form)
+  (let ((b (dce-unwrap form))
+        (str (with-output-to-string (lambda () (write form))))
+        (refs (dce-sexp-refs form '())))
+    (let ((d (dce-def-var-form b)))
+      (cond
+        (d (dce-rec #f (string-append (cadr d) "/" (caddr d)) refs str))
+        ((dce-var-attached-fqn form) => (lambda (fqn) (dce-rec #f fqn refs str)))
+        (else
+         (let ((ns (dce-form-ns form refs)))
+           (if (and ns (not (string=? ns "clojure.core")))
+               (dce-rec-gated refs str ns)
+               (dce-rec #t #f refs str))))))))
+
 ;; str re-serializes the read form (compiled identically; comments/whitespace are
 ;; irrelevant).
 (define (dce-blob-records path)
@@ -332,24 +545,16 @@
         (let ((form (if (null? forms) (eof-object) (car forms))))
           (if (eof-object? form)
               (reverse acc)
-              (let ((b (dce-unwrap form))
-                    (str (with-output-to-string (lambda () (write form))))
-                    (refs (dce-sexp-refs form '())))
+              (let ((r (dce-blob-form-record form)))
                 ;; the shaken prelude is this re-serialization — a datum that
                 ;; does not round-trip (shared structure, unwritable value)
                 ;; would silently corrupt clojure.core, so prove it reads back
                 ;; identical before using it.
-                (unless (equal? form (with-input-from-string str read))
+                (unless (equal? form (with-input-from-string (dce-rec-str r) read))
                   (error 'jolt-build
                          "tree-shake: a prelude form does not round-trip through write/read"
                          (if (pair? form) (car form) form)))
-                (loop (cons
-                         (let ((d (dce-def-var-form b)))
-                           (if d
-                               (dce-rec #f (string-append (cadr d) "/" (caddr d)) refs str)
-                               (dce-rec #t #f refs str)))
-                        acc)
-                      (cdr forms))))))))))
+                (loop (cons r acc) (cdr forms))))))))))
 
 ;; A reader fn reached ONLY via runtime (read-string "#my/tag ..") resolves through
 ;; *data-readers* var-deref — invisible to the IR graph. The baked *data-readers* map
@@ -408,18 +613,27 @@
 ;; spliced set for what the binary keeps, so a kept callee's load-time var
 ;; lookups still find every def they name.
 ;; inline-spliced-fqns is host-contract.ss; loaded well before build.ss loads this.
+;; A gated record's refs are not roots here: they go into GATED, ns -> refs,
+;; for dce-reach to add once the namespace is live.
 (define (dce-build-graph records entry-main)
   (let ((edges (make-hashtable string-hash string=?))
+        (gated (make-hashtable string-hash string=?))
         (roots (append (dce-data-reader-roots)
                        (cons entry-main dce-runtime-core-roots))))
     (for-each (lambda (r)
-                (if (dce-rec-keep? r)
-                    (set! roots (append (dce-rec-refs r) roots))
-                    (hashtable-update! edges (dce-rec-fqn r)
-                      (lambda (old) (append (dce-rec-refs r) old))
-                      '())))
+                (cond
+                  ((dce-rec-gate-ns r)
+                   => (lambda (ns)
+                        (hashtable-update! gated ns
+                          (lambda (old) (append (dce-rec-refs r) old)) '())))
+                  ((dce-rec-keep? r)
+                   (set! roots (append (dce-rec-refs r) roots)))
+                  (else
+                   (hashtable-update! edges (dce-rec-fqn r)
+                     (lambda (old) (append (dce-rec-refs r) old))
+                     '()))))
               records)
-    (values edges roots (inline-spliced-fqns))))
+    (values edges roots (inline-spliced-fqns) gated)))
 
 ;; Closure of roots over edges -> a reached set (hashtable fqn -> #t). The append
 ;; copies only the visited node's OWN edge list and shares (cdr work) — append
@@ -437,8 +651,40 @@
                      (dfs (append (or (hashtable-ref edges fq #f) '()) (cdr work))))))))
     reached))
 
+;; The reach with namespace gating: a namespace with gated forms is live when
+;; an "ns:NS" ref is reached (a require names it) or a def in it is, and then
+;; its gated refs are roots too -- to a fixpoint, since they reach further. A
+;; live namespace is recorded in the answer as its "ns:NS" key, which is what
+;; dce-rec-reached? reads for a gated record.
+(define (dce-fqn-ns fqn)
+  (let loop ((i 0))
+    (cond ((fx= i (string-length fqn)) #f)
+          ((char=? (string-ref fqn i) #\/) (substring fqn 0 i))
+          (else (loop (fx+ i 1))))))
+(define (dce-ns-ref-ns k)
+  (and (fx> (string-length k) 3) (string=? (substring k 0 3) "ns:") (substring k 3 (string-length k))))
+(define (dce-reach edges roots gated)
+  (let loop ((roots roots) (live '()))
+    (let* ((reached (dce-reachable edges roots))
+           (new (fold-left
+                  (lambda (acc k)
+                    (let ((ns (or (dce-ns-ref-ns k) (dce-fqn-ns k))))
+                      (if (and ns (hashtable-contains? gated ns)
+                               (not (member ns live)) (not (member ns acc)))
+                          (cons ns acc)
+                          acc)))
+                  '() (vector->list (hashtable-keys reached)))))
+      (if (null? new)
+          (begin
+            (for-each (lambda (ns) (hashtable-set! reached (dce-ns-ref ns) #t)) live)
+            reached)
+          (loop (fold-left (lambda (rs ns) (append (hashtable-ref gated ns '()) rs)) roots new)
+                (append new live))))))
+
 (define (dce-rec-reached? r reached)
-  (or (dce-rec-keep? r) (hashtable-ref reached (dce-rec-fqn r) #f)))
+  (cond ((dce-rec-gate-ns r) => (lambda (ns) (hashtable-ref reached (dce-ns-ref ns) #f)))
+        ((dce-rec-keep? r) #t)
+        (else (hashtable-ref reached (dce-rec-fqn r) #f))))
 
 ;; Scan the KEPT records: does any resolve a var at runtime (bail), and does any need
 ;; the compiler? Returns (values bail? bail-why bail-hint needs-compiler?). bail-why
@@ -460,7 +706,7 @@
 ;; caller of a spliced helper, not the helper — which is why the hint prints the
 ;; name rather than leaving it to the reader to derive.
 (define (dce-bail-scan records reached allow)
-  (let ((bail #f) (why '()) (hint '()) (needs-compiler #f)
+  (let ((bail #f) (why '()) (hint '()) (needs-compiler #f) (compile-why '())
         (bail-ht (make-hashtable string-hash string=?))
         (compile-ht (make-hashtable string-hash string=?))
         (allow-ht (make-hashtable string-hash string=?)))
@@ -472,29 +718,52 @@
         (let ((fqn (dce-rec-fqn r)))
           (when (dce-rec-reached? r reached)
             ;; :allow-dynamic vouches for a RESOLUTION the graph cannot follow
-            ;; (resolve, requiring-resolve, ns-publics ...). It cannot vouch for
-            ;; a ref that RUNS the compiler -- eval, load-string, an image
-            ;; restore -- because the compiler image is direct-linked against
-            ;; the whole core and cannot run over a shaken one (an allowed eval
-            ;; used to shake, and died on a pruned core def inside the
-            ;; compiler). So an allowed def bails on those still, and the hint
-            ;; does not offer to allow it: nothing the key says would help.
-            (let ((allowed? (and fqn (hashtable-ref allow-ht fqn #f))))
-            (for-each (lambda (ref)
-                        (when (and (hashtable-ref bail-ht ref #f)
-                                   (or (not allowed?) (hashtable-ref compile-ht ref #f)))
-                          (set! bail #t)
-                          (let ((pair (cons (or fqn "<form>") ref)))
-                            (when (and (< (length why) 6) (not (member pair why)))
-                              (set! why (cons pair why))))
-                          (when (and fqn (not (member fqn hint))
-                                     (not (hashtable-ref compile-ht ref #f)))
-                            (set! hint (cons fqn hint)))))
-                      (dce-rec-refs r)))
-            (when (ormap (lambda (ref) (and (hashtable-ref compile-ht ref #f) #t)) (dce-rec-refs r))
-              (set! needs-compiler #t)))))
+            ;; (resolve, requiring-resolve, ns-publics ...) and for a load by a
+            ;; COMPUTED name (jolt.host/load-namespace): both are the one
+            ;; assertion that the site never runs in the binary, or names only
+            ;; what the build baked, and spec.gen's dynaload is exactly that
+            ;; pair in one def -- a vouch that covered its resolve but not its
+            ;; require bailed again on the key its own hint had printed. It
+            ;; cannot vouch for a ref that RUNS the compiler on code -- eval,
+            ;; load-string, an image restore -- because the compiler image is
+            ;; direct-linked against the whole core and cannot run over a
+            ;; shaken one (an allowed eval used to shake, and died on a pruned
+            ;; core def inside the compiler). So an allowed def bails on those
+            ;; still, and a def whose bail includes one gets no hint at all,
+            ;; whatever else it references: a key that names it would not
+            ;; proceed.
+            (let* ((allowed? (and fqn (hashtable-ref allow-ht fqn #f)))
+                   (refs (dce-rec-refs r))
+                   ;; a bail ref no vouch covers
+                   (blocks? (lambda (ref)
+                              (and (hashtable-ref bail-ht ref #f)
+                                   (hashtable-ref compile-ht ref #f)
+                                   (not (string=? ref dce-dynamic-load-ref)))))
+                   (hintable? (and fqn (not (ormap blocks? refs)))))
+              (for-each (lambda (ref)
+                          (when (and (hashtable-ref bail-ht ref #f)
+                                     (or (not allowed?) (blocks? ref)))
+                            (set! bail #t)
+                            (let ((pair (cons (or fqn "<form>") ref)))
+                              (when (and (< (length why) 6) (not (member pair why)))
+                                (set! why (cons pair why))))
+                            (when (and hintable? (not (member fqn hint)))
+                              (set! hint (cons fqn hint)))))
+                        refs)
+              ;; the vouched load is the one compile ref a vouch spares: a site
+              ;; that never runs needs no compiler. Every other compile ref
+              ;; keeps it, vouched or not.
+              (for-each (lambda (ref)
+                          (when (and (hashtable-ref compile-ht ref #f)
+                                     (not (and allowed? (string=? ref dce-dynamic-load-ref))))
+                            (set! needs-compiler #t)
+                            ;; named in the shake's diagnostic, like a bail's why
+                            (let ((pair (cons (or fqn "<form>") ref)))
+                              (when (and (< (length compile-why) 6) (not (member pair compile-why)))
+                                (set! compile-why (cons pair compile-why))))))
+                        refs)))))
       records)
-    (values bail (reverse why) (reverse hint) needs-compiler)))
+    (values bail (reverse why) (reverse hint) needs-compiler (reverse compile-why))))
 
 ;; Kept records -> (values kept-strings n-defs n-kept-defs).
 (define (dce-partition records reached)
@@ -520,44 +789,58 @@
           (map (lambda (r) (and (dce-rec-init-runs? r) (dce-rec-fqn r))) records)))
 (define (dce-needs-compiler? core-records app-records entry-main allow)
   (let ((all (append core-records app-records)))
-    (let-values (((edges roots spliced) (dce-build-graph all entry-main)))
+    (let-values (((edges roots spliced gated) (dce-build-graph all entry-main)))
       ;; Nothing is pruned in this build, so every app def whose init RUNS at
       ;; load is a root, not only what -main reaches: an unreferenced
       ;; (def x (eval ...)) needs the compiler as surely as -main calling it,
       ;; and rooted at -main alone the binary booted from petite and died in
       ;; that def's init. A defn only binds (dce-def-init-runs?), so a library
       ;; that DEFINES an eval-calling fn nobody reaches drops it still.
-      (let ((reached (dce-reachable edges (append (dce-app-init-roots app-records) roots))))
-        (let-values (((bail why hint needs-compiler) (dce-bail-scan all reached allow)))
+      (let ((reached (dce-reach edges (append (dce-app-init-roots app-records) roots) gated)))
+        (let-values (((bail why hint needs-compiler compile-why) (dce-bail-scan all reached allow)))
           (or bail needs-compiler))))))
 
-;; Returns (values core-strs app-strs drop-compiler?). core-strs is #f on a bail,
-;; signalling "inline prelude.ss unshaken" + keep the compiler. allow: see
-;; dce-bail-scan. On a bail the diagnostic ends with the deps.edn key that would
-;; allow every def it named, so the path from "skipped" to "kept" is one paste.
+;; Returns (values core-strs app-strs drop-compiler?). core-strs is #f when the
+;; prelude is inlined unshaken: on a bail (everything kept, the compiler too),
+;; and under a kept compiler (the app half pruned, the core whole -- the
+;; compiler image is direct-linked against all of clojure.core and its own
+;; top-level forms call core fns at boot, so it cannot load over a shaken
+;; core). allow: see dce-bail-scan. On a bail the diagnostic ends with the
+;; deps.edn key that would allow every def it named, so the path from
+;; "skipped" to "kept" is one paste.
 (define (dce-shake core-records app-records entry-main allow)
-  (let-values (((edges roots spliced)
+  (let-values (((edges roots spliced gated)
                 (dce-build-graph (append core-records app-records) entry-main)))
-    (let* ((reached (dce-reachable edges roots))
+    (let* ((reached (dce-reach edges roots gated))
            ;; what the binary keeps: the reachable code, plus the spliced
            ;; callees kept for frame identity closed over what they reference
            (kept (if (null? spliced)
                      reached
-                     (dce-reachable edges (append spliced roots)))))
-      (let-values (((bail why hint needs-compiler)
+                     (dce-reach edges (append spliced roots) gated))))
+      (let-values (((bail why hint needs-compiler compile-why)
                     (dce-bail-scan (append core-records app-records) reached allow)))
         (let ((drop-compiler? (and (not bail) (not needs-compiler))))
-          (if bail
-              (begin
-                (display "jolt build: tree-shake skipped (reachable code resolves vars at runtime):\n")
-                (for-each (lambda (w) (display (string-append "  " (car w) " -> " (cdr w) "\n"))) why)
-                (unless (null? hint)
-                  (display "to proceed, if these never run in the built binary, add to deps.edn:\n")
-                  (display (string-append "  :jolt/tree-shake {:allow-dynamic [" (jolt-str-join hint) "]}\n")))
-                (values #f (map dce-rec-str app-records) drop-compiler?))
-              (let-values (((core-strs cn ck) (dce-partition core-records kept))
-                           ((app-strs an ak) (dce-partition app-records kept)))
-                (display (string-append "jolt build: tree-shake kept " (number->string (+ ck ak))
-                                        " of " (number->string (+ cn an)) " defs (core "
-                                        (number->string ck) "/" (number->string cn) ")\n"))
-                (values core-strs app-strs drop-compiler?))))))))
+          (cond
+            (bail
+             (display "jolt build: tree-shake skipped (reachable code resolves vars at runtime):\n")
+             (for-each (lambda (w) (display (string-append "  " (car w) " -> " (cdr w) "\n"))) why)
+             (unless (null? hint)
+               (display "to proceed, if these never run in the built binary, add to deps.edn:\n")
+               (display (string-append "  :jolt/tree-shake {:allow-dynamic [" (jolt-str-join hint) "]}\n")))
+             (values #f (map dce-rec-str app-records) drop-compiler?))
+            (needs-compiler
+             (let-values (((app-strs an ak) (dce-partition app-records kept)))
+               (display "jolt build: tree-shake: core kept whole (the program compiles at run time):\n")
+               (for-each (lambda (w) (display (string-append "  " (car w) " -> " (cdr w) "\n"))) compile-why)
+               (display (string-append "jolt build: tree-shake kept " (number->string ak)
+                                       " of " (number->string an) " app defs (core "
+                                       (number->string (length (filter dce-rec-fqn core-records)))
+                                       " unshaken)\n"))
+               (values #f app-strs drop-compiler?)))
+            (else
+             (let-values (((core-strs cn ck) (dce-partition core-records kept))
+                          ((app-strs an ak) (dce-partition app-records kept)))
+               (display (string-append "jolt build: tree-shake kept " (number->string (+ ck ak))
+                                       " of " (number->string (+ cn an)) " defs (core "
+                                       (number->string ck) "/" (number->string cn) ")\n"))
+               (values core-strs app-strs drop-compiler?)))))))))

@@ -69,6 +69,52 @@ cat > "$work/src/app/tailredef.clj" <<'EOF'
   (boom 1))
 EOF
 
+# A tail call into host code that calls back, then a throw that is not in tail
+# position. The slot still holds the caller's pair at the throw, and it is neither
+# the innermost frame nor a reason to invent the caller's only tail caller.
+cat > "$work/src/app/hostcb.clj" <<'EOF'
+(ns app.hostcb)
+
+(defn boom []
+  (let [e (ex-info "from boom" {})]
+    (+ 1 (throw e))))
+
+(defn via-host [f]
+  (with-bindings* {} f))
+
+(defn only-tail-caller [f]
+  (via-host f))
+
+(defn -main [& _]
+  (println "before")
+  (via-host boom)
+  (println "after"))
+EOF
+
+# A throw that was caught is over: the host fault after it is fault's, and neither
+# thrower is on the stack by then. Both a tail and a non-tail throw stored a site.
+cat > "$work/src/app/caught.clj" <<'EOF'
+(ns app.caught)
+
+(defn tail-thrower []
+  (let [e (ex-info "x" {}) y 1]
+    (throw e)))
+
+(defn nontail-thrower []
+  (let [e (ex-info "x" {})]
+    (+ 1 (throw e))))
+
+(defn fault [thrower]
+  (try (thrower) (catch Exception _ nil))
+  (let [z (count (str "a"))]
+    (+ 1 (/ 1 (dec z)))))
+
+(defn -main [which & _]
+  (println "before")
+  (println (fault (if (= which "tail") tail-thrower nontail-thrower)))
+  (println "after"))
+EOF
+
 run_app() {   # run_app <ns> [env-assignment]; prints combined output
   ( cd "$work" && env $2 "$joltabs" run -m "$1" 2>&1 )
 }
@@ -314,6 +360,19 @@ echo "trace smoke: a host fault still maps fn and line"
 out_hf="$(run_app app.hostfault)"
 expect_match "hostfault: the faulting fn is named at its line" "$out_hf" 'app\.hostfault/kaboom (.*src/app/hostfault\.clj:3)'
 expect_match "hostfault: the caller is present" "$out_hf" 'app\.hostfault/-main'
+# ...and the same fault through the boxed kinds' helper (jolt-vaget): an array
+# a constructor made is typed, so its read is a helper call in tail position,
+# which has to be sited like any other call or the fn's frame is gone.
+cat > "$work/src/app/hostfault2.clj" <<'EOF'
+(ns app.hostfault2)
+(defn kaboom [n]
+  (aget (long-array 3) n))
+(defn -main [& _]
+  (println "before")
+  (println (kaboom 10)))
+EOF
+out_hf2="$(run_app app.hostfault2)"
+expect_match "hostfault: a long-array read names the fn at its line" "$out_hf2" 'app\.hostfault2/kaboom (.*src/app/hostfault2\.clj:3)'
 
 # R3 (bead jolt-230w): a chain at EVERY spine level, not just the innermost.
 # dive tail-calls mid (rib on -main's callee frame), mid calls hop non-tail
@@ -341,6 +400,14 @@ echo "trace smoke: JOLT_TRACE=0 opts out"
 out_off="$(run_app app.tail JOLT_TRACE=0)"
 expect_match "still reports the message" "$out_off" 'Unhandled exception (ArithmeticException): Divide by zero'
 expect_no_match "no history frames when opted out" "$out_off" 'app\.tail/boom'
+
+# --no-trace is the same switch as an option, taken by the launcher ahead of the
+# command. Its own cache dir, so a fasl compiled traced by an earlier case
+# cannot answer for the untraced run.
+echo "trace smoke: --no-trace opts out"
+out_nt="$( cd "$work" && env JOLT_CACHE_DIR="$work/.nt-cache" "$joltabs" --no-trace run -m app.tail 2>&1 )"
+expect_match "--no-trace: still reports the message" "$out_nt" 'Unhandled exception (ArithmeticException): Divide by zero'
+expect_no_match "--no-trace: no history frames" "$out_nt" 'app\.tail/boom'
 
 # Whether tracing is on changes the code the emitter produces — the entry prologue
 # and the per-call save/restore are baked in at compile time. So a cached fasl is
@@ -457,27 +524,298 @@ expect_match "execution continued past every catch" "$pst" 'DONE'
 # into the logical ones (jolt-mbcm.7). These rows are that parity, so they assert
 # the SAME two frames the `jolt run` rows above do -- if inline attribution
 # regresses, the built binary reports app.tail/-main at line 4 and both fail.
+# A caught throw keeps the fn that threw when the chain into it went through a
+# fn value: (f) inside a try, in a fn called non-tail. mb tail-calls `/`, the
+# anonymous fn tail-calls mb, so neither has a frame; the site pair mb stored is
+# all that names it, and it was dropped because nothing registered at the try's
+# line names mb (jolt-gqtdc). And its mirror: a callback that returned into core
+# code before core threw is NOT a frame of that throw.
+cat > "$work/src/app/faultcatch.clj" <<'EOF'
+(ns app.faultcatch)
+(defn caught [f] (try (f) nil (catch Throwable t t)))
+(defn mb [x]
+  (let [z (+ x 1)]
+    (/ z 0)))
+(defn fr2 [f] (let [t (caught f)] t))
+(defn names [t] (mapv #(str (.getClassName %) ":" (.getLineNumber %)) (.getStackTrace t)))
+(defn cb [x] (inc x))
+(defn into-map [] (into {} (map cb [1 2])))
+(defn validated [x] (inc x))
+(defn swapper [] (swap! (atom 0 :validator neg?) validated))
+(defn -main [& _]
+  (println "top" (names (caught #(mb 1))))
+  (println "nested" (names (fr2 #(mb 1))))
+  (println "residue" (names (caught into-map)))
+  (println "validator" (names (caught swapper))))
+EOF
+echo "trace smoke: a caught throw behind a fn value keeps its thrower; a returned callback is no frame"
+out_fc="$(run_app app.faultcatch)"
+expect_match "faultcatch: top-level catch names mb" "$out_fc" '^top \[app\.faultcatch\$mb:5 '
+expect_match "faultcatch: a catch in a non-tail-called fn names mb first" "$out_fc" '^nested \[app\.faultcatch\$mb:5 '
+expect_match "faultcatch: ...then the fn the try sits in" "$out_fc" '^nested .*app\.faultcatch\$fr2:6'
+expect_match "faultcatch: core's throw after a callback returned starts at its caller" "$out_fc" '^residue \[app\.faultcatch\$into_map:9'
+expect_no_match "faultcatch: ...and the returned callback is not in it" "$out_fc" '^residue .*\$cb:'
+expect_match "faultcatch: a failed validator starts at swap!'s caller" "$out_fc" '^validator \[app\.faultcatch\$swapper:11'
+expect_no_match "faultcatch: ...and the swapped fn is not in it" "$out_fc" '^validator .*\$validated:'
+
+# A built binary names a frame's file by its classpath name (app/tail.clj): it
+# has no source roots to say where that file was, and the name is the same
+# wherever it was built.
 echo "trace smoke: a built binary traces by default"
 ( cd "$work" && "$joltabs" build -m app.tail -o tailbin >/dev/null 2>&1 )
 out_bt="$("$work/tailbin" 2>&1)"
-expect_match "built: the spliced callee is named at its own line" "$out_bt" 'app\.tail/boom (.*src/app/tail\.clj:4)'
-expect_match "built: and its caller at the call site" "$out_bt" 'app\.tail/-main (.*src/app/tail\.clj:8)'
+expect_match "built: the spliced callee is named at its own line" "$out_bt" 'app\.tail/boom (app/tail\.clj:4)'
+expect_match "built: and its caller at the call site" "$out_bt" 'app\.tail/-main (app/tail\.clj:8)'
+
+# Rebinding comp takes the ordinary fallback at the fused filter/map site.
+# A throw there points to the call to comp, one line below into.
+cat > "$work/src/app/filtertrace.clj" <<'EOF'
+(ns app.filtertrace)
+(defn ^:redef widths [rows]
+  (into []
+        (comp
+          (filter sequential?)
+          (map count))
+        rows))
+(defn broken-comp [_ _] (throw (ex-info "broken comp" {})))
+(defn -main [& _]
+  (with-redefs [clojure.core/comp broken-comp]
+    (println (widths [[1] [2]]))))
+EOF
+( cd "$work" && "$joltabs" build -m app.filtertrace -o filtertracebin >/dev/null 2>&1 )
+out_xf="$("$work/filtertracebin" 2>&1)"
+expect_match "built: rebound comp points to its own call in the pipeline" "$out_xf" 'app\.filtertrace/widths (app/filtertrace\.clj:4)'
+
+# A rebound clojure.string/replace runs inside the header builder's
+# collecting step, which is the reducer's own body emitted under the
+# literal's frame name. Whatever the root does there, the throwable is the
+# one the ordinary driver produces for a map the builder declines: the same
+# :via, :trace and data. The roots cover a throwing fn, a host fn's type
+# error (subs), a type error from a core fn, IFn and procedure arity errors
+# and a value that is not an IFn. Each throws on the first entry, so the two
+# maps differ only in whether the builder admits them.
+cat > "$work/src/app/kvtrace.clj" <<'EOF'
+(ns app.kvtrace
+  (:require [clojure.string :as string]))
+(defn ^:redef headers [m]
+  (reduce-kv (fn [a k v]
+               (assoc a k (string/replace v "x" "y")))
+             {} m))
+(defn explode [s _ _] (throw (ex-info "changed root" {:s s})))
+(def roots
+  [["explode" explode] ["subs" subs] ["assoc" assoc]
+   ["keyword" :replacement] ["fn" (fn [_ _] "wrong arity")] ["long" 42]])
+(defn -main [& [mode]]
+  (let [m (if (= "ordinary" mode)
+            (array-map :a "ax" :b "bx")
+            (array-map :a "ax" :b "bx" :c "cx"))]
+    (println "KVGUARD" ((jolt.host/scheme-proc "jolt-reduce-kv-builder-source?") m))
+    (doseq [[label root] roots]
+      (try (with-redefs [string/replace root] (headers m))
+           (catch Throwable e
+             (println "KVTRACE" label (pr-str (Throwable->map e))))))))
+EOF
+( cd "$work" && "$joltabs" build -m app.kvtrace -o kvtracebin >/dev/null 2>&1 )
+calls="$(grep -hoF '(jolt-reduce-kv-build ' "$work/kvtracebin.build"/app-[0-9]*.ss | wc -l | tr -d '[:space:]')"
+expect_match "built: the header reducer emits its builder" "$calls" '^1$'
+kv_default="$("$work/kvtracebin" 2>&1)"
+kv_ordinary="$("$work/kvtracebin" ordinary 2>&1)"
+expect_match "built: the builder admits the three-entry header map" "$kv_default" '^KVGUARD true$'
+expect_match "built: it declines a two-entry map" "$kv_ordinary" '^KVGUARD false$'
+printf '%s\n' "$kv_default" | grep '^KVTRACE' > "$work/kvtrace.default" || true
+printf '%s\n' "$kv_ordinary" | grep '^KVTRACE' > "$work/kvtrace.ordinary" || true
+kv_maps="$(cat "$work/kvtrace.default")"
+expect_match "built: every rebound root threw" "$(wc -l < "$work/kvtrace.default" | tr -d '[:space:]')" '^6$'
+if cmp -s "$work/kvtrace.default" "$work/kvtrace.ordinary"; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: built: the builder's step throws what the ordinary driver throws"
+  diff "$work/kvtrace.ordinary" "$work/kvtrace.default"
+  fails=$((fails + 1))
+fi
+expect_match "built: a throwing root is innermost, above the reducer" "$kv_maps" \
+  '^KVTRACE explode .*:trace \[\[app\.kvtrace\$explode invoke [^]]*\] \[app\.kvtrace\$headers\$fn__[0-9][0-9]* invoke'
+expect_match "built: a host fn's type error is at the reducer" "$kv_maps" \
+  '^KVTRACE subs .*:at \[app\.kvtrace\$headers\$fn__[0-9][0-9]* invoke.*:trace \[\[app\.kvtrace\$headers\$fn__[0-9][0-9]* invoke'
+expect_no_match "built: no step reports the tail-called headers frame" "$kv_maps" 'app\.kvtrace\$headers invoke'
+
+# A full Chez continuation may return to a callback after the reduction has
+# advanced or finished. Test both AOT paths and check which one was emitted.
+cat > "$work/src/app/filterreentry.clj" <<'EOF'
+(ns app.filterreentry (:require [jolt.scheme :as scheme]))
+
+(def capture (scheme/proc "call/cc"))
+
+(defn ^:redef collect-rows [pred mapper rows]
+  (into [] (comp (filter pred) (map mapper)) rows))
+
+(defn mapper-reentry []
+  (let [saved (atom nil)
+        results (atom [])
+        out (collect-rows identity
+                          (fn [x]
+                            (if (= x 2)
+                              (capture (fn [k] (reset! saved k) :first))
+                              x))
+                          [1 2])
+        completed (swap! results conj out)]
+    (case (count completed)
+      1 (@saved :second)
+      2 (@saved :third)
+      (assert (= [[1 :first] [1 :second] [1 :third]] completed)))))
+
+(defn predicate-reentry []
+  (let [saved (atom nil)
+        resumed? (atom false)
+        visited (atom [])
+        rows (subvec (vec (range 132)) 33 99)
+        out (collect-rows (fn [x]
+                            (if (= x 62)
+                              (capture (fn [k] (reset! saved k) true))
+                              true))
+                          (fn [x]
+                            (swap! visited conj x)
+                            (when (and (= x 96) (compare-and-set! resumed? false true))
+                              (@saved false))
+                            x)
+                          rows)]
+    (assert (= (into (vec (range 33 62)) (range 63 99)) out))
+    (assert (= (into (vec (range 33 97)) (range 63 99)) @visited))))
+
+(deftype CapturingRow [saved]
+  clojure.lang.Sequential
+  clojure.lang.Counted
+  (count [_] (capture (fn [k] (reset! saved k) 2))))
+
+(defn ^:redef widths [rows]
+  (into [] (comp (filter sequential?) (map count)) rows))
+
+(defn count-reentry []
+  (let [saved (atom nil)
+        results (atom [])
+        out (widths [[1] (CapturingRow. saved) (list 1 2 3)])
+        completed (swap! results conj out)]
+    (if (= 1 (count completed))
+      (@saved 9)
+      (assert (= [[1 2 3] [1 9 3]] completed)))))
+
+(defn -main [which & _]
+  (case which
+    "mapper" (mapper-reentry)
+    "predicate" (predicate-reentry)
+    "count" (count-reentry))
+  (println "REENTRY" which))
+EOF
+echo "trace smoke: resuming inside a built filter/map keeps the captured output prefix"
+for mode in fused ordinary; do
+  case "$mode" in
+    fused) set -- --opt ;;
+    ordinary) set -- --opt --no-direct-link ;;
+  esac
+  reentrybin="$work/reentry-$mode"
+  if out_reentry="$(cd "$work" && "$joltabs" build "$@" -m app.filterreentry -o "$reentrybin" 2>&1)"; then
+    calls="$(grep -hoF '(jolt-vector-filter-map ' "$reentrybin.build"/app-[0-9]*.ss | wc -l | tr -d '[:space:]')"
+    if [ "$mode" = fused ]; then
+      expect_match "built: both filter/map re-entry sites exercise fusion" "$calls" '^2$'
+    else
+      expect_match "built: filter/map re-entry ordinary control skips fusion" "$calls" '^0$'
+    fi
+    for callback in mapper predicate count; do
+      if out_reentry="$("$reentrybin" "$callback" 2>&1)"; then
+        expect_match "built: $mode $callback re-entry" "$out_reentry" "^REENTRY $callback\$"
+      else
+        printf '  FAIL: %s %s re-entry exited nonzero\n%s\n' "$mode" "$callback" "$out_reentry"
+        fails=$((fails + 1))
+      fi
+    done
+  else
+    printf '  FAIL: %s re-entry build\n%s\n' "$mode" "$out_reentry"
+    fails=$((fails + 1))
+  fi
+done
 
 # The same shape where the callee CANNOT be spliced (^:redef stays var-routed):
 # a real frame, not a reconstructed one. Without this row the block above would
 # pass on a build that had stopped inlining altogether.
 ( cd "$work" && "$joltabs" build -m app.tailredef -o tailredefbin >/dev/null 2>&1 )
 out_rd="$("$work/tailredefbin" 2>&1)"
-expect_match "built: a ^:redef callee keeps its own frame at its line" "$out_rd" 'app\.tailredef/boom (.*src/app/tailredef\.clj:4)'
-expect_match "built: and its caller at the call site" "$out_rd" 'app\.tailredef/-main (.*src/app/tailredef\.clj:8)'
+expect_match "built: a ^:redef callee keeps its own frame at its line" "$out_rd" 'app\.tailredef/boom (app/tailredef\.clj:4)'
+expect_match "built: and its caller at the call site" "$out_rd" 'app\.tailredef/-main (app/tailredef\.clj:8)'
+# A custom assertion reads its own stack before do-report. Keep the test body's
+# frame through is's binding, including the catch path, and register a built
+# deftest's source even when its def is nested in a macro-generated do.
+cat > "$work/src/app/stacklocation.clj" <<'EOF'
+(ns app.stacklocation
+  (:require [clojure.test :as t] [clojure.string :as str]))
+(defn ^:redef location []
+  (let [s (first (drop-while
+                  #(let [c (.getClassName %)]
+                     (or (str/starts-with? c "java.lang.")
+                         (str/starts-with? c "app.stacklocation$location")))
+                  (.getStackTrace (Thread/currentThread))))]
+    {:file (when s (.getFileName s)) :line (when s (.getLineNumber s))}))
+(defmethod t/assert-expr 'stack-location? [_ form]
+  (let [r `(t/do-report (assoc (location) :type :fail
+                             :expected-line ~(:line (meta form))))]
+    (if (second form)
+      ;; Match thrown-match?'s arity branch: its inlined do-report must not
+      ;; become the source location of the following guard continuation.
+      `(if (not (= 2 2))
+         (t/do-report {:type :fail})
+         (try (throw (ex-info "mismatch" {})) (catch Exception e# ~r)))
+      r)))
+(t/deftest captures
+  (t/is (stack-location?))
+  (t/is (stack-location? :caught)))
+(defn -main [& _]
+  (let [reports (atom [])]
+    (binding [t/report (fn [m] (when (= :fail (:type m)) (swap! reports conj m)))]
+      (t/test-var #'captures))
+    (println "STACK-LOCATION"
+             (mapv (fn [r] [(= "stacklocation.clj" (:file r))
+                            (= (:expected-line r) (:line r))]) @reports))))
+EOF
+echo "trace smoke: custom assertion locations in a source and built test runner"
+out_sl="$(run_app app.stacklocation)"
+expect_match "source: custom assertions name their file and exact lines" "$out_sl" 'STACK-LOCATION \[\[true true\] \[true true\]\]'
+( cd "$work" && "$joltabs" build -m app.stacklocation -o stacklocationbin >/dev/null 2>&1 )
+out_slb="$("$work/stacklocationbin" 2>&1)"
+expect_match "built: custom assertions name their file and exact lines" "$out_slb" 'STACK-LOCATION \[\[true true\] \[true true\]\]'
+
 echo "trace smoke: JOLT_TRACE=0 at build time opts the binary out"
 ( cd "$work" && env JOLT_TRACE=0 "$joltabs" build -m app.tail -o tailbin0 >/dev/null 2>&1 )
 out_bt0="$("$work/tailbin0" 2>&1)"
 expect_match "untraced build: still reports the message" "$out_bt0" 'Unhandled exception (ArithmeticException): Divide by zero'
 expect_no_match "untraced build: no baked trace frames" "$out_bt0" 'app\.tail/boom (.*:4)'
+( cd "$work" && "$joltabs" build --no-trace -m app.tail -o tailbinnt >/dev/null 2>&1 )
+out_btnt="$("$work/tailbinnt" 2>&1)"
+expect_match "build --no-trace: still reports the message" "$out_btnt" 'Unhandled exception (ArithmeticException): Divide by zero'
+expect_no_match "build --no-trace: no baked trace frames" "$out_btnt" 'app\.tail/boom (.*:4)'
+# the deps.edn spelling of the same switch: :jolt/build {:trace false}
+mkdir -p "$work/cfgnt/src/app"
+cp "$work/src/app/tail.clj" "$work/cfgnt/src/app/tail.clj"
+printf '{:jolt/build {:trace false}}\n' > "$work/cfgnt/deps.edn"
+( cd "$work/cfgnt" && "$joltabs" build -m app.tail -o tailbincfg >/dev/null 2>&1 )
+out_btcfg="$("$work/cfgnt/tailbincfg" 2>&1)"
+expect_match "build :trace false: still reports the message" "$out_btcfg" 'Unhandled exception (ArithmeticException): Divide by zero'
+expect_no_match "build :trace false: no baked trace frames" "$out_btcfg" 'app\.tail/boom (.*:4)'
+
+echo "trace smoke: a non-tail throw under a host callback is its own innermost frame"
+out_cb="$(run_app app.hostcb)"
+first_cb="$(printf '%s\n' "$out_cb" | sed -n '/trace:/{n;p;q;}')"
+expect_match "innermost frame is the throwing fn" "$first_cb" 'app\.hostcb/boom '
+expect_no_match "no frame for a fn that never ran" "$out_cb" 'only-tail-caller'
+
+echo "trace smoke: a caught throw leaves no site behind for the next host fault"
+for which in tail nontail; do
+  out_c="$( cd "$work" && "$joltabs" run -m app.caught "$which" 2>&1 )"
+  first_c="$(printf '%s\n' "$out_c" | sed -n '/trace:/{n;p;q;}')"
+  expect_match "$which: the faulting fn is innermost" "$first_c" 'app\.caught/fault '
+  expect_no_match "$which: no frame for the fn that threw and left" "$out_c" 'thrower'
+done
 
 if [ "$fails" -gt 0 ]; then
   echo "trace smoke: $fails failed, $pass passed"
   exit 1
 fi
-echo "trace smoke: $pass passed (exact per-frame lines, JOLT_TRACE=0 opt-out, Throwable surface)"
+echo "trace smoke: $pass passed (exact per-frame lines, JOLT_TRACE=0 / --no-trace opt-out, Throwable surface)"

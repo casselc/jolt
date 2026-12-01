@@ -103,6 +103,7 @@
 
 ;; Canonical flatten via tree-seq: the leaves (non-sequential nodes) in order.
 ;; Flattens lists too (sequential?), matching Clojure/CLJS.
+(declare complement comp)
 (defn flatten [coll]
   (filter (complement sequential?) (rest (tree-seq sequential? seq coll))))
 
@@ -145,24 +146,24 @@
             (vreset! pv [true input])
             (if (and seen (= prior input)) result (rf result input))))))))
   ([coll]
+   ;; lazy-seq, not a bare make-lazy-seq: its thunk is ^:once, so a run of
+   ;; repeats does not pin the head it started from
    (let [step (fn step [s prev]
-                (make-lazy-seq
-                  (fn* []
-                    (let [s (seq s)]
-                      (if s
-                        (let [x (first s)]
-                          (if (= x prev)
-                            (coll->cells (step (rest s) prev))
-                            (coll->cells (cons x (step (rest s) x)))))
-                        nil)))))]
+                (lazy-seq
+                  (let [s (seq s)]
+                    (if s
+                      (let [x (first s)]
+                        (if (= x prev)
+                          (step (rest s) prev)
+                          (cons x (step (rest s) x))))
+                      nil))))]
      ;; defer (seq coll) into the lazy-seq so a side-effecting source is not
      ;; realized at construction (dedupe is lazy, like Clojure's).
-     (make-lazy-seq
-       (fn* []
-         (let [s (seq coll)]
-           (if s
-             (coll->cells (cons (first s) (step (rest s) (first s))))
-             nil)))))))
+     (lazy-seq
+       (let [s (seq coll)]
+         (if s
+           (cons (first s) (step (rest s) (first s)))
+           nil))))))
 
 ;; Internal helper for {:keys [...]} destructuring over a seq of k/v pairs —
 ;; canonical Clojure 1.11 shape (core.clj seq-to-map-for-destructuring):
@@ -206,150 +207,35 @@
           :else            nil)))
 (defn ex-cause [e]
   (let [e (ex-unwrap e)] (if (ex-info-val? e) (get e :cause) nil)))
-
-;; Compiler-generated synchronous instrumentation uses this runtime primitive.
-;; It is deliberately in clojure.core rather than the compiler-only
-;; jolt.aspects namespace so tree-shaken binaries can retain it as an ordinary
-;; reached core def while dropping the rest of the compiler image.
-(defn __invoke-instrumentation-around
-  ([advice join-point operation]
-   (__invoke-instrumentation-around advice join-point nil operation false))
-  ([advice join-point evaluated-args operation]
-   (__invoke-instrumentation-around advice join-point evaluated-args operation true))
-  ([advice join-point evaluated-args operation args-contract?]
-   (let [state (atom {:called false})
-         proceed (fn []
-                   (when (:called @state)
-                     (throw (ex-info "instrumentation advice invoked proceed more than once"
-                                     {:join-point (:id join-point)})))
-                   (swap! state assoc :called true)
-                   (try
-                     (let [value (operation)]
-                       (swap! state assoc :completed true :value value)
-                       value)
-                     (catch :default e
-                       (swap! state assoc :completed true :error e)
-                       (throw e))))]
-     (try
-       (if args-contract?
-         (advice join-point evaluated-args proceed)
-         (advice join-point proceed))
-       (let [{:keys [called error value]} @state]
-         (if called
-           (if error (throw error) value)
-           (proceed)))
-       (catch :default advice-error
-         (let [{:keys [called error value]} @state]
-           (cond
-             error (throw error)
-             called value
-             :else (proceed))))))))
-
-(defn __invoke-instrumentation-around-replace-args
-  "Compiler runtime for the explicit `:replace-args-v1` contract.
-
-  Advice receives `[join-point evaluated-args proceed]`. Calling `proceed`
-  with no arguments invokes the target with the original evaluated arguments;
-  calling it with one vector invokes the target with that replacement vector.
-  A non-vector or wrong-arity replacement is an advice failure and therefore
-  fails open to the original arguments before the target has run. The target
-  still runs exactly once, and its result or exception identity wins over all
-  advice behavior."
-  [advice join-point evaluated-args operation]
-  (let [state (atom {:called false})
-        expected (count evaluated-args)
-        run-operation
-        (fn [call-args]
-          (when (:called @state)
-            (throw (ex-info "instrumentation advice invoked proceed more than once"
-                            {:join-point (:id join-point)})))
-          (when-not (and (vector? call-args) (= expected (count call-args)))
-            (throw (ex-info "instrumentation advice supplied invalid replacement arguments"
-                            {:join-point (:id join-point)
-                             :expected-arity expected})))
-          (swap! state assoc :called true)
-          (try
-            (let [value (apply operation call-args)]
-              (swap! state assoc :completed true :value value)
-              value)
-            (catch :default e
-              (swap! state assoc :completed true :error e)
-              (throw e))))
-        proceed (fn
-                  ([] (run-operation evaluated-args))
-                  ([replacement-args] (run-operation replacement-args)))]
-    (try
-      (advice join-point evaluated-args proceed)
-      (let [{:keys [called error value]} @state]
-        (if called
-          (if error (throw error) value)
-          (proceed)))
-      (catch :default advice-error
-        (let [{:keys [called error value]} @state]
-          (cond
-            error (throw error)
-            called value
-            :else (proceed)))))))
-
-(defn __invoke-instrumentation-control
-  "Compiler runtime for the explicitly enabled test-only `:control-v1`
-  contract. Advice receives `[join-point evaluated-args proceed]`; its return
-  or throw becomes the application's return or throw. `proceed` may run the
-  target at most once, only during the advice call and on its owner thread,
-  using either the original arguments or one exact-arity replacement vector."
-  [advice join-point evaluated-args operation]
-  (let [active (atom true)
-        called (atom false)
-        owner (Thread/currentThread)
-        owner-fiber (jolt.host/current-fiber)
-        expected (count evaluated-args)
-        run-operation
-        (fn [call-args]
-          (when-not @active
-            (throw (ex-info "control advice invoked proceed outside its dynamic extent"
-                            {:join-point (:id join-point)})))
-          (when-not (and (identical? owner (Thread/currentThread))
-                         (identical? owner-fiber (jolt.host/current-fiber)))
-            (throw (ex-info "control advice invoked proceed from a non-owner execution context"
-                            {:join-point (:id join-point)})))
-          (when-not (compare-and-set! called false true)
-            (throw (ex-info "control advice invoked proceed more than once"
-                            {:join-point (:id join-point)})))
-          (when-not (and (vector? call-args) (= expected (count call-args)))
-            (throw (ex-info "control advice supplied invalid replacement arguments"
-                            {:join-point (:id join-point)
-                             :expected-arity expected})))
-          (apply operation call-args))
-        proceed (fn
-                  ([] (run-operation evaluated-args))
-                  ([replacement-args] (run-operation replacement-args)))]
-    (try
-      (advice join-point evaluated-args proceed)
-      (finally
-        (reset! active false)))))
-
 ;; Throwable->map: the reference data rendering of a throwable. :via chains
 ;; through ex-cause the way the reference walks getCause; :cause/:data come
-;; from the root cause. Throwables carry no stack-trace elements here, so
-;; :trace is empty and :via entries have no :at.
+;; from the root cause; :phase is the throwable's own :clojure.error/phase,
+;; lifted to the top the way the reference does it — clojure.main/ex-triage
+;; reads the phase there, and a compile diagnostic carries one (analyzer
+;; diagnostic-data, reader.ss). :trace is the root cause's stack trace and each
+;; :via entry's :at its throwable's top frame, as [class method file line] with
+;; class and method symbols (StackTraceElement->vec, written out here because
+;; that is defined later in core).
 (defn Throwable->map [o]
   (let [msg-of (fn [t] (or (ex-message t) (jolt.host/condition-message t)))
+        ste-vec (fn [e] [(symbol (.getClassName e)) (symbol (.getMethodName e))
+                         (.getFileName e) (.getLineNumber e)])
+        trace-of (fn [t] (if (instance-check Throwable t) (.getStackTrace t) []))
         entry (fn [t]
                 (let [c (class t)
                       m {:type (symbol (if (string? c) c (.getName c)))
-                         :message (msg-of t)}]
-                  (if-let [d (ex-data t)] (assoc m :data d) m)))
+                         :message (msg-of t)}
+                      m (let [d (ex-data t)] (if d (assoc m :data d) m))
+                      st (trace-of t)]
+                  (if (pos? (count st)) (assoc m :at (ste-vec (first st))) m)))
         via (loop [acc [] t o]
               (if (some? t) (recur (conj acc t) (ex-cause t)) acc))
         root (peek via)
-        m {:via (mapv entry via) :trace []}
-        m (if-let [c (msg-of root)] (assoc m :cause c) m)]
-    (if-let [d (ex-data root)] (assoc m :data d) m)))
-
-;; inst-ms: epoch milliseconds of an instant; throws on a non-inst (Clojure
-;; protocol behavior).
-(defn inst-ms [x]
-  (if (inst? x) (get x :ms) (throw (IllegalArgumentException. (str "inst-ms requires an inst, got: " x)))))
+        m {:via (mapv entry via) :trace (mapv ste-vec (trace-of (or root o)))}
+        m (let [c (msg-of root)] (if c (assoc m :cause c) m))
+        m (let [d (ex-data root)] (if d (assoc m :data d) m))
+        phase (:clojure.error/phase (ex-data o))]
+    (if phase (assoc m :phase phase) m)))
 
 ;; Clojure 1.11 map transformers. An empty-map base keeps insertion order;
 ;; transformed keys canonicalize via assoc (collisions: last entry in seq order
@@ -360,23 +246,8 @@
 (defn update-vals [m f]
   (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m))
 
-;; Vector-returning partition variants (1.11): lazy seqs OF vectors.
-(defn partitionv
-  ([n coll] (map vec (partition n coll)))
-  ([n step coll] (map vec (partition n step coll)))
-  ([n step pad coll] (map vec (partition n step pad coll))))
-
-;; partition-all is a lazy-tier fn (40-lazy) — declared so partitionv-all
-;; compiles; bound by the time anything calls it.
-(declare partition-all)
-
-(defn partitionv-all
-  ([n coll] (map vec (partition-all n coll)))
-  ([n step coll] (map vec (partition-all n step coll))))
-
-;; First part a vector, rest a seq — matching the reference implementation.
-(defn splitv-at [n coll]
-  [(vec (take n coll)) (drop n coll)])
+;; partitionv / partitionv-all / splitv-at (1.12) live in 40-lazy, beside
+;; partition-all, whose transducer partitionv-all's one-arity form is.
 
 ;; with-redefs-fn: temporarily set each var's ROOT to the mapped value, run
 ;; the thunk, restore the saved roots even on throw. The with-redefs macro
@@ -448,9 +319,9 @@
 (defn aget [arr & idxs]
   (reduce (fn [v i] (nth v i)) arr idxs))
 (defn alength [arr]
-  (if (nil? arr)
-    (throw (NullPointerException. "Cannot read the array length because the array is null"))
-    (count arr)))
+  ;; the op registry's jolt-alength (natives-array.ss), so the var answers as a
+  ;; call does: NPE on nil, IllegalArgumentException on a non-array (#1677)
+  (clojure.core/alength arr))
 (defn aset [arr & idxs+val]
   (let [n (count idxs+val)
         val (nth idxs+val (dec n))
@@ -499,7 +370,7 @@
    (fn [a b c & args]
      (apply f (if (nil? a) x a) (if (nil? b) y b) (if (nil? c) z c) args))))
 
-(defn clojure-version [] "1.11.0-jolt")
+(defn clojure-version [] "1.12.0-jolt")
 
 ;; bigdec is a host fn (host/chez/java/bigdec.ss) — a real BigDecimal value type.
 ;; numerator/denominator are host natives (converters.ss) over Chez's exact

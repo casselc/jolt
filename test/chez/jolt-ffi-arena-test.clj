@@ -260,6 +260,34 @@
              p (ffi/alloc a 8)]
          (ffi/close-arena a)
          (zero? (ffi/size p))))
+(check "closing forgets every size in a multi-block group"
+       (let [a (ffi/confined-arena)
+             ps (doall (for [n [8 16 24]] (ffi/alloc a n)))]
+         (ffi/close-arena a)
+         (every? zero? (map ffi/size ps))))
+(check "free forgets a size declared on a caller-owned block"
+       (let [p (ffi/alloc 32)]
+         (ffi/segment p 32)
+         (let [before (ffi/size p)]
+           (ffi/free p)
+           (and (= 32 before) (zero? (ffi/size p))))))
+(check "free names a non-pointer argument as itself"
+       (let [msg (try (ffi/free "x") nil (catch Throwable e (ex-message e)))]
+         (boolean (and msg (re-find #"String" msg)))))
+;; Type keywords are remembered by identity once resolved; an unknown one is
+;; never remembered, so it raises every time it is asked.
+(check "an unknown type raises on every call"
+       (let [p (ffi/alloc 8)]
+         (try (and (rejects? #(ffi/write-array p :no-such-type (long-array 1)))
+                   (rejects? #(ffi/read p :no-such-type))
+                   (rejects? #(ffi/read p :no-such-type)))
+              (finally (ffi/free p)))))
+(check "a type answers the same width after it is remembered"
+       (let [p (ffi/alloc 64)]
+         (try (ffi/write-array p :int32 (int-array [1 -2 3]))
+              (ffi/write-array p :int32 (int-array [4 -5 6]) 12)
+              (= [1 -2 3 4 -5 6] (vec (ffi/read-array p :int32 6)))
+              (finally (ffi/free p)))))
 
 ;; -- C strings ----------------------------------------------------------------
 
@@ -319,6 +347,27 @@
          (ffi/reinterpret a p 8 (fn [x] (reset! seen x)))
          (ffi/close-arena a)
          (try (= p @seen) (finally (ffi/free p)))))
+;; babashka.ffi puts the arena after the size, (reinterpret seg size arena
+;; cleanup?). An arena and a pointer differ in type, so jolt takes that order
+;; as well as its own arena-first one, and neither can be read as the other.
+(check "reinterpret takes babashka.ffi's order, the arena after the size"
+       (let [seen (atom nil)
+             p (ffi/alloc 8)]
+         (try
+           (and (= 16 (ffi/with-open [a (ffi/confined-arena)]
+                        (ffi/reinterpret p 16 a)
+                        (ffi/size p)))
+                (zero? (ffi/size p))
+                (do (ffi/with-open [a (ffi/confined-arena)]
+                      (ffi/reinterpret p 8 a (fn [x] (reset! seen x))))
+                    (= p @seen)))
+           (finally (ffi/free p)))))
+(check "reinterpret with neither the first nor the third argument an arena throws"
+       (rejects? #(ffi/reinterpret 1000 8 :not-an-arena)))
+(check "ffi/with-open closes what it binds, as babashka.ffi's does"
+       (let [a (ffi/confined-arena)]
+         (and (= :body (ffi/with-open [b a] (when (ffi/arena-open? b) :body)))
+              (not (ffi/arena-open? a)))))
 
 ;; The size table is keyed by ADDRESS, so an entry that outlives its allocation
 ;; answers a size for a block that never had one — and copy/clone take that as a
@@ -537,10 +586,10 @@
          (let [p (ffi/alloc a 64)]
            (ffi/write-array p :int32 (int-array [9]) 8)
            (= [0 0 9] (vec (ffi/read-array p :int32 3))))))
-(check "jolt's own byte forms still work"
+(check "a slice of a byte-array writes with a one-byte type"
        (with-open [a (ffi/confined-arena)]
          (let [p (ffi/alloc a 64)]
-           (ffi/write-array p (byte-array [4 5 6]) 0 3)
+           (ffi/write-array p :byte (byte-array [4 5 6]) 0 0 3)
            (= [4 5 6] (vec (ffi/read-array p 3))))))
 (check ":string cannot be copied as an array element"
        (rejects? #(ffi/read-array 4096 :string 1)))
@@ -606,6 +655,23 @@
        (ffi/pointer? (ffi/find-symbol "strlen")))
 (check "find-symbol answers nil for one that does not"
        (nil? (ffi/find-symbol "jolt_no_such_symbol_anywhere")))
+;; babashka.ffi's library-scoped form searches the one library load-library
+;; answered (and its dependencies). Windows loads every library into the process
+;; namespace, so there is no handle to scope to and the form refuses.
+(let [libm (ffi/load-system-library "m")
+      windows? (.startsWith (str (System/getProperty "os.name")) "Windows")]
+  (if windows?
+    (check "find-symbol scoped to a library refuses on Windows"
+           (rejects? #(ffi/find-symbol libm "cos")))
+    (do
+      (check "find-symbol scoped to a library finds its symbol"
+             (= (ffi/find-symbol libm "cos") (ffi/find-symbol "cos")))
+      (check "find-symbol scoped to a library answers nil for a missing one"
+             (nil? (ffi/find-symbol libm "jolt_no_such_symbol_anywhere")))))
+  (check "find-symbol with a nil library is the unscoped search"
+         (= (ffi/find-symbol nil "strlen") (ffi/find-symbol "strlen")))
+  (check "find-symbol scoped to a library that was never loaded throws"
+         (rejects? #(ffi/find-symbol {:path "/jolt/no/such/libnothing.so"} "strlen"))))
 (check "load-system-library answers a library map naming what loaded"
        (string? (:path (ffi/load-system-library "m"))))
 ;; The real candidate comes from load-system-library rather than being written
@@ -655,6 +721,13 @@
 (check "a drain with nothing reclaimed releases nothing"
        (do (ffi/drain-auto-arenas!)
            (zero? (ffi/drain-auto-arenas!))))
+;; The drain skips the guardian entirely while no automatic arena is live; one
+;; made after the count fell back to zero must still be released.
+(check "an automatic arena made after a full drain is still released"
+       (do (System/gc) (ffi/drain-auto-arenas!)
+           (dotimes [_ 8] (ffi/alloc (ffi/auto-arena) 64))
+           (System/gc)
+           (pos? (ffi/drain-auto-arenas!))))
 (check "an automatic arena still reachable is not released"
        (let [held (ffi/auto-arena)
              p (ffi/alloc held :int64)]

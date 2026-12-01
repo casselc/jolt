@@ -1,7 +1,9 @@
 ;; host-static.ss — the host-interop registry core: the class-statics / class-ctors
-;; / tagged-methods tables, the jhost record, and the coercion helpers. The actual
+;; / tagged-methods tables, the jhost record, and the emit entry points. The actual
 ;; entries are registered by host-static-methods.ss (Class/member statics) and
-;; host-static-classes.ss (instantiable object classes), loaded after this.
+;; host-static-classes.ss (instantiable object classes), loaded after this; the
+;; number-parsing family the statics hand results through is java-parse.ss,
+;; loaded before.
 ;;
 ;; The analyzer lowers `Class/member` to a :host-static node and `(Class. ...)` /
 ;; `(new Class ...)` to a :host-new node (jolt-core/jolt/analyzer.clj); the Chez
@@ -24,13 +26,19 @@
 (define class-statics-tbl (make-hashtable string-hash string=?))   ; "Class" -> (member-ht)
 (define class-ctors-tbl   (make-hashtable string-hash string=?))   ; "Class" -> ctor proc
 (define host-methods-tbl  (make-hashtable string-hash string=?))   ; tag -> (method-ht)
+;; Serializes every write to the registries in this file (class-statics-write!,
+;; class-ctor-set!, register-host-methods!, ...). Chez mutexes are recursive, so
+;; a writer that calls another takes it again freely.
+(define host-registry-mu (make-mutex))
 
 ;; Does `nm` name a registered host class (has statics or a constructor)? The
 ;; analyzer's contract layer asks this to treat a bare Capitalized symbol as a
 ;; class; exposing it keeps the registry tables private to the java layer.
 (define (host-class-registered? nm)
   (or (and (hashtable-ref class-statics-tbl nm #f) #t)
-      (and (hashtable-ref class-ctors-tbl nm #f) #t)))
+      (and (hashtable-ref class-ctors-tbl nm #f) #t)
+      ;; a class a host shim registers when it loads (lazy-shims.ss)
+      (lazy-shims-provides? nm)))
 ;; narrower: registered with STATICS (not just a constructor) — an imported class
 ;; short name used as a static-call target, distinct from a deftype's bare name.
 (define (host-class-has-statics? nm) (and (hashtable-ref class-statics-tbl nm #f) #t))
@@ -59,48 +67,865 @@
 
 ;; The host's own boot-time registrations (io.ss, host-static-classes.ss, …), the
 ;; statics counterpart of host-class-ctors-tbl. Together they are what "the
-;; runtime provides this class" means: register-class-provider! refuses a claim on
+;; runtime provides this class" means: register-class-provider! drops a claim on
 ;; a class already in the tables, and at declaration time — jolt.deps, before any
 ;; library code runs — the only entries there are these. Both spellings, because a
 ;; claim is tested under both (class-spellings).
 (define host-class-statics-tbl (make-hashtable string-hash string=?))
 
+;; A lazy host shim registers on first reference, from whichever thread made it,
+;; so these writes can meet a library's on another thread.
 (define (register-class-statics! name members)
-  (hashtable-set! host-class-statics-tbl name #t)
-  (hashtable-set! host-class-statics-tbl (short-class-name name) #t)
-  (class-statics-merge! name members))
+  (jolt-with-mutex host-registry-mu
+    (hashtable-set! host-class-statics-tbl name #t)
+    (hashtable-set! host-class-statics-tbl (short-class-name name) #t)
+    (class-statics-merge! name members)))
 
-;; Would register-class-provider! refuse a :jolt/provides claim on this class?
+;; Would register-class-provider! drop a :jolt/provides claim on this class?
 ;; Answered from the HOST tables and not the live ones: a class ANOTHER library
 ;; registered is still free to be declared — nothing has claimed it — and a
 ;; registration that just landed must not make itself the reason.
 (define (runtime-provides-class? name)
-  (let ((short (short-class-name name)))
-    (and (or (hashtable-ref host-class-statics-tbl name #f)
-             (hashtable-ref host-class-statics-tbl short #f)
-             (hashtable-ref host-class-ctors-tbl name #f)
-             (hashtable-ref host-class-ctors-tbl short #f))
-         #t)))
+  (or (runtime-provides-spelling? name)
+      (runtime-provides-spelling? (short-class-name name))))
+;; The same for one spelling exactly — what register-class-provider! asks of each
+;; spelling of a claim.
+(define (runtime-provides-spelling? c)
+  (and (or (hashtable-ref host-class-statics-tbl c #f)
+           (hashtable-ref host-class-ctors-tbl c #f)
+           ;; one a host shim registers when it loads, which may not have happened
+           (lazy-shims-provides? c))
+       #t))
+
+;; ---- arity, before the member runs ------------------------------------------
+;; The JVM resolves a call by its ARITY before it runs anything: an extra trailing
+;; argument is "No matching method X found taking N args", never a silently
+;; dropped value. A table entry written with a fixed signature already says which
+;; arities it has — procedure-arity-mask reads them straight off the procedure —
+;; so the only thing missing was asking. A `. rest` entry says nothing, which is
+;; how (String/valueOf ca 1 2) came back "abc": valueOf's one arm took the array
+;; and never looked at the offset and count it was handed.
+;;
+;; So a member with overloads writes them as a case-lambda rather than as one
+;; rest-taking arm that picks arguments out of a list — the mask then carries the
+;; overload set, and the two invocation sites below (host-static-call for a
+;; static, the jhost arm for an instance method) enforce it with one bit test. A
+;; member that is genuinely variadic on the JVM — String/format, String/join —
+;; keeps its rest arg and stays unchecked, which is correct rather than lax.
+;;
+;; N is the JAVA argument count; an instance method's procedure also takes the
+;; receiver, which is not one of them.
+(define (host-arity-ok? f n self?)
+  (bitwise-bit-set? (procedure-arity-mask f) (if self? (fx+ n 1) n)))
+
+;; A wrapper that takes `. args` to do something for every call — coerce the
+;; operands, check the receiver, count the arguments itself — reads as "any
+;; arity" to the bit test above, and so hid its member's overload set: every
+;; Math entry went through one such wrapper and (Math/abs 1 2) reached Chez's
+;; own arity error, which names an anonymous procedure. These give a wrapper the
+;; mask it actually honours, so the check keeps working through it.
+;;
+;;   (host-arity-like f wrapper)            ; wrapper answers exactly f's arities
+;;   (host-arity-of arities self? wrapper)  ; ARITIES are Java argument counts
+;;   (host-arity-over prior arities wrapper) ; an instance method that answers
+;;                                           ; ARITIES and hands every other
+;;                                           ; receiver to PRIOR
+(define (host-arities->mask arities self?)
+  (fold-left (lambda (m n) (bitwise-ior m (bitwise-arithmetic-shift-left 1 (if self? (fx+ n 1) n))))
+             0 arities))
+(define (host-arity-like f wrapper)
+  (make-arity-wrapper-procedure wrapper (procedure-arity-mask f) #f))
+(define (host-arity-of arities self? wrapper)
+  (make-arity-wrapper-procedure wrapper (host-arities->mask arities self?) #f))
+(define (host-arity-over prior arities wrapper)
+  (make-arity-wrapper-procedure
+    wrapper
+    (bitwise-ior (procedure-arity-mask prior) (host-arities->mask arities #t))
+    #f))
+
+;; ---- the JVM's overload arities, for members that cannot state their own ------
+;; A member written `(lambda (self . args) ...)` picks its overload out of the
+;; argument list, so its procedure takes any count and the arity check above
+;; passes everything: (Integer/parseInt "1" 10 3) answered 1 and dropped the 3,
+;; (Thread/sleep 1 0 1) slept and answered nil. Rewriting ~170 such members as
+;; case-lambdas would restate each body once per overload, so they declare the
+;; JVM's arities here instead, and registration gives the procedure that mask.
+;;
+;; Each row is (key member count ...): the counts are the Java argument counts of
+;; the member's public overloads, read by reflection from the JDK, never the
+;; receiver. A static's key is the class's simple name (the FQN and the simple
+;; name share one member table); an instance method's key is its jhost tag, and
+;; a tag that serves several classes (in-stream, out-stream) takes the union.
+;; `varargs` marks a member with a trailing `...` parameter: jolt accepts its
+;; elements loose as well as in an array, so it stays open on purpose.
+;;
+;; A member with a fixed signature, or a wrapper built with host-arity-like /
+;; host-arity-of, already answers its own arities and needs no row. `make
+;; hostarity` fails on any member that still takes any count without a row here,
+;; and on a row that names nothing registered.
+(define host-static-arity-rows
+  '(
+    ("Array" "newInstance" varargs)
+    ("Arrays" "asList" varargs)
+    ("Arrays" "stream" 1 3)
+    ("Collectors" "joining" 0 1 3)
+    ("DoubleStream" "of" varargs)
+    ("IntStream" "of" varargs)
+    ("LongStream" "of" varargs)
+    ("Stream" "of" varargs)
+    ("Base64" "getMimeEncoder" 0 2)
+    ("BigDecimal" "valueOf" 1 2)
+    ("Byte" "parseByte" 1 2)
+    ("Byte" "toString" 1)
+    ("Byte" "valueOf" 1 2)
+    ("Calendar" "getInstance" 0 1 2)
+    ("Class" "forName" 1 2 3)
+    ("Compiler" "eval" 1 2)
+    ("CompletableFuture" "allOf" varargs)
+    ("CompletableFuture" "anyOf" varargs)
+    ("EnumSet" "of" varargs)
+    ("List" "of" varargs)
+    ("Set" "of" varargs)
+    ("Map" "of" varargs)
+    ("Map" "ofEntries" varargs)
+    ("Executors" "newCachedThreadPool" 0 1)
+    ("Executors" "newFixedThreadPool" 1 2)
+    ("Executors" "newScheduledThreadPool" 1 2)
+    ("Executors" "newSingleThreadExecutor" 0 1)
+    ("Executors" "newSingleThreadScheduledExecutor" 0 1)
+    ("Executors" "newVirtualThreadPerTaskExecutor" 0)
+    ("Executors" "newWorkStealingPool" 0 1)
+    ("File" "createTempFile" 2 3)
+    ("FileChannel" "open" varargs)
+    ("FileTime" "from" 1 2)
+    ("FileSystems" "newFileSystem" 2 3)
+    ("AclEntry" "newBuilder" 0 1)
+    ("Files" "deleteIfExists" 1)
+    ("Files" "readString" 1 2)
+    ("Files" "readAllBytes" 1)
+    ("Files" "find" 3 4)
+    ("Files" "newBufferedReader" 1 2)
+    ("Files" "newByteChannel" varargs)
+    ("Files" "isSameFile" 2)
+    ("Files" "setOwner" 2)
+    ("Files" "getFileStore" 1)
+    ("Files" "delete" 1)
+    ("Files" "lines" 1 2)
+    ("Files" "readSymbolicLink" 1)
+    ("Files" "mismatch" 2)
+    ("Files" "walkFileTree" 2 4)
+    ("Files" "probeContentType" 1)
+    ("Files" "setLastModifiedTime" 2)
+    ("Files" "getFileAttributeView" 2 3)
+    ("Files" "walk" varargs)
+    ("Files" "writeString" 2 3 4)
+    ("Files" "list" 1)
+    ("Files" "newBufferedWriter" varargs)
+    ("Files" "copy" varargs)
+    ("Files" "createDirectories" varargs)
+    ("Files" "createDirectory" varargs)
+    ("Files" "createFile" varargs)
+    ("Files" "createLink" 2)
+    ("Files" "createSymbolicLink" varargs)
+    ("Files" "createTempDirectory" varargs)
+    ("Files" "createTempFile" varargs)
+    ("Files" "exists" varargs)
+    ("Files" "getAttribute" varargs)
+    ("Files" "getLastModifiedTime" varargs)
+    ("Files" "getOwner" varargs)
+    ("Files" "getPosixFilePermissions" varargs)
+    ("Files" "isDirectory" varargs)
+    ("Files" "isExecutable" 1)
+    ("Files" "isHidden" 1)
+    ("Files" "isReadable" 1)
+    ("Files" "isRegularFile" varargs)
+    ("Files" "isSymbolicLink" 1)
+    ("Files" "isWritable" 1)
+    ("Files" "move" varargs)
+    ("Files" "newDirectoryStream" 1 2)
+    ("Files" "newInputStream" varargs)
+    ("Files" "newOutputStream" varargs)
+    ("Files" "notExists" varargs)
+    ("Files" "readAllLines" 1 2)
+    ("Files" "readAttributes" varargs)
+    ("Files" "setAttribute" varargs)
+    ("Files" "setPosixFilePermissions" 2)
+    ("Files" "size" 1)
+    ("Files" "write" varargs)
+    ("GregorianCalendar" "getInstance" 0 1 2)
+    ("Integer" "parseInt" 1 2 4)
+    ("Integer" "toString" 1 2)
+    ("Integer" "valueOf" 1 2)
+    ("Integer" "valueOf(reflect)" 1 2)
+    ("Keyword" "find" 1 2)
+    ("Keyword" "intern" 1 2)
+    ("Long" "parseLong" 1 2 4)
+    ("Long" "toString" 1 2)
+    ("Long" "valueOf" 1 2)
+    ("Math" "random" 0)
+    ("Math" "abs(reflect)" 1)
+    ("Math" "copySign(reflect)" 2)
+    ("Math" "getExponent(reflect)" 1)
+    ("Math" "max(reflect)" 2)
+    ("Math" "min(reflect)" 2)
+    ("Math" "nextAfter(reflect)" 2)
+    ("Math" "nextDown(reflect)" 1)
+    ("Math" "nextUp(reflect)" 1)
+    ("Math" "round(reflect)" 1)
+    ("Math" "scalb(reflect)" 2)
+    ("Math" "signum(reflect)" 1)
+    ("Math" "ulp(reflect)" 1)
+    ("NumberFormat" "getCurrencyInstance" 0 1)
+    ("NumberFormat" "getInstance" 0 1)
+    ("NumberFormat" "getIntegerInstance" 0 1)
+    ("NumberFormat" "getNumberInstance" 0 1)
+    ("Numbers" "equiv" 2)
+    ("Objects" "hash" varargs)
+    ("Optional" "empty" 0)
+    ("Path" "of" varargs)
+    ("Paths" "get" varargs)
+    ("Pattern" "compile" 1 2)
+    ("RT" "aget" 2)
+    ("RT" "alength" 1)
+    ("RT" "assoc" 3)
+    ("RT" "classForName" 1 3)
+    ("RT" "classForNameNonLoading" 1)
+    ("RT" "conj" 2)
+    ("RT" "dissoc" 2)
+    ("RT" "find" 2)
+    ("RT" "list" 0 1 2 3 4 5)
+    ("RT" "subvec" 3)
+    ("SecureRandom" "getInstance" 1 2 3)
+    ("SecureRandom" "getInstanceStrong" 0)
+    ("Short" "parseShort" 1 2)
+    ("Short" "toString" 1)
+    ("Short" "valueOf" 1 2)
+    ("StrictMath" "random" 0)
+    ("String" "format" varargs)
+    ("String" "join" varargs)
+    ("Symbol" "create" 1 2)
+    ("Symbol" "intern" 1 2)
+    ("System" "console" 0)
+    ("System" "exit" 1)
+    ("System" "gc" 0)
+    ("System" "getProperty" 1 2)
+    ("System" "lineSeparator" 0)
+    ("System" "mapLibraryName" 1)
+    ("System" "runFinalization" 0)
+    ("Thread" "interrupted" 0)
+    ("Thread" "sleep" 1 2)
+    ("Thread" "yield" 0)
+    ("URLDecoder" "decode" 1 2)
+    ("URLEncoder" "encode" 1 2)
+    ("Var" "intern" 2 3 4)))
+(define host-method-arity-rows
+  '(
+    ("abq" "offer" 1 3)
+    ("abq" "poll" 0 2)
+    ("abq" "toArray" 0 1)
+    ("arraydeque" "add" 1)
+    ("arraydeque" "addAll" 1)
+    ("arraydeque" "toArray" 0 1)
+    ("arraylist" "add" 1 2)
+    ("arraylist" "addAll" 1 2)
+    ("arraylist" "toArray" 0 1)
+    ("arrays-aslist" "toArray" 0 1)
+    ("chm" "containsKey" 1)
+    ("chm" "containsValue" 1)
+    ("chm" "get" 1)
+    ("chm" "put" 2)
+    ("chm" "putIfAbsent" 2)
+    ("chm" "remove" 1 2)
+    ("immutable-list" "toArray" 0 1)
+    ("calendar" "set" 2 3 5 6)
+    ("char-reader" "mark" 1)
+    ("char-reader" "read" 0 1 3)
+    ("char-writer" "append" 1 3)
+    ("char-writer" "write" 1 3)
+    ("charset-decoder" "decode" 1 3)
+    ("class" "getConstructor" varargs)
+    ("class" "getDeclaredConstructor" varargs)
+    ("class" "getDeclaredMethod" varargs)
+    ("class" "getMethod" varargs)
+    ("class-ctor" "newInstance" varargs)
+    ("count-down-latch" "await" 0 2)
+    ("cyclic-barrier" "await" 0 2)
+    ("timer" "schedule" 2 3)
+    ("executor-service" "awaitTermination" 2)
+    ("executor-service" "invokeAll" 1 3)
+    ("executor-service" "invokeAny" 1 3)
+    ("forkjoin-pool" "submit" 1 2)
+    ("forkjoin-pool" "execute" 1)
+    ("forkjoin-pool" "invokeAll" 1 3)
+    ("forkjoin-pool" "invokeAny" 1 3)
+    ("forkjoin-pool" "awaitTermination" 2)
+    ("forkjoin-pool" "isShutdown" 0)
+    ("forkjoin-pool" "isTerminated" 0)
+    ("forkjoin-pool" "getPoolSize" 0)
+    ("forkjoin-pool" "getActiveCount" 0)
+    ("forkjoin-pool" "toString" 0)
+    ("sync-queue" "offer" 1 3)
+    ("sync-queue" "poll" 0 2)
+    ("sync-queue" "toArray" 0 1)
+    ("executor-queue-view" "toArray" 0 1)
+    ("executor-queue-view-sync" "toArray" 0 1)
+    ("executor-queue-view-abq" "toArray" 0 1)
+    ("executor-queue-view-delayed" "toArray" 0 1)
+    ("vthread-executor" "awaitTermination" 2)
+    ("vthread-executor" "invokeAll" 1 3)
+    ("vthread-executor" "invokeAny" 1 3)
+    ("future-task" "cancel" 1)
+    ("future-task" "get" 0 2)
+    ("hashset" "toArray" 0 1)
+    ;; java.util.stream (streams.ss). The primitive streams take no comparator
+    ;; (sorted/max/min are nullary), have no 3-argument reduce or 1-argument
+    ;; collect, and toArray takes no generator.
+    ("stream" "collect" 1 3)
+    ("stream" "max" 1)
+    ("stream" "min" 1)
+    ("stream" "reduce" 1 2 3)
+    ("stream" "sorted" 0 1)
+    ("stream" "toArray" 0 1)
+    ("int-stream" "collect" 3)
+    ("int-stream" "max" 0)
+    ("int-stream" "min" 0)
+    ("int-stream" "reduce" 1 2)
+    ("int-stream" "sorted" 0)
+    ("int-stream" "toArray" 0)
+    ("long-stream" "collect" 3)
+    ("long-stream" "max" 0)
+    ("long-stream" "min" 0)
+    ("long-stream" "reduce" 1 2)
+    ("long-stream" "sorted" 0)
+    ("long-stream" "toArray" 0)
+    ("double-stream" "collect" 3)
+    ("double-stream" "max" 0)
+    ("double-stream" "min" 0)
+    ("double-stream" "reduce" 1 2)
+    ("double-stream" "sorted" 0)
+    ("double-stream" "toArray" 0)
+    ("in-stream" "mark" 1)
+    ("in-stream" "read" 0 1 3)
+    ("in-stream" "readNBytes" 1 3)
+    ("in-stream" "skip" 1)
+    ("in-stream" "unread" 1 3)
+    ("j-future" "cancel" 1)
+    ("j-future" "get" 0 2)
+    ("jolt-runtime" "exec" 1 2 3)
+    ("linkedlist" "add" 1 2)
+    ("linkedlist" "addAll" 1 2)
+    ("linkedlist" "toArray" 0 1)
+    ("nio-filesystem" "getPath" varargs)
+    ("nio-path" "register" varargs)
+    ("nio-path" "resolve" varargs)
+    ("acl-entry-builder" "setPermissions" varargs)
+    ("acl-entry-builder" "setFlags" varargs)
+    ("nio-path" "toRealPath" varargs)
+    ("embedded-file-system-provider" "getScheme" 0)
+    ("embedded-file-system-provider" "newFileSystem" varargs)
+    ("embedded-file-system-provider" "getFileSystem" 1)
+    ("embedded-file-system-provider" "getPath" 1)
+    ("embedded-file-system-provider" "newInputStream" varargs)
+    ("embedded-file-system-provider" "newOutputStream" varargs)
+    ("embedded-file-system-provider" "newFileChannel" varargs)
+    ("embedded-file-system-provider" "newAsynchronousFileChannel" varargs)
+    ("embedded-file-system-provider" "newByteChannel" varargs)
+    ("embedded-file-system-provider" "newDirectoryStream" 1 2)
+    ("embedded-file-system-provider" "createDirectory" varargs)
+    ("embedded-file-system-provider" "createSymbolicLink" varargs)
+    ("embedded-file-system-provider" "createLink" 2)
+    ("embedded-file-system-provider" "delete" 1)
+    ("embedded-file-system-provider" "deleteIfExists" 1)
+    ("embedded-file-system-provider" "readSymbolicLink" 1)
+    ("embedded-file-system-provider" "copy" varargs)
+    ("embedded-file-system-provider" "move" varargs)
+    ("embedded-file-system-provider" "isSameFile" 2)
+    ("embedded-file-system-provider" "isHidden" 1)
+    ("embedded-file-system-provider" "getFileStore" 1)
+    ("embedded-file-system-provider" "checkAccess" varargs)
+    ("embedded-file-system-provider" "getFileAttributeView" varargs)
+    ("embedded-file-system-provider" "readAttributes" varargs)
+    ("embedded-file-system-provider" "readAttributesIfExists" varargs)
+    ("embedded-file-system-provider" "setAttribute" varargs)
+    ("embedded-file-system-provider" "exists" varargs)
+    ("embedded-nio-filesystem" "provider" 0)
+    ("embedded-nio-filesystem" "getPath" varargs)
+    ("embedded-nio-filesystem" "getPathMatcher" 1)
+    ("embedded-nio-filesystem" "getSeparator" 0)
+    ("embedded-nio-filesystem" "getRootDirectories" 0)
+    ("embedded-nio-filesystem" "getFileStores" 0)
+    ("embedded-nio-filesystem" "supportedFileAttributeViews" 0)
+    ("embedded-nio-filesystem" "getUserPrincipalLookupService" 0)
+    ("embedded-nio-filesystem" "newWatchService" 0)
+    ("embedded-nio-filesystem" "isReadOnly" 0)
+    ("embedded-nio-filesystem" "isOpen" 0)
+    ("embedded-nio-filesystem" "close" 0)
+    ("embedded-file-store" "name" 0)
+    ("embedded-file-store" "type" 0)
+    ("embedded-file-store" "isReadOnly" 0)
+    ("embedded-file-store" "getTotalSpace" 0)
+    ("embedded-file-store" "getUsableSpace" 0)
+    ("embedded-file-store" "getUnallocatedSpace" 0)
+    ("embedded-file-store" "getBlockSize" 0)
+    ("embedded-file-store" "getBlockCount" 0)
+    ("embedded-file-store" "getFreeBlocks" 0)
+    ("embedded-file-store" "getAvailableBlocks" 0)
+    ("embedded-file-store" "supportsFileAttributeView" 1)
+    ("embedded-file-store" "getAttribute" 1)
+    ("embedded-file-store" "getFileStoreAttributeView" 1)
+    ("embedded-principal-lookup" "lookupPrincipalByName" 1)
+    ("embedded-principal-lookup" "lookupPrincipalByGroupName" 1)
+    ("host-byte-channel" "position" 0 1)
+    ("embedded-watch-service" "poll" 0 2)
+    ("embedded-watch-service" "take" 0)
+    ("embedded-watch-service" "close" 0)
+    ("embedded-watch-key" "watchable" 0)
+    ("embedded-watch-key" "pollEvents" 0)
+    ("embedded-watch-key" "reset" 0)
+    ("embedded-watch-key" "cancel" 0)
+    ("embedded-watch-key" "isValid" 0)
+    ("embedded-byte-channel" "read" 1)
+    ("embedded-byte-channel" "write" 1)
+    ("embedded-byte-channel" "position" 0 1)
+    ("embedded-byte-channel" "size" 0)
+    ("embedded-byte-channel" "truncate" 1)
+    ("embedded-byte-channel" "isOpen" 0)
+    ("embedded-byte-channel" "close" 0)
+    ("embedded-jar-url-connection" "connect" 0)
+    ("embedded-jar-url-connection" "setConnectTimeout" 1)
+    ("embedded-jar-url-connection" "getConnectTimeout" 0)
+    ("embedded-jar-url-connection" "setReadTimeout" 1)
+    ("embedded-jar-url-connection" "getReadTimeout" 0)
+    ("embedded-jar-url-connection" "getURL" 0)
+    ("embedded-jar-url-connection" "getContentLength" 0)
+    ("embedded-jar-url-connection" "getContentLengthLong" 0)
+    ("embedded-jar-url-connection" "getContentType" 0)
+    ("embedded-jar-url-connection" "getContentEncoding" 0)
+    ("embedded-jar-url-connection" "getExpiration" 0)
+    ("embedded-jar-url-connection" "getDate" 0)
+    ("embedded-jar-url-connection" "getLastModified" 0)
+    ("embedded-jar-url-connection" "getHeaderField" 1)
+    ("embedded-jar-url-connection" "getHeaderFields" 0)
+    ("embedded-jar-url-connection" "getHeaderFieldInt" 2)
+    ("embedded-jar-url-connection" "getHeaderFieldLong" 2)
+    ("embedded-jar-url-connection" "getHeaderFieldDate" 2)
+    ("embedded-jar-url-connection" "getHeaderFieldKey" 1)
+    ("embedded-jar-url-connection" "getContent" 0 1)
+    ("embedded-jar-url-connection" "getPermission" 0)
+    ("embedded-jar-url-connection" "getInputStream" 0)
+    ("embedded-jar-url-connection" "getOutputStream" 0)
+    ("embedded-jar-url-connection" "toString" 0)
+    ("embedded-jar-url-connection" "setDoInput" 1)
+    ("embedded-jar-url-connection" "getDoInput" 0)
+    ("embedded-jar-url-connection" "setDoOutput" 1)
+    ("embedded-jar-url-connection" "getDoOutput" 0)
+    ("embedded-jar-url-connection" "setAllowUserInteraction" 1)
+    ("embedded-jar-url-connection" "getAllowUserInteraction" 0)
+    ("embedded-jar-url-connection" "setUseCaches" 1)
+    ("embedded-jar-url-connection" "getUseCaches" 0)
+    ("embedded-jar-url-connection" "setIfModifiedSince" 1)
+    ("embedded-jar-url-connection" "getIfModifiedSince" 0)
+    ("embedded-jar-url-connection" "setDefaultUseCaches" 1)
+    ("embedded-jar-url-connection" "getDefaultUseCaches" 0)
+    ("embedded-jar-url-connection" "setRequestProperty" 2)
+    ("embedded-jar-url-connection" "addRequestProperty" 2)
+    ("embedded-jar-url-connection" "getRequestProperty" 1)
+    ("embedded-jar-url-connection" "getRequestProperties" 0)
+    ("embedded-jar-url-connection" "getJarFileURL" 0)
+    ("embedded-jar-url-connection" "getEntryName" 0)
+    ("embedded-jar-url-connection" "getJarFile" 0)
+    ("embedded-jar-url-connection" "getManifest" 0)
+    ("embedded-jar-url-connection" "getJarEntry" 0)
+    ("embedded-jar-url-connection" "getAttributes" 0)
+    ("embedded-jar-url-connection" "getMainAttributes" 0)
+    ("embedded-jar-url-connection" "getCertificates" 0)
+    ("embedded-jar-file" "getEntry" 1)
+    ("embedded-jar-file" "getJarEntry" 1)
+    ("embedded-jar-file" "getInputStream" 1)
+    ("embedded-jar-file" "entries" 0)
+    ("embedded-jar-file" "stream" 0)
+    ("embedded-jar-file" "versionedStream" 0)
+    ("embedded-jar-file" "size" 0)
+    ("embedded-jar-file" "getName" 0)
+    ("embedded-jar-file" "toString" 0)
+    ("embedded-jar-file" "getComment" 0)
+    ("embedded-jar-file" "getManifest" 0)
+    ("embedded-jar-file" "getVersion" 0)
+    ("embedded-jar-file" "isMultiRelease" 0)
+    ("embedded-jar-file" "close" 0)
+    ("jar-manifest" "getMainAttributes" 0)
+    ("jar-manifest" "getEntries" 0)
+    ("jar-manifest" "getAttributes" 1)
+    ("jar-manifest" "clear" 0)
+    ("jar-manifest" "write" 1)
+    ("jar-manifest" "read" 1)
+    ("jar-manifest" "equals" 1)
+    ("jar-manifest" "hashCode" 0)
+    ("jar-manifest" "clone" 0)
+    ("jar-attributes" "get" 1)
+    ("jar-attributes" "getValue" 1)
+    ("jar-attributes" "put" 2)
+    ("jar-attributes" "putValue" 2)
+    ("jar-attributes" "containsValue" 1)
+    ("jar-attributes" "containsKey" 1)
+    ("jar-attributes" "putAll" 1)
+    ("jar-attributes" "clear" 0)
+    ("jar-attributes" "size" 0)
+    ("jar-attributes" "isEmpty" 0)
+    ("jar-attributes" "keySet" 0)
+    ("jar-attributes" "values" 0)
+    ("jar-attributes" "entrySet" 0)
+    ("jar-attributes" "clone" 0)
+    ("jar-attributes" "equals" 1)
+    ("jar-attributes" "hashCode" 0)
+    ("attributes-name" "toString" 0)
+    ("attributes-name" "equals" 1)
+    ("attributes-name" "hashCode" 0)
+    ("runtime-version" "feature" 0)
+    ("runtime-version" "toString" 0)
+    ("out-stream" "finish" 0)
+    ("out-stream" "toString" 0 1)
+    ("out-stream" "write" 1 3)
+    ("port-writer" "append" 1 3)
+    ("port-writer" "println" 0 1)
+    ("port-writer" "write" 1 3)
+    ("print-stream" "append" 1 3)
+    ("print-stream" "format" varargs)
+    ("print-stream" "printf" varargs)
+    ("print-stream" "println" 0 1)
+    ("print-stream" "write" 1 3)
+    ("print-writer" "append" 1 3)
+    ("print-writer" "format" varargs)
+    ("print-writer" "printf" varargs)
+    ("print-writer" "println" 0 1)
+    ("print-writer" "write" 1 3)
+    ("console" "format" varargs)
+    ("console" "printf" varargs)
+    ("console" "readLine" varargs)
+    ("console" "readPassword" varargs)
+    ("print-writer-on" "append" 1 3)
+    ("print-writer-on" "write" 1 3)
+    ("process" "waitFor" 0 1 2)
+    ("process-builder" "command" varargs)
+    ("process-builder" "directory" 0 1)
+    ("process-builder" "redirectError" 0 1)
+    ("process-builder" "redirectErrorStream" 0 1)
+    ("process-builder" "redirectInput" 0 1)
+    ("process-builder" "redirectOutput" 0 1)
+    ("properties" "getProperty" 1 2)
+    ("pushback-reader" "read" 0 1 3)
+    ("pushback-reader" "unread" 1 3)
+    ("random" "nextInt" 0 1 2)
+    ("random-access-file" "read" 0 1 3)
+    ("random-access-file" "readFully" 1 3)
+    ("random-access-file" "write" 1 3)
+    ("splittable-random" "nextDouble" 0 1 2)
+    ("splittable-random" "nextInt" 0 1 2)
+    ("splittable-random" "nextLong" 0 1 2)
+    ("reader-adapter" "mark" 1)
+    ("reader-adapter" "read" 0 1 3)
+    ("reentrant-lock" "tryLock" 0 2)
+    ("ref-queue" "poll" 0)
+    ("ref-queue" "remove" 0 1)
+    ("reflect-method" "invoke" varargs)
+    ("rw-read-lock" "tryLock" 0 2)
+    ("rw-write-lock" "tryLock" 0 2)
+    ("securerandom" "nextInt" 0 1 2)
+    ("semaphore" "acquire" 0 1)
+    ("semaphore" "acquireUninterruptibly" 0 1)
+    ("semaphore" "release" 0 1)
+    ("semaphore" "tryAcquire" 0 1 2 3)
+    ("securerandom" "setSeed" 1)
+    ("string-reader" "mark" 1)
+    ("string-reader" "read" 0 1 3)
+    ("url" "openConnection" 0 1)
+    ("user-thread" "interrupt" 0)
+    ("vthread-builder" "name" 1 2)
+    ("user-thread" "join" 0 1 2)
+    ("writer" "append" 1 3)
+    ("writer" "write" 1 3)
+    ("zip-adler32" "update" 1 3)
+    ("zip-crc32" "update" 1 3)))
+(define (host-arity-rows->table rows)
+  (let ((t (make-hashtable string-hash string=?)))
+    (for-each (lambda (r) (hashtable-set! t (string-append (car r) "/" (cadr r)) (cddr r))) rows)
+    t))
+(define host-static-arities (host-arity-rows->table host-static-arity-rows))
+(define host-method-arities (host-arity-rows->table host-method-arity-rows))
+
+;; A member procedure as registration stores it: an open procedure with a fixed
+;; row gets the row's mask, narrowed to what the procedure itself accepts.
+;;
+;; One wrapper per procedure and mask: a class registered under both spellings
+;; (Thread and java.lang.Thread) hands the same procedure over twice, and the
+;; second registration must store the SAME value, or registry-collision!
+;; reports the boot as drifting. The mask is part of the key because one
+;; procedure can serve two members with different overloads (SecureRandom's
+;; getInstance and getInstanceStrong).
+(define host-arity-wrappers (make-weak-eq-hashtable))   ; f -> ((mask . wrapper) ...)
+(define (host-arity-declared table key member f self?)
+  (if (and (procedure? f) (< (procedure-arity-mask f) 0))
+      (let ((row (hashtable-ref table (string-append key "/" member) #f)))
+        (if (and row (not (eq? (car row) 'varargs)))
+            (let ((mask (bitwise-and (procedure-arity-mask f) (host-arities->mask row self?))))
+              (let* ((known (hashtable-ref host-arity-wrappers f '()))
+                     (hit (assv mask known)))
+                (if hit
+                    (cdr hit)
+                    (let ((w (make-arity-wrapper-procedure f mask #f)))
+                      (hashtable-set! host-arity-wrappers f (cons (cons mask w) known))
+                      w))))
+            f))
+      f))
+
+;; ---- nil where every overload takes a primitive ------------------------------
+;; The Reflector never matches nil to a primitive parameter (paramArgTypeMatch).
+;; So a call to a static with SEVERAL overloads at that argument count, made
+;; with nil at a position every one of them declares primitive, fits none and is
+;; "No matching method isDigit found taking 1 args", an IllegalArgumentException.
+;; The shims answered a NullPointerException from whatever unboxed the nil first
+;; (jolt#1928).
+;;
+;; Only a call the compiler could not resolve reaches the shim with a nil this
+;; way: an argument jolt types as a primitive is never nil, and an untyped one is
+;; exactly the call the JVM compiler leaves to the Reflector. A member with ONE
+;; overload at that count has no row: the JVM compiler resolves to it directly,
+;; and the nil fails while unboxing, a NullPointerException there as well
+;; (Character/isAlphabetic, Long/numberOfLeadingZeros).
+;;
+;; Each row is (key member count position ...): the positions, counted from 0,
+;; where every public static overload of that count takes a primitive, read by
+;; reflection from the JDK. A member may have one row per count. Registration
+;; wraps the member so it refuses a nil at one of those positions before the
+;; shim runs; every other call reaches the shim as it did. `make hostnilprim`
+;; fails on a row that names nothing registered at that count, and on a row
+;; whose member does not refuse.
+(define host-static-nil-prim-rows
+  '(
+    ("Arrays" "compare" 6 1 2 4 5)
+    ("Arrays" "compareUnsigned" 6 1 2 4 5)
+    ("Arrays" "copyOf" 2 1)
+    ("Arrays" "copyOfRange" 3 1 2)
+    ("Arrays" "fill" 4 1 2)
+    ("Arrays" "mismatch" 6 1 2 4 5)
+    ("Arrays" "sort" 3 1 2)
+    ("Arrays" "stream" 3 1 2)
+    ("BigDecimal" "valueOf" 1 0)
+    ("Character" "codePointAt" 2 1)
+    ("Character" "digit" 2 0 1)
+    ("Character" "getNumericValue" 1 0)
+    ("Character" "getType" 1 0)
+    ("Character" "isDefined" 1 0)
+    ("Character" "isDigit" 1 0)
+    ("Character" "isISOControl" 1 0)
+    ("Character" "isJavaIdentifierPart" 1 0)
+    ("Character" "isJavaIdentifierStart" 1 0)
+    ("Character" "isLetter" 1 0)
+    ("Character" "isLetterOrDigit" 1 0)
+    ("Character" "isLowerCase" 1 0)
+    ("Character" "isSpaceChar" 1 0)
+    ("Character" "isTitleCase" 1 0)
+    ("Character" "isUpperCase" 1 0)
+    ("Character" "isWhitespace" 1 0)
+    ("Character" "toLowerCase" 1 0)
+    ("Character" "toString" 1 0)
+    ("Character" "toTitleCase" 1 0)
+    ("Character" "toUpperCase" 1 0)
+    ("Math" "abs" 1 0)
+    ("Math" "absExact" 1 0)
+    ("Math" "addExact" 2 0 1)
+    ("Math" "ceilDiv" 2 0 1)
+    ("Math" "ceilDivExact" 2 0 1)
+    ("Math" "ceilMod" 2 0 1)
+    ("Math" "clamp" 3 0 1 2)
+    ("Math" "copySign" 2 0 1)
+    ("Math" "decrementExact" 1 0)
+    ("Math" "divideExact" 2 0 1)
+    ("Math" "floorDiv" 2 0 1)
+    ("Math" "floorDivExact" 2 0 1)
+    ("Math" "floorMod" 2 0 1)
+    ("Math" "fma" 3 0 1 2)
+    ("Math" "getExponent" 1 0)
+    ("Math" "incrementExact" 1 0)
+    ("Math" "max" 2 0 1)
+    ("Math" "min" 2 0 1)
+    ("Math" "multiplyExact" 2 0 1)
+    ("Math" "negateExact" 1 0)
+    ("Math" "nextAfter" 2 0 1)
+    ("Math" "nextDown" 1 0)
+    ("Math" "nextUp" 1 0)
+    ("Math" "round" 1 0)
+    ("Math" "scalb" 2 0 1)
+    ("Math" "signum" 1 0)
+    ("Math" "subtractExact" 2 0 1)
+    ("Math" "ulp" 1 0)
+    ("Objects" "checkIndex" 2 0 1)
+    ("StrictMath" "abs" 1 0)
+    ("StrictMath" "absExact" 1 0)
+    ("StrictMath" "addExact" 2 0 1)
+    ("StrictMath" "ceilDiv" 2 0 1)
+    ("StrictMath" "ceilDivExact" 2 0 1)
+    ("StrictMath" "ceilMod" 2 0 1)
+    ("StrictMath" "clamp" 3 0 1 2)
+    ("StrictMath" "copySign" 2 0 1)
+    ("StrictMath" "decrementExact" 1 0)
+    ("StrictMath" "divideExact" 2 0 1)
+    ("StrictMath" "floorDiv" 2 0 1)
+    ("StrictMath" "floorDivExact" 2 0 1)
+    ("StrictMath" "floorMod" 2 0 1)
+    ("StrictMath" "fma" 3 0 1 2)
+    ("StrictMath" "getExponent" 1 0)
+    ("StrictMath" "incrementExact" 1 0)
+    ("StrictMath" "max" 2 0 1)
+    ("StrictMath" "min" 2 0 1)
+    ("StrictMath" "multiplyExact" 2 0 1)
+    ("StrictMath" "negateExact" 1 0)
+    ("StrictMath" "nextAfter" 2 0 1)
+    ("StrictMath" "nextDown" 1 0)
+    ("StrictMath" "nextUp" 1 0)
+    ("StrictMath" "round" 1 0)
+    ("StrictMath" "scalb" 2 0 1)
+    ("StrictMath" "signum" 1 0)
+    ("StrictMath" "subtractExact" 2 0 1)
+    ("StrictMath" "ulp" 1 0)))
+;; "Key/member" -> ((count position ...) ...), one entry per row
+(define host-static-nil-prims
+  (let ((t (make-hashtable string-hash string=?)))
+    (for-each (lambda (r)
+                (let ((k (string-append (car r) "/" (cadr r))))
+                  (hashtable-set! t k (cons (cddr r) (hashtable-ref t k '())))))
+              host-static-nil-prim-rows)
+    t))
+(define (host-nil-prim-refuse member n)
+  (throw-jvm 'IllegalArgumentException
+             (string-append "No matching method " member " found taking "
+                            (number->string n) " args")))
+;; Does a call of these arguments put nil at one of GUARDS' positions for its count?
+(define (host-nil-prim-hit? guards args)
+  (let ((g (assv (length args) guards)))
+    (and g (exists (lambda (i) (jolt-nil? (list-ref args i))) (cdr g)))))
+;; The member as registration stores it, keeping its arity mask. The one- to
+;; three-argument calls test their positions without consing an argument list:
+;; Math/max and Character/isDigit are hot on an untyped argument. One wrapper per
+;; procedure and member, as for host-arity-declared: the FQN and the simple name
+;; hand the same procedure over twice, and must store the same value.
+(define host-nil-prim-wrappers (make-weak-eq-hashtable))   ; f -> ((key . wrapper) ...)
+(define (host-nil-prim-declared key member f)
+  (let ((guards (and (procedure? f)
+                     (hashtable-ref host-static-nil-prims (string-append key "/" member) #f))))
+    (if (not guards)
+        f
+        (let* ((rk (string-append key "/" member))
+               (known (hashtable-ref host-nil-prim-wrappers f '()))
+               (hit (assoc rk known)))
+          (if hit
+              (cdr hit)
+              (let* ((at? (lambda (n i) (let ((g (assv n guards))) (and g (memv i (cdr g)) #t))))
+                     (g10 (at? 1 0)) (g20 (at? 2 0)) (g21 (at? 2 1))
+                     (g30 (at? 3 0)) (g31 (at? 3 1)) (g32 (at? 3 2))
+                     (mask (procedure-arity-mask f))
+                     ;; a member of one fixed count is wrapped by a lambda of that
+                     ;; count, which has its mask already: no arity wrapper
+                     ;; between the call and the test
+                     (w (case mask
+                          ((2) (lambda (a)
+                                 (if (and g10 (jolt-nil? a)) (host-nil-prim-refuse member 1) (f a))))
+                          ((4) (lambda (a b)
+                                 (if (or (and g20 (jolt-nil? a)) (and g21 (jolt-nil? b)))
+                                     (host-nil-prim-refuse member 2)
+                                     (f a b))))
+                          (else
+                        (make-arity-wrapper-procedure
+                          (case-lambda
+                            ((a)
+                             (if (and g10 (jolt-nil? a)) (host-nil-prim-refuse member 1) (f a)))
+                            ((a b)
+                             (if (or (and g20 (jolt-nil? a)) (and g21 (jolt-nil? b)))
+                                 (host-nil-prim-refuse member 2)
+                                 (f a b)))
+                            ((a b c)
+                             (if (or (and g30 (jolt-nil? a)) (and g31 (jolt-nil? b)) (and g32 (jolt-nil? c)))
+                                 (host-nil-prim-refuse member 3)
+                                 (f a b c)))
+                            (args
+                             (if (host-nil-prim-hit? guards args)
+                                 (host-nil-prim-refuse member (length args))
+                                 (apply f args))))
+                          mask #f)))))
+                (hashtable-set! host-nil-prim-wrappers f (cons (cons rk w) known))
+                w))))))
+
+;; ---- what a static site may cache ------------------------------------------
+;; A `Class/member` site caches what the name resolved to (host-static-site
+;; below). That answer holds until the registry changes, and the registry changes
+;; in exactly two ways: a member is written into a class's member table, or a
+;; mutable cell is created that now shadows the table. Both bump this epoch, and
+;; a site revalidates against it — so every write to a member table goes through
+;; class-statics-write!, never a bare hashtable-set!.
+;; A box moved by CAS, not a set!: two writers bumping at once must move it twice,
+;; or a site that read the value between them would validate against a write it
+;; never saw. The release orders the table write before the new value.
+(define host-static-epoch-box (box 0))
+(define (host-static-epoch) (unbox host-static-epoch-box))
+(define (host-static-epoch-bump!)
+  (memory-order-release)
+  (let retry ()
+    (let ((e (unbox host-static-epoch-box)))
+      (unless (box-cas! host-static-epoch-box e (fx+ e 1)) (retry)))))
+
+;; ---- writing the class tables ----------------------------------------------
+;; class-statics-tbl and class-ctors-tbl are read with no lock on every class
+;; reference that misses a site cache (lookup-class), and written whenever a
+;; library registers a class, a lazy host shim loads, or a deftype is defined --
+;; at run time, from any thread: two namespaces loading in parallel each define
+;; types. A Chez hashtable written by two threads at once loses entries and can
+;; corrupt itself, with the damage surfacing later inside the collector, so every
+;; writer takes host-registry-mu.
+;;
+;; Readers stay lock-free, on the reasoning rt.ss gives for var-table: these are
+;; STRONG general tables, whose insert is one store of a fully built bucket list
+;; and whose resize builds a whole new bucket vector before publishing it, so a
+;; reader racing ONE writer walks a consistent structure and can at worst miss
+;; the entry being inserted, which is the read happening first. The tables only
+;; ever gain entries, so no read misses an entry that was already there.
+;;
+;; Not copy-on-write: a write would copy the whole table, 17 us for a ctor and
+;; 25 us for a class's statics at 2.5k classes measured, and a program that
+;; defines types by the thousand after its first thread would pay for that
+;; quadratically. The lock costs a write ~50 ns and a read nothing.
 
 ;; The merge itself: also the LIBRARY path (register-class-statics-owned!,
 ;; extend-class!), which adds members without making the class the runtime's.
-(define (class-statics-merge! name members)  ; members: list of (str . val/proc)
-  (let* ((short (short-class-name name))
-         (h (or (hashtable-ref class-statics-tbl name #f)
-                (hashtable-ref class-statics-tbl short #f)
-                (let ((h (make-hashtable string-hash string=?)))
-                  h))))
-    ;; Both the FQN and short name share the same member table — registration
-    ;; under either name lands in the merged table, so re-registrations under one
-    ;; name are visible through the other.
-    (hashtable-set! class-statics-tbl name h)
-    (unless (string=? name short)
-      (hashtable-set! class-statics-tbl short h))
-    (for-each (lambda (p)
-                (let ((old (hashtable-ref h (car p) #f)))
-                  (when old (registry-collision! "static" name (car p) old (cdr p))))
-                (hashtable-set! h (car p) (cdr p)))
-              members)))
+;; members: list of (str . val/proc)
+(define (class-statics-merge! name members)
+  (class-statics-write! name members #t))
+;; Replace members as they are (class-model.ss promotes Long/TYPE from a name to
+;; the class token): not a second registration, so not reported as one.
+(define (class-statics-replace! name members)
+  (class-statics-write! name members #f))
+(define (class-statics-write! name members report?)
+  (jolt-with-mutex host-registry-mu
+    (let* ((short (short-class-name name))
+           (h (or (hashtable-ref class-statics-tbl name #f)
+                  (hashtable-ref class-statics-tbl short #f)
+                  (make-hashtable string-hash string=?))))
+      ;; Both the FQN and short name share the same member table — registration
+      ;; under either name lands in the merged table, so re-registrations under
+      ;; one name are visible through the other.
+      (hashtable-set! class-statics-tbl name h)
+      (unless (string=? name short)
+        (hashtable-set! class-statics-tbl short h))
+      (for-each (lambda (p)
+                  (let ((v (host-nil-prim-declared
+                             short (car p)
+                             (host-arity-declared host-static-arities short (car p) (cdr p) #f)))
+                        (old (hashtable-ref h (car p) #f)))
+                    (when (and old report?) (registry-collision! "static" name (car p) old v))
+                    (hashtable-set! h (car p) v)))
+                members)
+      ;; a class name newly resolving, or a member added, is a change a site
+      ;; cache must see: the bump (a release, then a CAS) comes after the writes
+      (host-static-epoch-bump!))))
 
 ;; Names the HOST registered (io.ss, io-streams.ss, …), as opposed to a library
 ;; registering a class jolt does not model. Only the host's own boot-time calls
@@ -108,8 +933,9 @@
 (define host-class-ctors-tbl (make-hashtable string-hash string=?))
 
 (define (register-class-ctor! name proc)
-  (hashtable-set! host-class-ctors-tbl name #t)
-  (class-ctor-set! name proc))
+  (jolt-with-mutex host-registry-mu
+    (hashtable-set! host-class-ctors-tbl name #t)
+    (class-ctor-set! name proc)))
 
 ;; The plain table write, for a ctor that is NOT the runtime coming to provide a
 ;; host class: every deftype and defrecord binds (Name. …) through this table
@@ -117,7 +943,18 @@
 ;; as the host's would make host-class-ctors-tbl — which is what
 ;; runtime-provides-class? and the constructor-override warning read — answer
 ;; yes for any class whose simple name a user type happens to share.
-(define (class-ctor-set! name proc) (hashtable-set! class-ctors-tbl name proc))
+;; Bumped by every write to class-ctors-tbl, so host-new's front cache below can
+;; tell a ctor it resolved from one a redefinition replaced. The bump comes AFTER
+;; the table write, and under the writers' lock: a reader stamps what
+;; it found with the epoch it read before looking, so an epoch that moved first
+;; would let it stamp the old ctor as current, and two unserialized bumps could
+;; land as one.
+(define class-ctor-epoch 0)
+(define (class-ctor-set! name proc)
+  (jolt-with-mutex host-registry-mu
+    (hashtable-set! class-ctors-tbl name proc)
+    (memory-order-release)
+    (set! class-ctor-epoch (fx+ class-ctor-epoch 1))))
 
 ;; clojure.core/__register-class-ctor! lands here. Registering a class jolt does
 ;; not model is the intended use; REPLACING one it does is a process-wide
@@ -145,7 +982,7 @@
                 "warning: a library replaced the host constructor for ~a — every (~a. ...) in this process now builds its shim, including in namespaces that never asked for it\n"
                 name name))
      (lib-note-provider-registration! name)
-     (hashtable-set! class-ctors-tbl name proc))))
+     (class-ctor-set! name proc))))
 
 ;; clojure.core/__register-class-statics! lands here — the statics counterpart of
 ;; register-class-ctor-user!, and under the same provider guard. The host's own
@@ -182,84 +1019,412 @@
           (lib-note-provider-registration! name)
           (class-statics-merge! name members)))))
 
+;; Bumped by every change to what a tag resolves to (register, alias, derive),
+;; so a method site's cached resolution (jolt-host-site-call*, below) knows it
+;; was filled under tables that have since moved.
+(define host-methods-epoch 0)
+(define (host-methods-changed!) (set! host-methods-epoch (fx+ host-methods-epoch 1)))
+;; A write to a host registry a library can reach at run time (an enum declared
+;; by a namespace load, which may be on another thread) is serialized with every
+;; other: readers stay lock-free, and a Chez hashtable survives a reader racing
+;; one writer, never two writers.
+(define (host-registry-write! thunk) (jolt-with-mutex host-registry-mu (thunk)))
 (define (register-host-methods! tag members)
+  (jolt-with-mutex host-registry-mu (register-host-methods!/locked tag members)))
+(define (register-host-methods!/locked tag members)
+  (host-methods-changed!)
   (let ((h (or (hashtable-ref host-methods-tbl tag #f)
                (let ((h (make-hashtable string-hash string=?)))
                  (hashtable-set! host-methods-tbl tag h) h))))
-    (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)))
+    (for-each (lambda (p)
+                (hashtable-set! h (car p)
+                  (host-arity-declared host-method-arities tag (car p) (cdr p) #t)))
+              members)))
 
-;; The comparator seam (natives-seq.ss jolt-comparator-fn) asks whether a value
-;; is a shim object whose tag registers a `compare` method — a Comparator held
-;; by the host (String/CASE_INSENSITIVE_ORDER) rather than by a deftype/reify.
-(set! jhost-compare-method?
-  (lambda (x)
-    (and (jhost? x)
-         (let ((h (hashtable-ref host-methods-tbl (jhost-tag x) #f)))
-           (and h (hashtable-ref h "compare" #f) #t)))))
 
-;; Point a second tag at an existing tag's method table, sharing the table itself
-;; rather than copying it. A shim that differs from another ONLY in the class it
-;; reports — clojure.lang.LineNumberingPushbackReader over java.io.PushbackReader
-;; — needs its own tag so value-host-tags names the right class, but must not get
-;; its own copy of the methods: a later register-host-methods! on either tag would
-;; then reach only one of them, and the two would silently drift apart.
+;; ---- how two tags relate ----------------------------------------------------
+;; A tag is a REPRESENTATION: the procedures in its table read the state vector
+;; its constructor builds. The class a tag reports is a separate fact, kept in
+;; ONE place (jhost-tag->fqn, class-hierarchy.ss) and answered from the class
+;; graph — instance?, class, the protocol tags. The two relations below are
+;; between representations, and the second is checked against the graph so a
+;; layout claim cannot contradict the class claim.
+;;
+;; alias: a second tag over the SAME table object, for a shim that differs from
+;; another only in the class it reports — clojure.lang.LineNumberingPushbackReader
+;; over java.io.PushbackReader. Sharing rather than copying is the point: a later
+;; register-host-methods! on either tag reaches both, where a copy would let the
+;; two silently drift apart. The alias inherits the original's parent link too,
+;; so an alias of a derived tag answers what the derived tag answers.
+(define host-methods-parent (make-hashtable string-hash string=?))   ; tag -> parent tag
+(define (host-tag-parent tag) (hashtable-ref host-methods-parent tag #f))
 (define (alias-host-methods! tag from)
-  (let ((h (or (hashtable-ref host-methods-tbl from #f)
-               (error 'alias-host-methods! "no methods registered for tag" from))))
-    (hashtable-set! host-methods-tbl tag h)))
+  (jolt-with-mutex host-registry-mu
+    (let ((h (or (hashtable-ref host-methods-tbl from #f)
+                 (error 'alias-host-methods! "no methods registered for tag" from))))
+      (host-methods-changed!)
+      (hashtable-set! host-methods-tbl tag h)
+      (let ((p (host-tag-parent from)))
+        (when p (hashtable-set! host-methods-parent tag p))))))
+
+;; derive: a tag whose LAYOUT EXTENDS another's — the scheduled future carries the
+;; j-future's five slots and five more — answers every member the parent tag
+;; answers plus its own. Neither an alias (the members differ) nor a copy (a copy
+;; freezes the parent's table as it stood when it was taken, the drift alias
+;; avoids): the child keeps a table of its own and names its parent, and
+;; host-method-ref walks the chain on a MISS only, so a hit on the tag's own table
+;; costs what it always did.
+;;
+;; CHECKED AGAINST THE CLASS GRAPH, because a parent's procedures reading the
+;; child's state is a claim about the layout, and the layout follows the class:
+;; the child's class must be a strict descendant of the parent's in the modeled
+;; hierarchy, so the graph — already the single answer to instance? — is also the
+;; single answer to "may this tag inherit that one". Two tags of ONE class are
+;; two layouts of it (future-task and j-future are both FutureTask), which is
+;; exactly why the graph cannot drive inheritance by itself: it names classes, not
+;; layouts, and would let the scheduled future reach the future-task table whose
+;; procedures read a different vector. A tag with no class row cannot derive: the
+;; check would have nothing to hold it to.
+(define (derive-host-methods! tag from members)
+  (unless (hashtable-ref host-methods-tbl from #f)
+    (error 'derive-host-methods! "no methods registered for tag" from))
+  (let ((child (jhost-fqn tag)) (parent (jhost-fqn from)))
+    (unless (and child parent)
+      (error 'derive-host-methods! "both tags must name a class (jhost-tag->fqn)" tag from))
+    (unless (and (not (string=? child parent)) (jch-isa? child parent))
+      (error 'derive-host-methods! "the child's class must extend the parent's" child parent))
+    ;; and the chain must end: a cycle would make host-method-ref loop
+    (let walk ((t from))
+      (when t
+        (when (string=? t tag) (error 'derive-host-methods! "derivation cycle" tag from))
+        (walk (host-tag-parent t)))))
+  (jolt-with-mutex host-registry-mu
+    (host-methods-changed!)
+    (hashtable-set! host-methods-parent tag from)
+    (register-host-methods!/locked tag members)))
+
+;; The two resolvers, and the only readers of the chain. host-method-ref: the
+;; member NAME resolves to on TAG — its own table first, then each parent's — or
+;; #f; every dispatch goes through it. host-method-entries: every (name . proc)
+;; TAG answers, the child's first and a parent's member SHADOWED by the child's
+;; left out, as getMethods lists an override once; reflection (natives-array.ss)
+;; reads this rather than the tables.
+(define (host-method-ref tag name)
+  (let loop ((tag tag))
+    (and tag
+         (let ((h (hashtable-ref host-methods-tbl tag #f)))
+           (or (and h (hashtable-ref h name #f))
+               (loop (host-tag-parent tag)))))))
+(define (host-method-entries tag)
+  (let loop ((tag tag) (seen '()) (acc '()))
+    (if (not tag)
+        (reverse acc)
+        (let ((h (hashtable-ref host-methods-tbl tag #f)))
+          (if (not h)
+              (loop (host-tag-parent tag) seen acc)
+              (let-values (((names procs) (hashtable-entries h)))
+                (let walk ((i 0) (seen seen) (acc acc))
+                  (if (fx=? i (vector-length names))
+                      (loop (host-tag-parent tag) seen acc)
+                      (let ((n (vector-ref names i)))
+                        (if (member n seen)
+                            (walk (fx+ i 1) seen acc)
+                            (walk (fx+ i 1) (cons n seen)
+                                  (cons (cons n (vector-ref procs i)) acc))))))))))))
 
 (define (lookup-class h-tbl name)
   (or (hashtable-ref h-tbl name #f)
-      (hashtable-ref h-tbl (short-class-name name) #f)))
+      ;; the exact name of a class a host shim registers when it loads
+      ;; (lazy-shims.ss) comes before the short-name fallback, as it did when the
+      ;; shim was part of the boot: java.lang.ProcessBuilder must not answer
+      ;; babashka.process's ProcessBuilder record, registered by its short name
+      (and (lazy-shims-provides? name) (lazy-shims-class! name)
+           (hashtable-ref h-tbl name #f))
+      ;; The short-name fallback answers a qualified name with what its simple
+      ;; name is registered as — but a deftype registers its bare name too
+      ;; (protocols.ss), so java.io.Reader, which has no constructor of its own,
+      ;; got the ctor of any user type called Reader, and a proxy over it built
+      ;; that type with no args. A JVM platform name (java.*, javax.*) is never
+      ;; a user type, so it does not take one's bare name. Only those: the seed
+      ;; defines clojure.core's own types while the current ns is still user,
+      ;; so clojure.core.VecNode reaches its ctor through this fallback.
+      ;; Refused only when the bare-name entry IS the user type's (the one its
+      ;; "ns.Name" tag holds): many host classes register only their short name
+      ;; ("StringWriter", "HashMap"), a deftype never replaces those, and
+      ;; java.io.StringWriter still has to reach it after (deftype StringWriter …).
+      (let* ((short (short-class-name name))
+             (v (hashtable-ref h-tbl short #f)))
+        (and v
+             (not (and (platform-class-name? name)
+                       (let ((tag (hashtable-ref chez-simple-name-tag short #f)))
+                         (and tag (eq? v (hashtable-ref h-tbl tag #f))))))
+             v))))
+
+(define (platform-class-name? name)
+  (let ((n (string-length name)))
+    (or (and (> n 5) (string=? (substring name 0 5) "java."))
+        (and (> n 6) (string=? (substring name 0 6) "javax.")))))
+
+;; ---- the concrete methods of an abstract host class -------------------------
+;; (proxy [java.io.InputStream] [] (read …)) extends the class on the JVM and
+;; inherits every method it does not name — readAllBytes, skip, available,
+;; close — each written against the abstract read() the proxy supplies and
+;; reaching it by virtual dispatch. jolt generates no class: a proxy over a class
+;; with no constructor is a bare reify, and a method it did not write was a
+;; miss ("No matching field found: available"), so slurp, io/copy and a
+;; PushbackInputStream over such a proxy all failed. These tables ARE that
+;; inheritance. A reify's method miss (records-dispatch.ss) asks here; the
+;; classes the reify declares and their modeled ancestry are walked in order, and
+;; the method found runs against the reify itself, so its own calls back into
+;; read() reach the override as the JVM's would. A method the class leaves
+;; abstract is in its table too, raising what the proxy macro's stub raises for a
+;; method the body omits: UnsupportedOperationException naming the method.
+;; Keyed by the class's qualified name; io-streams.ss registers the java.io four.
+(define abstract-methods-tbl (make-hashtable string-hash string=?))   ; FQN -> (method-ht)
+(define (register-abstract-methods! class members)
+  (jolt-with-mutex host-registry-mu
+    (let ((h (or (hashtable-ref abstract-methods-tbl class #f)
+                 (let ((h (make-hashtable string-hash string=?)))
+                   (hashtable-set! abstract-methods-tbl class h) h))))
+      (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members))))
+(define (abstract-class-method obj method-name)
+  (let loop ((tags (jreify-host-tags obj)))
+    (cond ((null? tags) #f)
+          ((hashtable-ref abstract-methods-tbl (car tags) #f)
+           => (lambda (h) (or (hashtable-ref h method-name #f) (loop (cdr tags)))))
+          (else (loop (cdr tags))))))
+(set-abstract-class-method-hook! abstract-class-method)
+
+;; ---- how a host value travels in a state image -------------------------------
+;; A host value whose state is a Chez structure an image cannot write as it is —
+;; a hashtable keyed through jolt's hash, a chain of nodes, a port — registers a
+;; CODEC: (register-image-codec! kind tags dump make fill!). DUMP answers a
+;; vector #(header items) of plain data the image writes like any other value
+;; (nested values travel by their own rules, enum constants and keywords by
+;; name); MAKE builds an empty value from the restored header and FILL! puts the
+;; restored items in, after the value exists, so a collection that holds itself
+;; restores as one. KIND names the codec in the image. TAGS are the jhost tags
+;; it answers for; register-image-codec-pred! takes a predicate instead, for a
+;; value that is no jhost.
+;;
+;; A value that cannot travel at all — a thread, an open stream, an executor —
+;; is REFUSED with (register-image-refusal! tags reason): the image names the
+;; class and the reason instead of descending into state it cannot carry.
+;; state-image.ss reads both registries; test/chez/image-coverage-test.ss
+;; (make imagecoverage) holds every java.util collection shim to one or the other.
+(define image-codec-by-tag (make-hashtable string-hash string=?))
+(define image-codec-by-kind (make-hashtable string-hash string=?))
+(define image-codec-preds '())
+(define image-refusal-by-tag (make-hashtable string-hash string=?))
+(define (make-image-codec kind dump make fill!) (vector kind dump make fill!))
+(define (image-codec-kind c) (vector-ref c 0))
+(define (image-codec-dump c) (vector-ref c 1))
+(define (image-codec-make c) (vector-ref c 2))
+(define (image-codec-fill! c) (vector-ref c 3))
+;; A shim registers these as it loads, and a lazy one loads on first reference
+;; from any thread, so the writes take the registry lock like the others.
+(define (register-image-codec! kind tags dump make fill!)
+  (let ((c (make-image-codec kind dump make fill!)))
+    (jolt-with-mutex host-registry-mu
+      (hashtable-set! image-codec-by-kind kind c)
+      (for-each (lambda (t) (hashtable-set! image-codec-by-tag t c)) tags))))
+(define (register-image-codec-pred! kind pred dump make fill!)
+  (let ((c (make-image-codec kind dump make fill!)))
+    (jolt-with-mutex host-registry-mu
+      (hashtable-set! image-codec-by-kind kind c)
+      (set! image-codec-preds (cons (cons pred c) image-codec-preds)))))
+(define (register-image-refusal! tags reason)
+  (jolt-with-mutex host-registry-mu
+    (for-each (lambda (t) (hashtable-set! image-refusal-by-tag t reason)) tags)))
+(define (image-codec-for x)
+  (if (jhost? x)
+      (hashtable-ref image-codec-by-tag (jhost-tag x) #f)
+      (let loop ((ps image-codec-preds))
+        (cond ((null? ps) #f)
+              (((caar ps) x) (cdar ps))
+              (else (loop (cdr ps)))))))
+;; A reify or proxy instance is refused too, unless a var roots it (then it
+;; travels as the var's name, state-image.ss image-external?): its methods are
+;; closures in a table keyed for this process's dispatch, which the walk would
+;; otherwise report as an anonymous #<hashtable> with no class named.
+(define image-reify-refusal
+  "a reify or proxy's methods are code this process compiled; store it in a var, or write the data to rebuild it")
+(define (image-refusal-for x)
+  (cond ((jhost? x) (hashtable-ref image-refusal-by-tag (jhost-tag x) #f))
+        ((and (jreify? x) (not (proc-name-of x))) image-reify-refusal)
+        (else #f)))
+;; A layout an older image may hold that this process cannot take: CHECK sees
+;; the value as read, before anything is rebuilt from it, and answers why it
+;; cannot be read (the image read then fails naming it) or #f.
+(define image-read-check-by-tag (make-hashtable string-hash string=?))
+(define (register-image-read-check! tags check)
+  (jolt-with-mutex host-registry-mu
+    (for-each (lambda (t) (hashtable-set! image-read-check-by-tag t check)) tags)))
+(define (image-read-refusal x)
+  (and (jhost? x)
+       (begin
+         ;; a value of a lazy host shim's class: its file (and so its read check)
+         ;; loads before the value is looked at (lazy-shims.ss)
+         (lazy-shims-tag! (jhost-tag x))
+         (let ((c (hashtable-ref image-read-check-by-tag (jhost-tag x) #f)))
+           (and c (c x))))))
 
 ;; ---- host object ------------------------------------------------------------
 (define-record-type jhost (fields tag (mutable state)) (nongenerative chez-jhost-v1))
+;; jhost? as a procedure, for values.ss's equality fast path, which loads before
+;; this file and may not name a record op defined after it.
+(define (jolt-host-object? x) (jhost? x))
+
+;; A question a host object's tag alone answers ("is this an ArrayList?", "which
+;; kind of linked map is it?"), remembered by the tag OBJECT. The arm walks behind
+;; count, get, contains?, seq, hash and = ask a run of these of every host object
+;; that reaches them, and each used to compare strings: a HashMap's count paid a
+;; string=? per arm registered ahead of its own, so every family added to the
+;; front of a walk (ArrayDeque, the fail-fast and concurrent collections) made the
+;; common ones slower. A tag is the literal its constructor passes, so the tags
+;; seen are few and the same object recurs: the last tag answered truthy and the
+;; last two answered #f each cost one eq?.
+;;
+;; Only for a TEST of the tag string alone, against constants: the answer is cached
+;; for the life of the process, so a test reading a table that grows (a registry)
+;; must not use this. Each slot is one (tag . answer) pair published by a single
+;; reference write, so a racing reader sees an old pair or the new one, never half
+;; (jutil-tag-entry's cache in jutil-colls.ss does the same).
+(define (jhost-tag-memo test)
+  (let ((hit '(#f . #f)) (miss1 '(#f . #f)) (miss2 '(#f . #f)))
+    (lambda (x)
+      (and (jhost? x)
+           (let ((t (jhost-tag x)))
+             (let ((h hit))
+               (cond ((eq? (car h) t) (cdr h))
+                     ((eq? (car miss1) t) #f)
+                     ((eq? (car miss2) t) #f)
+                     (else
+                      (let ((a (test t)))
+                        (if a
+                            (set! hit (cons t a))
+                            (begin (set! miss2 miss1) (set! miss1 (cons t #f))))
+                        a)))))))))
+;; (define-jhost-tag-pred (name t) body ...): NAME answers body's value for a host
+;; object whose tag is T, #f for anything else.
+(define-syntax define-jhost-tag-pred
+  (syntax-rules ()
+    ((_ (name t) body ...) (define name (jhost-tag-memo (lambda (t) body ...))))))
+
+;; The print arm walks (print-arms-for, rt.ss), narrowed per TYPE. A java.io.File
+;; is claimed by no pr or pr-str arm, so pr-str of one asked all ~90 predicates
+;; of the three registries before reaching the #object fallback, and every host
+;; family registered since 0.8.23 added to that. The arms that can claim a type
+;; are found once, by asking each predicate of one value of it, and the walk
+;; then visits only those.
+;;
+;; That is sound for the values whose type decides every runtime arm's answer: a
+;; host object (its tag) and a plain Chez record (its descriptor). The runtime's
+;; arm predicates are record-type tests and tag tests against constants, or read
+;; a tag table whose registration calls print-arms-invalidate!
+;; (register-jutil-coll!). A deftype or defrecord instance and a reify are not
+;; keyed: one descriptor serves many types there, and the arms read per-type and
+;; per-instance state (an enum constant, a reify's toString, a proxy's delegate),
+;; so they walk in full as before. A LIBRARY arm (__register-str!, __register-pr!)
+;; is code this file cannot vouch for, so it is kept in every narrowed walk and
+;; asked live, in its place.
+;;
+;; A narrowed walk is cached against the registry list it came from and the
+;; invalidation epoch: registering an arm conses a new list, so a cached walk
+;; from before it is never used after it.
+(define print-arm-live-preds '())
+(define (print-arm-live! pred) (set! print-arm-live-preds (cons pred print-arm-live-preds)))
+(define (print-arm-key x)
+  (cond ((jhost? x) (jhost-tag x))
+        ((and (record? x) (not (jrec? x)) (not (jreify? x))) (record-rtd x))
+        (else #f)))
+;; key -> #(entry entry entry), one per registry; an entry is
+;; (arms epoch . narrowed). Reads are lock-free (a Chez hashtable survives a
+;; reader racing a writer; writer-vs-writer is what corrupts one), inserts take
+;; the mutex, and an entry is replaced by one reference write. The key asked
+;; last is kept as one (key . slots) pair, so a run of one type skips the table.
+(define print-arms-tbl (make-weak-eq-hashtable))
+(define print-arms-mutex (make-mutex))
+(define print-arms-last (cons #f #f))
+(define (print-arms-slots k)
+  (let ((l print-arms-last))
+    (if (eq? (car l) k)
+        (cdr l)
+        (let ((v (or (hashtable-ref print-arms-tbl k #f)
+                     (jolt-with-mutex print-arms-mutex
+                       (or (hashtable-ref print-arms-tbl k #f)
+                           (let ((v (make-vector 3 #f)))
+                             (hashtable-set! print-arms-tbl k v)
+                             v))))))
+          (set! print-arms-last (cons k v))
+          v))))
+(set-print-arms-for!
+  (lambda (which arms x)
+    (let ((k (print-arm-key x)))
+      (if (not k)
+          arms
+          (let* ((slots (print-arms-slots k))
+                 (e (vector-ref slots which))
+                 (ep print-arms-epoch))
+            (if (and e (eq? (car e) arms) (fx=? (cadr e) ep))
+                (cddr e)
+                (let ((n (filter (lambda (arm)
+                                   (or (memq (car arm) print-arm-live-preds)
+                                       ;; one that raises is left to raise in the walk
+                                       (guard (c (#t #t)) ((car arm) x))))
+                                 arms)))
+                  (vector-set! slots which (cons arms (cons ep n)))
+                  n)))))))
+
+;; The class arm walk (jolt-class-name, host-class.ss), narrowed the same way and
+;; for the same reason: a fresh java.io.File's (class x) asked ~55 predicates, and
+;; every #object print asks it. Keyed as the print walks are (print-arm-key: a
+;; host object's tag, a plain record's descriptor) except for host tables, cached
+;; against the arm list it came from, so a new arm retires it.
+(define class-arms-tbl (make-weak-eq-hashtable))
+(define class-arms-mutex (make-mutex))
+(define class-arms-last (cons #f #f))
+(set-class-arms-for!
+  (lambda (arms x)
+    ;; not a host table: one descriptor serves sorted maps and sets and
+    ;; tagged tables alike, and the arms tell them apart by contents
+    (let ((k (and (not (htable? x)) (print-arm-key x))))
+     (if (not k)
+        arms
+        (let* (
+               (l class-arms-last)
+               (e (if (eq? (car l) k) (cdr l) (hashtable-ref class-arms-tbl k #f))))
+          (if (and e (eq? (car e) arms))
+              (begin (unless (eq? (car l) k) (set! class-arms-last (cons k e)))
+                     (cdr e))
+              (let* ((n (filter (lambda (arm)
+                                  (or (memq (car arm) class-arm-live-preds)
+                                      ;; one that raises is left to raise in the walk
+                                      (guard (c (#t #t)) ((car arm) x))))
+                                arms))
+                     (e (cons arms n)))
+                (jolt-with-mutex class-arms-mutex (hashtable-set! class-arms-tbl k e))
+                (set! class-arms-last (cons k e))
+                n)))))))
 
 ;; record-method-dispatch (records.ss) gets a jhost arm: dispatch (.method obj a*)
 ;; through the tag's method table.
-;; clojure.lang.Sorted on jolt's sorted-map / sorted-set: comparator / entryKey /
-;; seqFrom / seq. data.priority-map's subseq/rsubseq reach for these (its
-;; PersistentPriorityMap delegates .comparator to the backing sorted-map). The
-;; comparator is returned as a small Comparator object whose .compare runs the
-;; map's 3-way fn, since (.. sc comparator (compare a b)) is the calling form.
-(define sorted-cmp-kw (keyword #f "cmp"))
-(register-host-methods! "jolt-comparator"
-  (list (cons "compare" (lambda (self a b) (jolt-invoke (jhost-state self) a b)))))
-(define (sorted-comparator-of sc)
-  (let ((c (jolt-ref-get sc sorted-cmp-kw)))
-    (make-jhost "jolt-comparator" (if (jolt-nil? c) jolt-compare c))))
-(define (sorted-iface-method? m)
-  (or (string=? m "comparator") (string=? m "entryKey")
-      (string=? m "seqFrom") (string=? m "seq")))
-(define (sorted-iface-dispatch obj method rest)
-  (cond
-    ((string=? method "comparator") (sorted-comparator-of obj))
-    ((string=? method "entryKey") (jolt-first (car rest)))   ; map entry -> its key
-    ((string=? method "seq")                                 ; (.seq sc) or (.seq sc ascending?)
-     (if (or (null? rest) (jolt-truthy? (car rest))) (jolt-seq obj) (jolt-rseq obj)))
-    ;; (.seqFrom sc k ascending?) — the entries from k onward, in order. Done with a
-    ;; comparator filter over the seq (jolt has no tree cursor), like subseq.
-    ((string=? method "seqFrom")
-     (let* ((k (car rest)) (asc (jolt-truthy? (cadr rest)))
-            (cmp (jolt-ref-get obj sorted-cmp-kw))
-            (cmpf (if (jolt-nil? cmp) jolt-compare cmp))
-            (es (seq->list (jolt-seq obj)))
-            (keep (filter (lambda (e)
-                            (let ((c (jnum->exact (jolt-invoke cmpf (jolt-first e) k))))
-                              (if asc (>= c 0) (<= c 0))))
-                          es)))
-       (list->cseq (if asc keep (reverse keep)))))
-    (else (dispatch-miss obj method rest))))
-
-(register-method-arm! arm-priority-host-type
+(define host-type-arm
   (lambda (obj method-name rest-args)
     (cond
       ((jhost? obj)
-       (let* ((mh (hashtable-ref host-methods-tbl (jhost-tag obj) #f))
-              (f (and mh (hashtable-ref mh method-name #f)))
-              (args (if (jolt-nil? rest-args) '() (seq->list rest-args))))
+       (let* ((f (host-method-ref (jhost-tag obj) method-name))
+              (args (method-rest-args->list rest-args)))
          (cond
-           (f (apply f obj args))
+           ;; A member whose arities do not include this one is not this member:
+           ;; fall to dispatch-miss, so a library extension still gets its say and
+           ;; the report is the JVM's "No matching method … taking N args" rather
+           ;; than whatever the body faulted on reading an argument it wasn't given
+           ;; ((.append sb "x" 1) used to surface Chez's "cadr: incorrect list
+           ;; structure").
+           (f (if (host-arity-ok? f (length args) #t)
+                  (apply f obj args)
+                  (dispatch-miss obj method-name args)))
            ;; (. Foo bar args) where Foo names a class is a STATIC call — that is
            ;; what the form means on the JVM. A dotted name resolves as a class at
            ;; analysis time, but an IMPORTED simple name evaluates to a class
@@ -293,40 +1458,346 @@
            (else (dispatch-miss obj method-name args)))))
       ((number? obj) (apply number-method method-name obj (if (jolt-nil? rest-args) '() (seq->list rest-args))))
       (else 'pass))))
+(register-method-arm! arm-priority-host-type host-type-arm)
+
+;; the class-name memo holds its value weakly (host-class.ss)
+(set-class-name-memo-cons! weak-cons)
+
+;; Object.toString: the class name and the identity hash, for a shim whose JDK
+;; class does not override it.
+(define (host-object-tostring x)
+  (string-append (jolt-class-name x) "@" (jolt-identity-hex x)))
+
+;; AbstractCollection.toString over ELEMS: [a, b]
+(define (host-elems-tostring self elems)
+  (string-append "["
+                 (let loop ((xs elems) (acc "") (first? #t))
+                   (if (null? xs)
+                       acc
+                       (loop (cdr xs)
+                             (string-append acc (if first? "" ", ")
+                                            (cond ((eq? (car xs) self) "(this Collection)")
+                                                  ((jolt-nil? (car xs)) "null")
+                                                  (else (jolt-str-render-one (car xs)))))
+                             #f)))
+                 "]"))
+
+;; str of a host object is its toString, as on the JVM. A shim with a str arm of
+;; its own answers first; registered here, ahead of every shim, this arm sits at
+;; the END of the str registry and only sees a host object nothing else claimed.
+;; The tag's toString is remembered for the last tag asked, as one #(tag epoch
+;; proc|#f) replaced whole: the walk reaches here for every unclaimed host object,
+;; usually many of one class in a row.
+(define host-tostring-last (vector #f -1 #f))
+(define (host-tostring-of x)
+  (let ((c host-tostring-last) (t (jhost-tag x)))
+    (if (and (eq? (vector-ref c 0) t) (fx=? (vector-ref c 1) host-methods-epoch))
+        (vector-ref c 2)
+        (let ((f (host-method-ref t "toString")))
+          (set! host-tostring-last (vector t host-methods-epoch f))
+          f))))
+;; One with no toString of its own answers Object's, as on the JVM.
+(register-str-render!
+  jhost?
+  (lambda (x) (let ((f (host-tostring-of x))) (if f (f x) (host-object-tostring x)))))
+
+;; ---- a method call site on a host object ------------------------------------
+;; An unhinted (.size q) on a jhost walked every arm ahead of host-type-arm, each
+;; answering 'pass, then hashed the tag and the name in host-method-ref: ~120 ns
+;; before .size read its slot, plus the argument vector the call site built. The
+;; backend gives such a site a box (jolt-host-site-make) and calls
+;; jolt-host-site-callN with the arguments in place.
+;;
+;; The box holds #(tag proc arms epoch), replaced whole. It is filled only when
+;; host-type-arm is the arm that resolved the call — the walk below is
+;; record-method-dispatch's, with that one arm's lookup done here so its answer
+;; can be kept — and only for an arity the member takes. A hit needs the same
+;; tag, the arm list it was filled under (register-method-arm! rebuilds the list,
+;; so a new arm ahead is seen at once), the same host-methods-epoch, and no
+;; library override at the head of the arms (jolt.host/extend-class! adds members
+;; to that arm without rebuilding the list). Anything else takes the walk.
+(define (jolt-host-site-make) (box #f))
+(define-syntax host-site-hit
+  (syntax-rules ()
+    ((_ site obj)
+     (let ((c (unbox site)))
+       (and c (jhost? obj)
+            (let ((t (jhost-tag obj)) (ct (vector-ref c 0)))
+              (or (eq? t ct) (and (string? ct) (string=? t ct))))
+            (eq? (vector-ref c 2) method-dispatch-arms)
+            (fx=? (vector-ref c 3) host-methods-epoch)
+            (vector-ref c 1))))))
+(define (host-site-miss site obj name argl)
+  (if (and (jhost? obj)
+           (not (fx=? (caar method-dispatch-arms) arm-priority-user-override)))
+      (let ((arms method-dispatch-arms) (epoch host-methods-epoch)
+            (rest (apply jolt-vector argl)))
+        (let loop ((as arms))
+          (cond
+            ((null? as) (record-method-dispatch-base obj name rest))
+            ((eq? (cdar as) host-type-arm)
+             (let ((f (host-method-ref (jhost-tag obj) name)))
+               (if (and f (host-arity-ok? f (length argl) #t))
+                   (begin (set-box! site (vector (jhost-tag obj) f arms epoch))
+                          (apply f obj argl))
+                   (let ((r (host-type-arm obj name rest)))
+                     (if (eq? r 'pass) (loop (cdr as)) r)))))
+            (else
+             (let ((r ((cdar as) obj name rest)))
+               (if (eq? r 'pass) (loop (cdr as)) r))))))
+      (record-method-dispatch obj name (apply jolt-vector argl))))
+;; A deftype or defrecord receiver: (.m x) on one resolves, once the arms ahead
+;; of the dot-form arm have passed, to the method its type declares (dot-forms.ss
+;; dotform-method-arm, jrec-method-arity), so the site keeps that one too: #(desc proc arms epoch),
+;; hit on the same descriptor, the same arm list and the same type-interface
+;; epoch (jrdesc-ifc-epoch, which an extension of the type or its protocols
+;; bumps). It was the full by-name walk, with an argument vector, on every call
+;; (~220 ns for a method the JVM calls through an interface). hashCode and hasheq
+;; keep the walk: invoke-declared-method coerces their answer.
+(define-syntax jrec-site-hit
+  (syntax-rules ()
+    ((_ site obj)
+     (let ((c (unbox site)))
+       (and c
+            (eq? (vector-ref c 0) (sa-record-slot obj 0))
+            (eq? (vector-ref c 2) method-dispatch-arms)
+            (fx=? (vector-ref c 3) (jrdesc-ifc-epoch))
+            (vector-ref c 1))))))
+(define (jrec-site-miss site obj name argl)
+  (let ((arms method-dispatch-arms) (epoch (jrdesc-ifc-epoch)))
+    ;; A dashed name with no arguments is a field read, which dotform-method-arm
+    ;; answers ahead of any declared method of that name. The emitter never
+    ;; sends one here (interop.clj host-site-emit), but the site must not cache
+    ;; a method for it if a caller ever does.
+    (if (or (fx=? (caar arms) arm-priority-user-override)
+            (string=? name "hashCode") (string=? name "hasheq")
+            (and (null? argl) (fx>? (string-length name) 1) (char=? (string-ref name 0) #\-)))
+        (record-method-dispatch obj name (apply jolt-vector argl))
+        (let loop ((as arms))
+          (cond
+            ((null? as) (record-method-dispatch-base obj name (apply jolt-vector argl)))
+            ;; the walk reached the arm that answers a deftype's declared method
+            ;; (dot-forms.ss dotform-method-arm): keep that method. The names that
+            ;; arm answers otherwise (IFn's invoke/applyTo, a record's __extmap
+            ;; and __meta) are left to it.
+            ((and (eq? (cdar as) dotform-method-arm)
+                  (not (member name '("invoke" "applyTo" "__extmap" "__meta")))
+                  (jrec-method-arity obj name (fx+ 1 (length argl))))
+             => (lambda (f)
+                  (if (procedure? f)
+                      (begin (set-box! site (vector (jrec-desc obj) f arms epoch))
+                             (apply f obj argl))
+                      (record-method-dispatch obj name (apply jolt-vector argl)))))
+            (else
+             (let ((r ((cdar as) obj name (apply jolt-vector argl))))
+               (if (eq? r 'pass) (loop (cdr as)) r))))))))
+;; A runtime record type whose methods an arm answers by name (a regex Pattern,
+;; a Matcher) can register a resolver, (name nargs) -> a procedure taking the
+;; receiver and the arguments, or #f; the site then keeps the procedure for the
+;; receiver's record type, #(rtd proc arms 0), hit on the same type and arm list.
+;; A resolver claims only names no arm ahead of its own answers. Without it a
+;; Matcher's .group walked the arms and the regex arm's string=? chain on every
+;; call (~175 ns, against the JVM's ~4) -- tools.reader reads a number's parts
+;; with six of them.
+(define record-method-resolvers '())   ; ((rtd . resolver) ...)
+(define (register-record-method-resolver! rtd resolver)
+  (set! record-method-resolvers (cons (cons rtd resolver) record-method-resolvers)))
+(define-syntax rec-site-hit
+  (syntax-rules ()
+    ((_ site obj)
+     (let ((c (unbox site)))
+       (and c
+            (eq? (vector-ref c 0) (record-rtd obj))
+            (eq? (vector-ref c 2) method-dispatch-arms)
+            (vector-ref c 1))))))
+(define (rec-site-miss site obj name argl)
+  (let* ((arms method-dispatch-arms)
+         (r (and (not (fx=? (caar arms) arm-priority-user-override))
+                 (assq (record-rtd obj) record-method-resolvers)))
+         (f (and r ((cdr r) name (length argl)))))
+    (if (procedure? f)
+        (begin (set-box! site (vector (record-rtd obj) f arms 0)) (apply f obj argl))
+        (record-method-dispatch obj name (apply jolt-vector argl)))))
+;; A number receiver: the site keeps the number-method-tbl procedure the walk
+;; reached host-type-arm for, #(number proc arms 0), hit on any number and the
+;; same arm list. No arm ahead of host-type-arm answers a Chez number (they test
+;; for a string, a record or a jhost first), and a library override heads the
+;; arm list, which the miss checks, as host-site-miss does. A name the table
+;; lacks, or an arity it refuses, keeps the walk and its JVM-worded miss.
+(define-syntax number-site-hit
+  (syntax-rules ()
+    ((_ site)
+     (let ((c (unbox site)))
+       (and c
+            (eq? (vector-ref c 0) 'number)
+            (eq? (vector-ref c 2) method-dispatch-arms)
+            (vector-ref c 1))))))
+(define (number-site-miss site obj name argl)
+  (let* ((arms method-dispatch-arms)
+         (f (and (not (fx=? (caar arms) arm-priority-user-override))
+                 (hashtable-ref number-method-tbl name #f)))
+         (m (and f (hashtable-ref number-method-arities name #f))))
+    (if (and f (or (not m) (bitwise-bit-set? m (length argl))))
+        (let loop ((as arms))
+          (cond
+            ((null? as) (record-method-dispatch-base obj name (apply jolt-vector argl)))
+            ((eq? (cdar as) host-type-arm)
+             (let ((p (lambda (x . args) (f x args))))
+               (set-box! site (vector 'number p arms 0))
+               (apply p obj argl)))
+            (else
+             (let ((r ((cdar as) obj name (apply jolt-vector argl))))
+               (if (eq? r 'pass) (loop (cdr as)) r)))))
+        ;; a name or arity the table does not answer: the uncached walk, in
+        ;; tail position, so its miss reports from the caller's frame
+        (record-method-dispatch obj name (apply jolt-vector argl)))))
+;; Any other receiver goes to record-method-dispatch exactly as an uncached site
+;; did, so a map's .get or a vector's .count pays a few type tests.
+(define-syntax host-site-call
+  (syntax-rules ()
+    ((_ site obj name (a ...))
+     (cond
+       ((jhost? obj)
+        (let ((f (host-site-hit site obj))) (if f (f obj a ...) (host-site-miss site obj name (list a ...)))))
+       ((record? obj (record-type-descriptor jrec))
+        (let ((f (jrec-site-hit site obj))) (if f (f obj a ...) (jrec-site-miss site obj name (list a ...)))))
+       ((and (record? obj) (pair? record-method-resolvers))
+        (let ((f (rec-site-hit site obj))) (if f (f obj a ...) (rec-site-miss site obj name (list a ...)))))
+       ((number? obj)
+        (let ((f (number-site-hit site))) (if f (f obj a ...) (number-site-miss site obj name (list a ...)))))
+       (else (record-method-dispatch obj name (jolt-vector a ...)))))))
+;; java.util.regex: the Matcher and Pattern methods the regex arm answers
+;; (host-static-classes.ss), by the same procedures it calls.
+(register-record-method-resolver! (record-type-descriptor matcher-t)
+  (lambda (name n)
+    (cond ((string=? name "group") (case n ((1) jolt-matcher-group-n) ((0) jolt-matcher-group) (else #f)))
+          ((string=? name "matches") (and (fx=? n 0) jolt-matcher-matches))
+          ((string=? name "lookingAt") (and (fx=? n 0) jolt-matcher-looking-at))
+          ((string=? name "groupCount") (and (fx=? n 0) jolt-matcher-group-count))
+          ((string=? name "find") (and (fx=? n 0) (lambda (m) (not (jolt-nil? (jolt-re-find m))))))
+          (else #f))))
+(register-record-method-resolver! (record-type-descriptor regex-t)
+  (lambda (name n)
+    (cond ((string=? name "matcher") (and (fx=? n 1) jolt-re-matcher))
+          ((string=? name "pattern") (and (fx=? n 0) regex-t-source))
+          (else #f))))
+(define (jolt-host-site-call0 site obj name) (host-site-call site obj name ()))
+(define (jolt-host-site-call1 site obj name a) (host-site-call site obj name (a)))
+(define (jolt-host-site-call2 site obj name a b) (host-site-call site obj name (a b)))
+(define (jolt-host-site-call3 site obj name a b c) (host-site-call site obj name (a b c)))
 
 ;; java.lang.Number method surface (the boxed-number methods cljc code calls). The
 ;; integer projections wrap modulo their width (ring-codec relies on byteValue
 ;; overflow: (.byteValue 255) => -1); the float projections are identity flonums.
+;;
+;; The arity table is the same device jolt-string-method uses (natives-str.ss) and
+;; is here for the same reason: these arms take `. args` and most never read it, so
+;; (.intValue (int 5) 1) answered 5 where the JVM raises "No matching method
+;; intValue found taking 1 args". A name absent from the table is unchecked.
+(define number-method-arities
+  (let ((h (make-hashtable string-hash string=?))
+        (mask (lambda (ns) (fold-left (lambda (m k) (bitwise-ior m (bitwise-arithmetic-shift-left 1 k))) 0 ns))))
+    (for-each (lambda (e) (hashtable-set! h (car e) (mask (cdr e))))
+      '(("byteValue" 0) ("shortValue" 0) ("intValue" 0) ("longValue" 0)
+        ("doubleValue" 0) ("floatValue" 0) ("toString" 0 1) ("hashCode" 0)
+        ("isNaN" 0) ("isInfinite" 0) ("negate" 0) ("abs" 0) ("bitLength" 0)
+        ("signum" 0) ("shiftLeft" 1) ("shiftRight" 1) ("equals" 1)
+        ("compareTo" 1) ("numerator" 0) ("denominator" 0)))
+    h))
 (define (number-method method n . args)
-  (cond
-    ((string=? method "byteValue") (let ((b (modulo (jnum->exact n) 256))) (->num (if (>= b 128) (- b 256) b))))
-    ((string=? method "shortValue") (let ((b (modulo (jnum->exact n) 65536))) (->num (if (>= b 32768) (- b 65536) b))))
-    ((string=? method "intValue") (->num (jnum->exact n)))
-    ((string=? method "longValue") (->num (jnum->exact n)))
-    ((string=? method "doubleValue") (->num n))
-    ((string=? method "floatValue") (->num n))
+  ;; Every arity is checked, a missing argument too: (.shiftLeft 1) faulted
+  ;; reading the argument it was not given. A method site keeps the procedure
+  ;; for a number receiver (number-site-miss), so this walk is the cold path.
+  (if (let ((m (hashtable-ref number-method-arities method #f)))
+        (and m (not (bitwise-bit-set? m (length args)))))
+      (dispatch-miss n method args)
+      (number-method-arms method n args)))
+
+;; The number method surface as a table, name -> (lambda (n args) ...), so a
+;; method call site can keep the procedure for a number receiver (number-site-
+;; miss below) rather than walk a string=? chain per call: tools.reader reads
+;; every integer through .bitLength and .longValue (#1713).
+(define number-method-tbl (make-hashtable string-hash string=?))
+(define-syntax define-number-methods
+  (syntax-rules ()
+    ((_ (n args) (name expr) ...)
+     (begin (hashtable-set! number-method-tbl name (lambda (n args) expr)) ...))))
+;; The Number projections as the JVM computes them. An integer truncates and
+;; keeps the low bits of its width (BigInteger.intValue, the narrowing casts); a
+;; double saturates at the width's range with NaN as 0, the JLS (int)/(long)
+;; conversion, and Double.shortValue/byteValue narrow from that int. A Ratio is
+;; both: Ratio.longValue keeps the low 64 bits of its truncation, but
+;; Ratio.intValue is (int)doubleValue, so it saturates, and short/byte narrow
+;; from that int. doubleValue is the nearest double and floatValue the nearest
+;; float, a jfloat. A fixnum is in range for 64 bits, and tools.reader reads
+;; every integer through .longValue (#1713), so it returns before any bignum.
+(define (num-wrap e bits)
+  (let* ((m (bitwise-arithmetic-shift-left 1 bits))
+         (b (modulo e m)))
+    (if (>= b (bitwise-arithmetic-shift-right m 1)) (- b m) b)))
+(define (num-flo-sat d bits)
+  (let ((hi (- (bitwise-arithmetic-shift-left 1 (- bits 1)) 1)))
+    (cond ((nan? d) 0)
+          ((>= d (inexact hi)) hi)
+          ((<= d (inexact (- -1 hi))) (- -1 hi))
+          (else (exact (truncate d))))))
+(define (num-flo n) (cond ((jfloat? n) (jfloat-fl n)) ((flonum? n) n) (else #f)))
+(define (num-integral n bits)
+  (cond ((fixnum? n)
+         (if (or (fx=? bits 64) (fx<=? -2147483648 n 2147483647)) n (num-wrap n bits)))
+        ((num-flo n) => (lambda (d) (num-flo-sat d bits)))
+        ((and (fx=? bits 32) (num-ratio? n)) (num-flo-sat (inexact n) 32))
+        (else (num-wrap (jnum->exact n) bits))))
+(define (num-exact-integer? n) (and (number? n) (exact? n) (integer? n)))
+(define (num-ratio? n) (and (number? n) (exact? n) (not (integer? n))))
+(define-number-methods (n args)
+    ("byteValue" (num-wrap (num-integral n 32) 8))
+    ("shortValue" (num-wrap (num-integral n 32) 16))
+    ("intValue" (num-integral n 32))
+    ("longValue" (num-integral n 64))
+    ("doubleValue" (or (num-flo n) (inexact (jolt-need-num n))))
+    ("floatValue" (make-jfloat (flsingle (or (num-flo n) (inexact (jolt-need-num n))))))
+    ;; Comparable.compareTo, shared with the Gambit host (records-interop.ss)
+    ("compareTo" (jolt-num-compare-to n (car args)))
+    ("numerator" (if (num-ratio? n) (numerator n) (dispatch-miss n "numerator" args)))
+    ("denominator" (if (num-ratio? n) (denominator n) (dispatch-miss n "denominator" args)))
     ;; .toString(radix) — BigInteger/Integer render in a base, lowercase like the
     ;; JVM (rewrite-clj's integer node reconstructs 0xff / 0377 / 2r1001 this way).
-    ((string=? method "toString")
-     (if (pair? args)
-         (string-downcase (number->string (jnum->exact n) (jnum->exact (car args))))
-         (jolt-num->string n)))
-    ((string=? method "hashCode") (->num (jnum->exact n)))
+    ;; It is BigInteger's overload, the one jolt's single integer type can take, so
+    ;; it follows BigInteger: a radix outside 2..36 renders in base 10 rather than
+    ;; raising, and a double has no such overload.
+    ("toString"
+     (cond ((null? args) (jolt-num->string n))
+           ((and (exact? n) (integer? n))
+            (let ((radix (jnum->exact (car args))))
+              (string-downcase
+                (number->string n (if (and (fixnum? radix) (fx<=? 2 radix 36)) radix 10)))))
+           (else (dispatch-miss n "toString" args))))
+    ("hashCode" (jolt-java-number-hashcode n))
+    ("equals" (java-number-equals? n (car args)))
     ;; Double/Float .isNaN / .isInfinite (a non-flonum is neither).
-    ((string=? method "isNaN") (and (flonum? n) (not (= n n))))
-    ((string=? method "isInfinite") (and (flonum? n) (infinite? n)))
+    ("isNaN" (and (flonum? n) (not (= n n))))
+    ("isInfinite" (and (flonum? n) (infinite? n)))
     ;; BigInteger interop: .negate / .bitLength / .signum / .abs. A jolt integer is
     ;; a Chez exact integer, so these are native (integer-length = JVM bitLength,
     ;; matching for negative values too). tools.reader's number parser uses them.
-    ((string=? method "negate") (->num (- (jnum->exact n))))
-    ((string=? method "abs") (->num (abs (jnum->exact n))))
-    ((string=? method "bitLength") (->num (integer-length (jnum->exact n))))
-    ((string=? method "signum") (->num (let ((e (jnum->exact n))) (cond ((> e 0) 1) ((< e 0) -1) (else 0)))))
+    ;; They are BigInteger's: a double or a Ratio has none (jolt's one integer
+    ;; type answers for a Long too, which cannot be told from a small BigInt).
+    ("negate" (if (num-exact-integer? n) (- n) (dispatch-miss n "negate" args)))
+    ("abs" (if (num-exact-integer? n) (abs n) (dispatch-miss n "abs" args)))
+    ("bitLength" (if (num-exact-integer? n) (integer-length n) (dispatch-miss n "bitLength" args)))
+    ("signum" (if (num-exact-integer? n) (cond ((> n 0) 1) ((< n 0) -1) (else 0)) (dispatch-miss n "signum" args)))
     ;; BigInteger.shiftLeft/shiftRight (test.check's size-bounded-bigint): arbitrary
     ;; precision, so an arithmetic shift by the (positive) amount.
-    ((string=? method "shiftLeft") (->num (bitwise-arithmetic-shift-left (jnum->exact n) (jnum->exact (car args)))))
-    ((string=? method "shiftRight") (->num (bitwise-arithmetic-shift-right (jnum->exact n) (jnum->exact (car args)))))
-    (else (dispatch-miss n method args))))
+    ("shiftLeft" (if (num-exact-integer? n)
+                     (bitwise-arithmetic-shift-left n (jnum->exact (car args)))
+                     (dispatch-miss n "shiftLeft" args)))
+    ("shiftRight" (if (num-exact-integer? n)
+                      (bitwise-arithmetic-shift-right n (jnum->exact (car args)))
+                      (dispatch-miss n "shiftRight" args))))
+(define (number-method-arms method n args)
+  (let ((f (hashtable-ref number-method-tbl method #f)))
+    (if f (f n args) (dispatch-miss n method args))))
 
 ;; Mutable static fields: "Class" -> (member -> 1-vector cell). A library that
 ;; writes a static field — clojure.spec.alpha's (set! (. clojure.lang.RT
@@ -348,7 +1819,11 @@
                      (let ((nh (make-hashtable string-hash string=?)))
                        (hashtable-set! mutable-statics-tbl class nh) nh))))
           (or (hashtable-ref h member #f)
-              (let ((c (vector jolt-nil))) (hashtable-set! h member c) c))))
+              (let ((c (vector jolt-nil)))
+                (hashtable-set! h member c)
+                ;; the cell shadows whatever the member table held for this name
+                (host-static-epoch-bump!)
+                c))))
       (let ((h (hashtable-ref mutable-statics-tbl class #f)))
         (and h (hashtable-ref h member #f)))))
 (def-var! "jolt.host" "set-static-field!"
@@ -422,8 +1897,12 @@
    (vector "jolt.socket" #f
            (class-spellings
             '("java.net.InetAddress" "java.net.Inet4Address"
+              "java.net.Inet6Address" "java.net.InterfaceAddress"
               "java.net.NetworkInterface" "java.net.Socket"
-              "java.net.ServerSocket" "java.net.InetSocketAddress"))
+              "java.net.ServerSocket" "java.net.InetSocketAddress"
+              "java.net.StandardSocketOptions" "java.net.UnixDomainSocketAddress"
+              "java.nio.channels.SocketChannel" "java.nio.channels.ServerSocketChannel"
+              "java.nio.channels.Channels"))
            (box #f))))
 (define lib-class-providers core-class-providers)
 
@@ -437,17 +1916,29 @@
 ;; when nothing is declared.
 (define lib-pending-claims-tbl (make-hashtable string-hash string=?))
 (define lib-any-pending-claims? #f)
+;; The claims that HAVE had their chance, one entry per spelling, moved here
+;; from the index when the autoload is claimed (lib-claim-settled!), so a context
+;; that misses one of the classes while the load runs can find the load to wait
+;; for (lib-await-provider-load!). Read and written only under lib-claims-mu: a
+;; lock-free read of the index can land while a claim moves from one table to
+;; the other and miss in both.
+(define lib-settled-claims-tbl (make-hashtable string-hash string=?))
 ;; Autoload is one-shot per provider, and two threads reaching a claimed class at
 ;; once must not both load the install namespace. The latch flip, the index purge
 ;; and the held-registration list go under this mutex; the load itself does NOT,
 ;; because an install namespace requires others and a nested autoload would
 ;; deadlock on a non-recursive mutex.
 (define lib-claims-mu (make-mutex))
+;; Called under lib-claims-mu, except for the core providers below, which claim
+;; at boot before any second thread exists.
 (define (lib-claim-pending! p)
   (for-each (lambda (c) (hashtable-set! lib-pending-claims-tbl c p)) (vector-ref p 2))
   (set! lib-any-pending-claims? #t))
 (define (lib-claim-settled! p)
-  (for-each (lambda (c) (hashtable-delete! lib-pending-claims-tbl c)) (vector-ref p 2))
+  (for-each (lambda (c)
+              (hashtable-delete! lib-pending-claims-tbl c)
+              (hashtable-set! lib-settled-claims-tbl c p))
+            (vector-ref p 2))
   (set! lib-any-pending-claims? (> (hashtable-size lib-pending-claims-tbl) 0)))
 (for-each lib-claim-pending! core-class-providers)
 
@@ -487,7 +1978,22 @@
 ;; owned by nobody, so a later registration for a member it answers was accepted
 ;; instead of dropped — jolt#914 one level down — and JOLT_DEBUG named the wrong
 ;; namespace (jolt#926).
-(define lib-loading-provider (make-thread-parameter #f))
+;;
+;; The mark is (provider . context) and answers only for the context that set it:
+;; the fiber when one is running, else the OS thread (as the loader keys its own
+;; claims, loader.ss ldr-load-ctx). A Chez thread parameter is copied into every
+;; thread forked under it, so a pool worker that a future inside an install
+;; namespace started kept that provider's mark for its whole life: every later
+;; registration on it read as the provider's own, and a class miss on it read as
+;; the provider's loading thread missing mid-load. And fibers on one carrier
+;; share the carrier's parameters. Work an install namespace starts is not
+;; the load: it waits for the load like any other context, and the loader raises
+;; if the load is itself blocked on that work (loader.ss ldr-wait-walk).
+(define lib-loading-mark (make-thread-parameter #f))
+(define (lib-ctx) (or (jolt-current-fiber) (get-thread-id)))
+(define (lib-loading-provider)
+  (let ((m (lib-loading-mark)))
+    (and m (eqv? (cdr m) (lib-ctx)) (car m))))
 
 (define (lib-provider-by-install-ns ns)
   (let loop ((ps lib-class-providers))
@@ -502,7 +2008,24 @@
 ;; different registrant.
 (define (lib-with-install-ns-mark ns thunk)
   (let ((p (lib-provider-by-install-ns ns)))
-    (if p (parameterize ((lib-loading-provider p)) (thunk)) (thunk))))
+    (if p
+        (parameterize ((lib-loading-mark (cons p (lib-ctx))))
+          (guard (c (#t (lib-note-provider-failed! p c) (raise c)))
+            (thunk)))
+        (thunk))))
+
+;; An install namespace that raised while an autoload of its provider was
+;; claimed is the provider failing, whichever context ran it. Recorded here, by
+;; the context running the load and before the loader drops its claim, so a
+;; context that waited on that load and wakes from it already sees 'failed, and
+;; does not run the namespace a second time (lib-run-install!). A plain require
+;; of an install namespace nothing has autoloaded yet leaves the latch alone: the
+;; autoload still gets its own chance.
+(define (lib-note-provider-failed! p c)
+  (jolt-with-mutex lib-claims-mu
+    (when (eq? (unbox (vector-ref p 3)) 'ok)
+      (hashtable-set! lib-provider-failures p c)
+      (set-box! (vector-ref p 3) 'failed))))
 
 ;; Classes a declared provider actually registered as its install namespace
 ;; loaded. This is what the registration guard protects: a class whose provider
@@ -532,15 +2055,26 @@
   (let ((p (lib-loading-provider)))
     (when (and p (not (lib-core-provider? p)) (member name (vector-ref p 2)))
       (let ((short (short-class-name name)))
-        (for-each (lambda (c)
-                    (when (string=? (short-class-name c) short)
-                      (hashtable-set! lib-provider-owned-tbl c p)))
-                  (vector-ref p 2))))))
+        ;; two providers' install namespaces can load on two threads at once
+        (jolt-with-mutex lib-claims-mu
+          (for-each (lambda (c)
+                      (when (string=? (short-class-name c) short)
+                        (hashtable-set! lib-provider-owned-tbl c p)))
+                    (vector-ref p 2)))))))
 
 ;; Declared providers from the dependency graph, installed at startup by
-;; jolt.deps. A claim on a class the runtime already IMPLEMENTS is refused: a
-;; dependency does not get to redefine what String means, and the same posture is
-;; why extend-class! will not replace a built-in.
+;; jolt.deps. A claim on a class the runtime already IMPLEMENTS is dropped with
+;; a warning, and the rest of the claim stands: a dependency does not get to
+;; redefine what String means — the same posture is why extend-class! will not
+;; replace a built-in — but a claim like that is a library from before the
+;; runtime grew the class, not two dependencies disagreeing (RFC 0014's case,
+;; jolt#914). It used to be refused outright, and when java.util.zip moved into
+;; the runtime (jolt#916) every project pinned to an older jolt-lang/http-client
+;; release stopped at resolution with nothing in its own deps.edn to change. The
+;; runtime's class answers; the library's install namespace still autoloads for
+;; whatever it alone provides, and its registrations for the overtaken class land
+;; as any library's on a runtime class do (register-class-ctor-user!). The
+;; warning names what to upgrade.
 ;;
 ;; "Implements" is the statics/ctor tables, not the class hierarchy. The
 ;; hierarchy knows names it does not implement — java.time.ZoneId is in it so
@@ -549,20 +2083,30 @@
 ;; exists to provide.
 (define (register-class-provider! install-ns coordinate classes)
   (let* ((cs (class-spellings classes))
-         (taken (filter (lambda (c) (or (hashtable-ref class-statics-tbl c #f)
-                                        (hashtable-ref class-ctors-tbl c #f)))
-                        cs)))
-    (if (pair? taken)
-        (jolt-throw
-         (jolt-host-throwable
-          "java.lang.IllegalArgumentException"
-          (string-append install-ns " claims host " (if (null? (cdr taken)) "class " "classes ")
-                         (fold-left (lambda (a c) (if (string=? a "") c (string-append a ", " c)))
-                                    "" taken)
-                         ", which the runtime already provides.")))
-        (let ((p (vector install-ns coordinate cs (box #f))))
+         ;; the live tables, and runtime-provides-spelling? for a class a host shim
+         ;; registers when it loads (lazy-shims.ss), which may not have happened
+         ;; yet: whether the claim stands must not depend on that
+         (taken? (lambda (c) (or (hashtable-ref class-statics-tbl c #f)
+                                 (hashtable-ref class-ctors-tbl c #f)
+                                 (runtime-provides-spelling? c))))
+         ;; the fully-qualified spellings the runtime provides, as declared
+         (stale (filter (lambda (c) (taken? c)) classes))
+         (kept (filter (lambda (c) (not (taken? c))) cs)))
+    (when (and (pair? stale) (jolt-warnings?))
+      (fprintf (current-error-port)
+               "warning: ~a claims ~a, which this jolt provides; the runtime's ~a and the ~a dropped — upgrade ~a\n"
+               install-ns
+               (fold-left (lambda (a c) (if (string=? a "") c (string-append a ", " c))) "" stale)
+               (if (null? (cdr stale)) "class answers" "classes answer")
+               (if (null? (cdr stale)) "claim is" "claims are")
+               (if coordinate (jolt-str-render-one coordinate) "the library")))
+    ;; add-deps declares providers at run time, while other threads may be
+    ;; claiming and settling
+    (when (pair? kept)
+      (let ((p (vector install-ns coordinate kept (box #f))))
+        (jolt-with-mutex lib-claims-mu
           (set! lib-class-providers (append lib-class-providers (list p)))
-          (lib-claim-pending! p)))))
+          (lib-claim-pending! p))))))
 
 ;; The Clojure-facing seam. jolt.deps calls this once per declared provider after
 ;; it resolves the dependency graph, before any user code compiles — which is the
@@ -585,8 +2129,9 @@
 ;; dependency the caller forgot to declare from one that is declared and broken;
 ;; see unknown-class-message.
 (define (lib-load-provider! p)
-  ;; claim the load: whoever flips the latch from #f does it, everyone else sees
-  ;; a provider that has already had its chance and moves on.
+  ;; claim the load: whoever flips the latch from #f does it. Everyone else sees
+  ;; a provider that has already had its chance, and a context that arrives
+  ;; while the load is still running waits for it in lib-await-provider-load!.
   (and (jolt-with-mutex lib-claims-mu
          (and (not (unbox (vector-ref p 3)))
               (begin (set-box! (vector-ref p 3) 'ok)
@@ -596,28 +2141,85 @@
        ;; held against it are replayed on every exit — including the install
        ;; namespace being off the roots, and the one that raises. A provider that
        ;; cannot deliver leaves the class to whoever else registered it, which is
-       ;; what happened before the claim was honoured at all.
+       ;; what happened before the claim was honoured at all. A raise out of the
+       ;; namespace itself has already marked the provider 'failed
+       ;; (lib-with-install-ns-mark); one out of the wait for another context's
+       ;; load of it (a require cycle, the load watchdog) says nothing about the
+       ;; provider and leaves the latch alone.
        ;;
        ;; Either half is a reason for the caller to look again, so the answer is
        ;; their OR: a class can become resolvable through a replay alone.
        (let* ((loaded (and (find-ns-file (vector-ref p 0))
-                           (begin (guard (c (#t (set-box! (vector-ref p 3) 'failed)
-                                                (lib-replay-deferred! p)
-                                                (raise c)))
-                                    ;; the mark comes from load-namespace* itself
-                                    ;; (lib-with-install-ns-mark), which is the
-                                    ;; only way it can also cover an install
-                                    ;; namespace reached by a plain require.
-                                    (load-namespace (vector-ref p 0)))
+                           (begin (guard (c (#t (lib-replay-deferred! p) (raise c)))
+                                    (lib-run-install! p))
                                   #t)))
               (replayed (lib-replay-deferred! p)))
          (or loaded replayed))))
+
+;; Load P's install namespace for its autoload: the claimer, and every context
+;; that waits for it, comes through here. The loader decides who runs it (one
+;; context, the rest wait for it, loader.ss) and the mark comes from
+;; load-namespace* itself (lib-with-install-ns-mark), which is the only way it
+;; also covers an install namespace reached by a plain require. A waiter can be
+;; the one that runs it: it may reach the loader before the claimer, which is
+;; still between its latch flip and its own require. A context that gets the
+;; loader's claim after the provider has failed does not run the namespace a
+;; second time.
+(define (lib-run-install! p)
+  (load-namespace/when (vector-ref p 0)
+                       (lambda () (not (eq? (unbox (vector-ref p 3)) 'failed)))))
+
+;; A class that missed after its provider's autoload was claimed. The context
+;; that claims the load is the only one lib-load-provider! answers #t, and the
+;; claim index entry is gone from that moment, so to every other thread a class
+;; whose provider was still loading used to look exactly like a class nobody
+;; provides: eight futures touching java.time.Instant at once got one value and
+;; seven "No dependency provides java.time.Instant". The JVM makes a thread that
+;; reaches a class during its initialization wait for it, and this does the
+;; same.
+;;
+;; The wait is the loader's (lib-run-install!): it blocks a thread or parks a
+;; fiber until the context loading the namespace finishes, returns at once when
+;; it already has, and raises on a require cycle between two loaders. Whether
+;; the load is still running cannot decide whether to look again: a context can
+;; miss while the provider is loading and only get here after it has finished,
+;; and it must look again too. So this answers #t whenever the provider loaded,
+;; and its callers look again once (host-static-ref, host-new): a class the
+;; provider never registers misses on that retry and gets the ordinary message.
+;;
+;; Except for the loading context itself, missing one of its provider's classes
+;; before it has registered it: it gets #f, since its require would only answer
+;; 'recursive, and replaying held registrations mid-load would let them in
+;; before the provider's own (jolt#914). Work the load started -- a future, a
+;; fiber, a thread its top level spawned -- waits like anyone, as a JVM thread
+;; waits for a class another thread is initializing, and gets the class when
+;; the load finishes. If the load is itself blocked on that work (a top-level
+;; @(future ...) that reaches one of the provider's classes), the two would wait
+;; for each other forever, as they do on the JVM; the loader follows the load
+;; through what it is blocked on and the waiting work raises instead
+;; (loader.ss ldr-wait-walk, locks.ss jolt-blocked-on).
+;;
+;; The latch belongs to the context that claimed the autoload: a waiter's raise,
+;; a require cycle or a wait timeout, passes through and leaves it alone.
+(define (lib-await-provider-load! class)
+  (let ((p (jolt-with-mutex lib-claims-mu
+             (let ((p (hashtable-ref lib-settled-claims-tbl class #f)))
+               (and p (eq? (unbox (vector-ref p 3)) 'ok) p)))))
+    (and p
+         (not (eq? p (lib-loading-provider)))
+         (find-ns-file (vector-ref p 0))
+         (begin
+           (lib-run-install! p)
+           ;; registrations held against the claim, which the claimer may not
+           ;; have replayed yet
+           (lib-replay-deferred! p)
+           #t))))
 
 ;; RFC 0014's resolution step: a class reference that MISSES the registry
 ;; autoloads the provider that declares the class, and retries.
 ;;
 ;; A miss is enough because a claimed class cannot be a HIT before its claimer has
-;; loaded — register-class-provider! refuses a claim on a class the runtime
+;; loaded — register-class-provider! drops a claim on a class the runtime
 ;; already implements, and lib-pending-claimer holds any other library's
 ;; registration until the claim settles. That is what makes resolution a property
 ;; of the dependency graph rather than of compile order (jolt#914): the table hit
@@ -630,9 +2232,17 @@
 ;; jolt.time.base / jolt.socket leave a claim pending in almost every program, so
 ;; there is no steady state in which that lookup goes away.
 (define (lib-try-autoload! class)
-  (and lib-any-pending-claims?
-       (let ((p (hashtable-ref lib-pending-claims-tbl class #f)))
-         (and p (lib-load-provider! p)))))
+  ;; a host shim that loads on first reference (lazy-shims.ss) answers first: the
+  ;; runtime provides the class, so no library claim on it stands
+  (or (lazy-shims-class! class)
+      (and lib-any-pending-claims?
+           (let ((p (hashtable-ref lib-pending-claims-tbl class #f)))
+             ;; an install namespace reached by a plain require has not claimed
+             ;; its autoload, and its own loading context must not claim it now:
+             ;; the require would answer 'recursive, and the replay of held
+             ;; registrations would run mid-load (jolt#914)
+             (and p (not (eq? p (lib-loading-provider))) (lib-load-provider! p))))
+      (lib-await-provider-load! class)))
 
 ;; The provider that DECLARES this class and has not had its chance yet — meaning
 ;; the registration about to happen is somebody else's, and must wait. #f when
@@ -674,11 +2284,13 @@
 (define lib-claim-warned-tbl (make-hashtable string-hash string=?))
 (define (claim-warn-once? tag name)
   (let ((k (string-append tag "/" (short-class-name name))))
-    (and (not (hashtable-ref lib-claim-warned-tbl k #f))
-         (begin (hashtable-set! lib-claim-warned-tbl k #t) #t))))
+    ;; the test and the set are one step: registrations race across threads
+    (jolt-with-mutex lib-claims-mu
+      (and (not (hashtable-ref lib-claim-warned-tbl k #f))
+           (begin (hashtable-set! lib-claim-warned-tbl k #t) #t)))))
 
 (define (provider-claim-drop! name owner members)
-  (when (claim-warn-once? "drop" name)
+  (when (and (jolt-warnings?) (claim-warn-once? "drop" name))
     (fprintf (current-error-port)
              "warning: dropping ~a — ~a declares that class (:jolt/provides, RFC 0014) and implements ~a; a library may only register the classes it declares\n"
              (if (null? members)
@@ -739,10 +2351,67 @@
 ;; class unregistered exactly like an undeclared dependency does — but the fix is
 ;; the opposite one. Telling someone to add a dependency their deps.edn already
 ;; declares sends them the wrong way, so say which case it is.
-(define (provider-load-failed-message class coordinate install-ns)
-  (string-append class " is provided by the " coordinate " library, which is on "
-                 "the source roots but failed to load — see the earlier error "
-                 "from " install-ns ". This is not a missing dependency."))
+;;
+;; The load error itself travels with the message. The latch is one-shot, so this
+;; message is what every LATER miss reports, and the first miss's error is often
+;; caught on the way: tick reaches jolt.time through a require a caller may wrap
+;; in try. "See the earlier error" then pointed at nothing anyone saw.
+(define lib-provider-failures (make-weak-eq-hashtable))
+
+;; The first line of the load error, and when that error wraps another — the
+;; CompilerException a top-level throw arrives in names only the form, "Syntax
+;; error macroexpanding at (jolt/time.clj:2:1)." — the root cause's class and
+;; message after it, since that is the part that says what went wrong. A trailing
+;; period is dropped: the text goes inside parentheses that end the sentence.
+(define (provider-failure-text c)
+  (define (first-line m)
+    (and (string? m)
+         (let* ((n (string-length m))
+                (end (let loop ((i 0))
+                       (cond ((= i n) n)
+                             ((char=? (string-ref m i) #\newline) i)
+                             (else (loop (+ i 1))))))
+                (line (substring m 0 end)))
+           (and (not (string=? line "")) line))))
+  (define (message-of v)
+    (cond ((jolt-ex-info-record? v)
+           (let ((m (jolt-ex-info-record-message v)))
+             (and (not (jolt-nil? m)) (first-line (jolt-str-render-one m)))))
+          ((condition? v) (first-line (condition->message-string v)))
+          (else #f)))
+  (define (trim-period s)
+    (let ((n (string-length s)))
+      (if (and (> n 0) (char=? (string-ref s (- n 1)) #\.)) (substring s 0 (- n 1)) s)))
+  (let* ((v (guard (_ (#t c)) (jolt-unwrap-throw c)))
+         (root (let loop ((x v) (depth 0))
+                 (let ((next (and (jolt-ex-info-record? x)
+                                  (let ((k (jolt-ex-info-record-cause x)))
+                                    (and (not (jolt-nil? k)) k)))))
+                   (if (and next (< depth 64))
+                       (loop (guard (_ (#t next)) (jolt-unwrap-throw next)) (+ depth 1))
+                       x))))
+         (top (message-of v))
+         (why (and (not (eq? root v))
+                   (let ((rm (message-of root))
+                         (rc (and (jolt-ex-info-record? root)
+                                  (let ((cn (jolt-ex-info-record-class-name root)))
+                                    (and (string? cn) cn)))))
+                     (cond ((and rc rm) (string-append rc ": " rm))
+                           (rc rc)
+                           (else rm))))))
+    (cond ((and top why) (string-append (trim-period top) ", caused by " (trim-period why)))
+          (top (trim-period top))
+          (why (trim-period why))
+          (else #f))))
+
+(define (provider-load-failed-message class coordinate install-ns cause)
+  (let ((why (and cause (provider-failure-text cause))))
+    (string-append class " is provided by the " coordinate " library, which is on "
+                   "the source roots but failed to load"
+                   (if why
+                       (string-append " (" install-ns ": " why ")")
+                       (string-append " — see the earlier error from " install-ns))
+                   ". This is not a missing dependency.")))
 
 ;; A JDK-shaped name jolt has no implementation for. The message does NOT name a
 ;; library: which one supplies java.sql or java.time is not the runtime's to say,
@@ -759,7 +2428,30 @@
       ;; last segment, which is exactly the simple-name case.
       (jch-known? class)))
 
+;; A simple name the current namespace IMPORTED names the class its import
+;; bound — (:import (java.security.cert CertificateFactory)) binds
+;; CertificateFactory to that class token — so the message is about
+;; java.security.cert.CertificateFactory and says a library provides it, not
+;; "Unknown class CertificateFactory", which reads as a typo.
+(define (imported-class-fqn class)
+  (let ((c (var-cell-lookup (chez-current-ns) class)))
+    (and c (var-cell-defined? c)
+         (let ((root (var-cell-root c)))
+           (and (jhost? root) (string=? (jhost-tag root) "class")
+                (vector-ref (jhost-state root) 0))))))
+
+;; The class a static call names, spelled as the JVM reports it: a qualified
+;; name as written, an imported simple name through its import, and one of the
+;; default java.lang imports (Math, String, Thread) through ns.ss's canonical
+;; table.
+(define (static-class-fqn class)
+  (cond ((memv #\. (string->list class)) class)
+        ((imported-class-fqn class))
+        ((member class jolt-default-import-names) (jolt-default-import-canonical class))
+        (else class)))
+
 (define (unknown-class-message class)
+  (let ((class (or (imported-class-fqn class) class)))
   (cond
     ;; A provider CLAIMS this class and is on the source roots, but raised while
     ;; loading. Naming it is not a catalogue — it is the dependency the caller
@@ -770,13 +2462,24 @@
      => (lambda (_)
           (let ((p (lib-provider-for class)))
             (provider-load-failed-message class (or (vector-ref p 1) "declared")
-                                          (vector-ref p 0)))))
+                                          (vector-ref p 0)
+                                          (jolt-with-mutex lib-claims-mu
+                                            (hashtable-ref lib-provider-failures p #f))))))
+    ;; The provider's own install namespace, reaching the class before it has
+    ;; registered it (lib-await-provider-load!): say that, not that nothing
+    ;; provides it.
+    ((let ((p (lib-provider-for class)))
+       (and p (eq? p (lib-loading-provider)) p))
+     => (lambda (p)
+          (string-append
+            class " is not installed yet: this code runs in " (vector-ref p 0)
+            ", which provides it, before it has registered it.")))
     ((jdk-class-name? class)
      (string-append "No dependency provides " class
                     " — a concrete implementation of the JDK classes must be "
                     "provided. A library supplies one by declaring :jolt/provides "
                     "in its deps.edn (RFC 0014)."))
-    (else (string-append "Unknown class " class))))
+    (else (string-append "Unknown class " class)))))
 
 ;; ---- emit entry points ------------------------------------------------------
 ;; A qualified reference whose namespace segment names a live namespace — directly
@@ -786,47 +2489,84 @@
 ;; class and sending the reader looking in the wrong place.
 (define (static-miss-message class member)
   (let ((target (or (chez-resolve-alias (chez-current-ns) class) class)))
-    (if (chez-ns-exists? target)
-        (string-append "No such var: " class "/" member)
-        (unknown-class-message class))))
+    (cond
+      ((chez-ns-exists? target)
+       (string-append "No such var: " class "/" member))
+      ;; A class the RUNTIME implements is not a missing dependency, whatever the
+      ;; member lookup did: jolt registers a constructor and an instance method
+      ;; table for java.lang.StringBuilder and no statics at all, so the first
+      ;; StringBuilder/... reference fell off the end of the class table and
+      ;; reported "No dependency provides java.lang.StringBuilder" — advice that
+      ;; cannot be taken, since register-class-provider! drops a claim on a
+      ;; class the runtime already provides. The miss is the MEMBER's, and that is
+      ;; the same message the class-with-statics path already gives (jolt#983).
+      ((runtime-provides-class? (or (imported-class-fqn class) class))
+       (string-append "No matching field or method: " class "/" member))
+      ;; and so is one a library or a deftype gave a constructor: the class is
+      ;; there, only this static is not. (InetSocketAddress/createUnresolved)
+      ;; before jolt.socket had it said "No dependency provides
+      ;; java.net.InetSocketAddress" with InetSocketAddress loaded and working.
+      ((lookup-class class-ctors-tbl (or (imported-class-fqn class) class))
+       (string-append "No matching field or method: " class "/" member))
+      (else (unknown-class-message class)))))
 
-;; JVM Clojure resolves (.getName String) — an instance member on a class
-;; token — as a call on the java.lang.Class OBJECT when the class has no such
-;; static. Mirror it: a static-member miss consults the Class instance table
-;; (the "class" tag) and applies the method to the interned class object. Only
-;; the miss paths reach here, so a real static always wins; the unknown-class
-;; arm additionally requires jch-known?, so a typo'd class name still reports
-;; Unknown class instead of answering reflection calls. jolt-class-for is
-;; defined in host-static-classes.ss (loads after us) — resolved at call time.
-(define (class-instance-fallback class member)
-  (let ((h (hashtable-ref host-methods-tbl "class" #f)))
-    (and h
-         (let ((m (hashtable-ref h member #f)))
-           (and m (lambda args (apply m (jolt-class-for class) args)))))))
-
+;; A member the class does not have is a miss, including a java.lang.Class
+;; instance method: (Math/getName) and (. Math getName) have no static to call on
+;; the JVM either. (.getName Math) is the Class-object call, and it reaches the
+;; class value through the instance path, not through here. This used to fall
+;; back to the Class instance table, which answered "Math" for (Math/getName)
+;; where the JVM refuses the call.
 ;; Unique miss marker: the registry holds fields and methods in one table, and a
 ;; field may legitimately hold a falsy value (Boolean/FALSE is #f), so absence
 ;; cannot be read off a #f result.
 (define host-static-miss (list 'host-static-miss))
-(define (host-static-ref class member)
+;; A static FIELD whose value can only be made once clojure.core has loaded:
+;; PersistentTreeMap/EMPTY is (sorted-map), and the sorted collections are minted
+;; by the overlay (25-sorted.clj), which runs after this file. The registry holds
+;; the thunk, and the first read runs it and keeps the answer, so every read
+;; after that is the same object, as a JVM static final is. Two threads racing
+;; the first read each run it; the CAS keeps one answer and both return that.
+(define static-deferred-unset (list 'static-deferred-unset))
+(define-record-type (static-deferred make-static-deferred* static-deferred?)
+  (fields thunk cell) (nongenerative jolt-static-deferred-v1))
+(define (make-static-deferred thunk)
+  (make-static-deferred* thunk (box static-deferred-unset)))
+(define (static-deferred-force d)
+  (let* ((b (static-deferred-cell d)) (v (unbox b)))
+    (if (not (eq? v static-deferred-unset))
+        (begin (memory-order-acquire) v)
+        (let ((nv ((static-deferred-thunk d))))
+          ;; publish nv's fields before the box points at it (arm64)
+          (memory-order-release)
+          (if (sa-box-cas! b static-deferred-unset nv)
+              nv
+              (let ((winner (unbox b)))
+                (memory-order-acquire)
+                winner))))))
+(define (static-value v) (if (static-deferred? v) (static-deferred-force v) v))
+(define (host-static-ref class member) (host-static-ref* class member #t))
+;; AUTOLOAD? is #f on the one look again after a miss autoloaded: a class the
+;; autoload did not register misses then for good, and a provider settled
+;; earlier would otherwise be waited on and answered #t on every retry.
+(define (host-static-ref* class member autoload?)
   (let ((cell (mutable-static-cell class member #f)))
     (if cell
         (vector-ref cell 0)
         (let ((h (lookup-class class-statics-tbl class)))
           (if h
               (let ((v (hashtable-ref h member host-static-miss)))
-                (if (eq? v host-static-miss)
-                    (or (class-instance-fallback class member)
-                        (throw-jvm (quote IllegalArgumentException) (string-append "No matching field or method: " class "/" member)))
-                    v))
+                (cond
+                  ((not (eq? v host-static-miss)) (static-value v))
+                  ;; a member a lazy host shim adds to this class (Runtime/getRuntime)
+                  ((lazy-shims-static! class member) (host-static-ref* class member autoload?))
+                  (else (throw-jvm (quote IllegalArgumentException) (string-append "No matching field or method: " class "/" member)))))
               ;; class miss — autoload the provider that declares the class (the
               ;; java.time base, jolt.socket, or a library that installs it) and
               ;; retry once. A claimed class cannot be a hit before its claimer
               ;; has loaded, so the miss is where resolution belongs (jolt#914).
-              (if (lib-try-autoload! class)
-                  (host-static-ref class member)
-                  (or (and (jch-known? class) (class-instance-fallback class member))
-                      (throw-jvm (quote IllegalArgumentException) (static-miss-message class member)))))))))
+              (if (and autoload? (lib-try-autoload! class))
+                  (host-static-ref* class member #f)
+                  (throw-jvm (quote IllegalArgumentException) (static-miss-message class member))))))))
 
 (define (host-static-call class member . args)
   ;; the registry's one rule: a procedure is a method to call, anything else is
@@ -834,10 +2574,110 @@
   ;; Applying the field's value used to raise Chez's bare "attempt to apply
   ;; non-procedure" with no message.
   (let ((v (host-static-ref class member)))
-    (cond ((procedure? v) (apply v args))
+    (cond ((procedure? v)
+           (if (host-arity-ok? v (length args) #f)
+               (apply v args)
+               ;; the compiler's miss for a static call with no overload of that
+               ;; arity — (String/valueOf ca 0) is "No matching method valueOf
+               ;; found taking 2 args for class java.lang.String", not
+               ;; valueOf(char[]) with the 0 thrown away.
+               (throw-jvm (quote IllegalArgumentException)
+                 (string-append "No matching method " member " found taking "
+                                (number->string (length args)) " args for class "
+                                (static-class-fqn class)))))
           ((null? args) v)
           (else (throw-jvm (quote IllegalArgumentException)
                   (string-append class "/" member " is a static field; it takes no arguments"))))))
+
+;; ---- per-site caches -----------------------------------------------------------
+;; The emitter hoists one of these per `Class/member` site (backend_scheme.clj),
+;; the same shape as jolt-instance-site. Without it every evaluation hashed the
+;; class and member strings two or three times over — mutable-static-cell, then
+;; lookup-class, then the member table — which put Long/MIN_VALUE at ~58 ns and a
+;; Long/numberOfLeadingZeros call at ~142 ns against the JVM's ~2, and made
+;; test.check's generators spend a fifth of their time in string-hash.
+;;
+;; A site holds #f or #(epoch kind value): kind 'cell is a mutable static's cell
+;; (read through on every hit, so a set-static-field! is seen), 'val a registered
+;; value, 'proc the procedure a call site applies. It is valid while the registry
+;; epoch has not moved (host-static-epoch above). A miss that raises or autoloads
+;; caches nothing and takes the uncached path, so its errors and its provider
+;; loading stay exactly host-static-ref's.
+(define (host-static-site-make) (vector #f))
+(define (host-static-site-hit site)
+  (let ((st (vector-ref site 0)))
+    (and st (fx=? (vector-ref st 0) (host-static-epoch)) st)))
+;; What CLASS/MEMBER resolves to without raising or loading anything:
+;; (values kind value), or (values #f #f) when only the slow path can answer.
+(define (host-static-resolve class member)
+  (let ((cell (mutable-static-cell class member #f)))
+    (if cell
+        (values 'cell cell)
+        (let ((h (lookup-class class-statics-tbl class)))
+          (if h
+              (let ((v (hashtable-ref h member host-static-miss)))
+                (if (eq? v host-static-miss) (values #f #f) (values 'val (static-value v))))
+              (values #f #f))))))
+
+(define (host-static-ref-site site class member)
+  (let ((st (host-static-site-hit site)))
+    (if st
+        (let ((v (vector-ref st 2)))
+          (if (eq? (vector-ref st 1) 'cell) (vector-ref v 0) v))
+        (host-static-ref-site-miss site class member))))
+(define (host-static-ref-site-miss site class member)
+  ;; the epoch is read BEFORE resolving: a write landing after it leaves the entry
+  ;; already stale rather than valid for a table it never saw
+  (let ((e (host-static-epoch)))
+    (memory-order-acquire)
+    (let-values (((kind v) (host-static-resolve class member)))
+      (if kind
+          ;; a release before the store that publishes the entry: on a weakly
+          ;; ordered machine (ARM64) another thread could otherwise see the new
+          ;; entry before its slots, and apply a stale procedure
+          (begin (memory-order-release)
+                 (vector-set! site 0 (vector e kind v))
+                 (if (eq? kind 'cell) (vector-ref v 0) v))
+          (host-static-ref class member)))))
+
+;; A call site: (host-static-proc-site site class member n) answers the procedure
+;; the n-argument call applies, so the call itself is a plain application with no
+;; rest list. A field read with no arguments answers a thunk over the field. What
+;; host-static-call would raise (an arity miss, a field given arguments, an
+;; unknown member) is never cached: the answer is a procedure that makes the
+;; uncached call, so the error, and any provider load, happen exactly as before.
+(define (host-static-proc-site site class member n)
+  (let ((st (host-static-site-hit site)))
+    (if st
+        (vector-ref st 2)
+        (host-static-proc-site-miss site class member n))))
+;; The same, open-coded at the call site (the Chez back end emits it, #1713): the
+;; hit is a slot read and an epoch compare, where the procedure above was three
+;; calls -- itself, host-static-site-hit, host-static-epoch -- ahead of the
+;; method, on every Character/isWhitespace a scanner makes per character.
+(define-syntax host-static-proc-site/i
+  (syntax-rules ()
+    ((_ site0 class member n)
+     (let* ((site site0) (st (vector-ref site 0)))
+       (if (and st (fx= (vector-ref st 0) (unbox host-static-epoch-box)))
+           (vector-ref st 2)
+           (host-static-proc-site-miss site class member n))))))
+(define (host-static-proc-site-miss site class member n)
+  (let ((e (host-static-epoch)))
+    (memory-order-acquire)
+    (let-values (((kind v) (host-static-resolve class member)))
+      (let ((p (cond
+                 ((not kind) #f)
+                 ;; a mutable static's value can change between calls, and whether
+                 ;; it is a procedure decides call-or-field per call; leave it on
+                 ;; the uncached path (they are clojure.lang.RT/Compiler flags)
+                 ((eq? kind 'cell) #f)
+                 ((procedure? v) (and (host-arity-ok? v n #f) v))
+                 ((fx=? n 0) (lambda () v))
+                 (else #f))))
+        (if p
+            (begin (memory-order-release) (vector-set! site 0 (vector e 'proc p)) p)
+            (lambda args (apply host-static-call class member args)))))))
 
 ;; (. Class member) with no arguments is ambiguous on the JVM too: it reads a
 ;; static FIELD when one exists and otherwise calls a no-arg static method. jolt
@@ -849,13 +2689,33 @@
     (let ((v (host-static-ref class member)))
       (if (procedure? v) (v) v))))
 
-(define (host-new class . args)
-  (let ((ctor (lookup-class class-ctors-tbl class)))
+;; The ctor for CLASS, cached eq? on the name object: (Name. …) compiles to
+;; (host-new "ns.Name" …) with the name as a literal, so every construction at a
+;; site passes the same string, and lookup-class hashed it — twice on a miss of
+;; the qualified spelling — per object built. core.logic builds a Substitutions
+;; per binding step. Stamped with class-ctor-epoch, read BEFORE the lookup so a
+;; racing registration can only understamp; a miss is not cached, so the
+;; autoload and var paths below still run every time they are needed.
+(define host-new-cache (make-weak-eq-hashtable))
+(define host-new-cache-mu (make-mutex))
+(define (host-new-ctor class)
+  (let ((e (hashtable-ref host-new-cache class #f)))
+    (if (and e (fx= (car e) class-ctor-epoch))
+        (cdr e)
+        (let* ((epoch class-ctor-epoch)
+               (ctor (lookup-class class-ctors-tbl class)))
+          (when ctor
+            (jolt-with-mutex host-new-cache-mu
+              (hashtable-set! host-new-cache class (cons epoch ctor))))
+          ctor))))
+(define (host-new class . args) (host-new* class args #t))
+(define (host-new* class args autoload?)
+  (let ((ctor (host-new-ctor class)))
     (cond
       (ctor (apply ctor args))
       ;; the constructor may live in a provider that has not loaded yet — autoload
       ;; and retry once before falling through to the var / no-ctor paths.
-      ((lib-try-autoload! class) (apply host-new class args))
+      ((and autoload? (lib-try-autoload! class)) (host-new* class args #f))
       ;; deftype/defrecord: the type name is bound as a VAR (the
       ;; make-deftype-ctor closure) in its defining ns, not a registered host class.
       ;; Resolve it in the current ns / clojure.core and invoke it — so (P. args)
@@ -863,140 +2723,72 @@
       (else
        (let ((cell (or (var-cell-lookup (chez-current-ns) class)
                        (var-cell-lookup "clojure.core" class))))
-         (if (and cell (var-cell-defined? cell) (procedure? (var-cell-root cell)))
-             (apply (var-cell-root cell) args)
-             ;; a ctor for a class some provider CLAIMS, that never resolved,
-             ;; is that provider's absence — name it; otherwise it is a genuine
-             ;; missing ctor on a class jolt does have.
-             (throw-jvm (quote IllegalArgumentException)
-               (if (lib-provider-for class)
-                   (unknown-class-message class)
-                   (string-append "No matching ctor found for class " class)))))))))
+         (cond
+           ((and cell (var-cell-defined? cell) (procedure? (var-cell-root cell)))
+            (apply (var-cell-root cell) args))
+           ;; (clojure.core$inc.): a named fn's class, which print-dup writes
+           ;; for a fn as #=(clojure.core$inc. ). The JVM makes a fresh instance
+           ;; of the class; a fn here is its own only instance.
+           ((and (null? args) (fn-class-instance class)))
+           ;; a ctor for a class some provider CLAIMS, that never resolved,
+           ;; is that provider's absence — name it. So is one for a class jolt
+           ;; knows nothing about at all: an :import of com.nosuch.Thing
+           ;; succeeds here (a library may import a class it never touches),
+           ;; and "No matching ctor found for class Thing" then read as an
+           ;; arity mismatch on a class that exists (#1683). Only a class jolt
+           ;; does have — statics, or a place in the class graph — is a
+           ;; genuinely missing ctor.
+           (else
+            (throw-jvm (quote IllegalArgumentException)
+              (if (or (lib-provider-for class) (not (host-class-known? class)))
+                  (unknown-class-message class)
+                  (string-append "No matching ctor found for class " class))))))))))
 
-;; ---- coercion helpers -------------------------------------------------------
-;; numeric tower: currentTimeMillis/nanoTime are exact longs (JVM).
-(define (->num x) x)
-(define (jnum->exact n) (exact (truncate (jolt-need-num n))))
-;; ---- java.lang integer parsing ----------------------------------------------
-;; The grammar and the width check are java-int-parse (natives-num.ss), shared
-;; with clojure.core/parse-long, which is Long/valueOf with the throw caught.
-;; What lives HERE is the throw: the JVM's NumberFormatException, in the message
-;; the caller's own class uses.
-;;
-;; TYPE is the target integer type -- the same name its TYPE static carries --
-;; and is what makes a width check possible at all: every parser below is this
-;; one function at a different width, and a new one cannot be wired without
-;; saying which type it parses. The name used to be a free-form label for the
-;; error text alone, was "valueOf" for all four classes, and nothing checked the
-;; width, so Byte/parseByte answered 128 and Long/parseLong a bignum.
-;;
-;; The JVM has TWO out-of-range messages and jolt has to pick per type: Long and
-;; Integer reuse the ordinary "For input string:" one, Short and Byte have their
-;; own "Value out of range." A bad SHAPE is always the first, and both it and the
-;; range message name a radix other than 10 (Integer.parseInt appends "under
-;; radix N"; Short/Byte always spell "Radix:N").
-(define java-int-types
-  ;; name -> (min max value-out-of-range-message?); #f bounds is the unbounded
-  ;; parse, which is BigInteger's and clojure.core/bigint's.
-  (list (list "long"  -9223372036854775808 9223372036854775807 #f)
-        (list "int"   -2147483648          2147483647          #f)
-        (list "short" -32768               32767               #t)
-        (list "byte"  -128                 127                 #t)
-        (list "big"   #f                   #f                  #f)))
+;; The fn a var holds whose class is CLASS (ns$name, munged), or #f. Only a
+;; top-level fn's class names a var: one with a further $ (ns$f$fn__12) is a
+;; literal inside another, and no var holds it.
+(define (fn-class-instance class)
+  (let* ((dollar (let loop ((i 0))
+                   (cond ((fx=? i (string-length class)) #f)
+                         ((char=? (string-ref class i) #\$) i)
+                         (else (loop (fx+ i 1))))))
+         (rest (and dollar (substring class (fx+ dollar 1) (string-length class)))))
+    (and rest
+         (not (memv #\$ (string->list rest)))
+         (let* ((ns (compiler-demunge (substring class 0 dollar)))
+                (cell (var-cell-lookup ns (compiler-demunge rest))))
+           (and cell (var-cell-defined? cell)
+                (let ((f (var-cell-root cell)))
+                  (and (procedure? f)
+                       (equal? (jolt-class-name f) class)
+                       f)))))))
 
-(define (java-int-input-msg str radix)
-  (string-append "For input string: \"" str "\""
-                 (if (= radix 10) "" (string-append " under radix " (number->string radix)))))
+;; (Name. arg …) at a call site that keeps the constructor it resolved (the
+;; backend emits host-new-site/i on Chez): the box holds (epoch . ctor), stamped
+;; with class-ctor-epoch as host-new-cache is, and a hit calls the ctor with the
+;; arguments in place -- no class-name hash, rest list or apply per object, which
+;; was most of a tools.reader reader's construction. Only a registered ctor is
+;; kept; the autoload and var paths stay host-new's, every time.
+(define (host-new-site-make) (box #f))
+(define (host-new-site-miss site class . args)
+  (let* ((epoch class-ctor-epoch) (ctor (host-new-ctor class)))
+    (if ctor
+        (begin (set-box! site (cons epoch ctor)) (apply ctor args))
+        (apply host-new class args))))
+(define-syntax host-new-site/i
+  (syntax-rules ()
+    ((_ site0 class arg ...)
+     (let* ((site site0) (c (unbox site)))
+       (if (and c (fx= (car c) class-ctor-epoch))
+           ((cdr c) arg ...)
+           (host-new-site-miss site class arg ...))))))
 
-(define (parse-int-or-throw s radix type)
-  (let* ((str (if (string? s) s (jolt-str-render-one s)))
-         (row (assoc type java-int-types))
-         (v (java-int-parse str radix (cadr row) (caddr row))))
-    (if (symbol? v)
-        (jolt-throw
-         (jolt-host-throwable
-          "java.lang.NumberFormatException"
-          (cond
-            ((eq? v (quote radix))
-             (string-append "radix " (number->string radix)
-                            (if (< radix 2) " less than Character.MIN_RADIX"
-                                " greater than Character.MAX_RADIX")))
-            ((and (eq? v (quote range)) (cadddr row))
-             (string-append "Value out of range. Value:\"" str "\" Radix:"
-                            (number->string radix)))
-            (else (java-int-input-msg str radix)))))
-        (->num v))))
-
-;; Integer.decode(String) and its three siblings: the same grammar with a RADIX
-;; PREFIX in front of it -- 0x / 0X / # for hex, a bare leading 0 for octal,
-;; nothing for decimal -- and the sign OUTSIDE the prefix, as in "-0x1f". Not a
-;; fourth parser: strip the sign and the prefix, hand the digits to
-;; java-int-parse at the radix they named, and put the sign back. It was missing
-;; entirely, which is how it stayed out of the parse family's reach; adding it
-;; anywhere but here would have started that family over.
-;;
-;; The messages are Integer.decode's, which names the digits AFTER the prefix and
-;; the radix they resolved to -- (Integer/decode "08") is `For input string: "8"
-;; under radix 8`, not a complaint about "08" -- and, for the two narrow types, a
-;; range message of its own that quotes the value and the ORIGINAL string.
-(define (java-decode-split str)
-  ;; -> (values sign digits radix), digits after sign and prefix
-  (let* ((n (string-length str))
-         (c0 (and (fx>? n 0) (string-ref str 0)))
-         (neg? (eqv? c0 #\-))
-         (i (if (or neg? (eqv? c0 #\+)) 1 0)))
-    (cond
-      ((and (fx<=? (fx+ i 2) n)
-            (char=? (string-ref str i) #\0)
-            (memv (string-ref str (fx+ i 1)) (quote (#\x #\X))))
-       (values neg? (substring str (fx+ i 2) n) 16))
-      ((and (fx<? i n) (char=? (string-ref str i) #\#))
-       (values neg? (substring str (fx+ i 1) n) 16))
-      ((and (fx<? (fx+ i 1) n) (char=? (string-ref str i) #\0))
-       (values neg? (substring str (fx+ i 1) n) 8))
-      (else (values neg? (substring str i n) 10)))))
-
-(define (decode-or-throw s type)
-  (let ((str (if (string? s) s (jolt-str-render-one s))))
-    (if (fx=? 0 (string-length str))
-        (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException" "Zero length string"))
-        (let-values (((neg? digits radix) (java-decode-split str)))
-          (let* ((row (assoc type java-int-types))
-                 ;; unbounded first: the narrow types' range message quotes the
-                 ;; VALUE, so it has to exist before the width is applied.
-                 (mag (java-int-parse digits radix #f #f))
-                 (v (and (not (symbol? mag)) (if neg? (- mag) mag))))
-            (cond
-              ((symbol? mag)
-               (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
-                             ;; a sign with nothing after it reports the sign, as
-                             ;; decode's own retry with the re-attached sign does
-                             (java-int-input-msg (if (and neg? (fx=? 0 (string-length digits))) "-" digits)
-                                                 radix))))
-              ((and (>= v (cadr row)) (<= v (caddr row))) (->num v))
-              ((cadddr row)
-               (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
-                             (string-append "Value " (number->string v)
-                                            " out of range from input " str))))
-              (else
-               (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
-                             (java-int-input-msg digits radix))))))))))
-(define (char-code c) (if (char? c) (char->integer c) (jnum->exact c)))
-
-;; Double/parseDouble, Float/parseFloat, Double/valueOf, (Double. s) — the
-;; floating half of parse-int-or-throw, and the same story: the grammar is
-;; java-double-parse (natives-num.ss), shared with clojure.core/parse-double,
-;; which is this method with the throw caught. It used to hand the string
-;; straight to string->number and so spoke Scheme, reading "#xff" as 255.0 and
-;; "1/2" as 0.5 — neither one a double on the JVM — while missing the hex
-;; significand form ("0x1fp0" is 31.0 there) that a Scheme reader has no
-;; spelling for. #f on failure.
-(define (parse-double-str s)
-  (java-double-parse (if (string? s) s (jolt-str-render-one s))))
-(define (parse-double-or-throw s)
-  (or (parse-double-str s)
-      (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
-                    (string-append "For input string: \""
-                                   (if (string? s) s (jolt-str-render-one s)) "\"")))))
-(define (->double x) (if (number? x) (exact->inexact x) (parse-double-or-throw x)))
-
+;; Does jolt know CLASS — a simple, imported or qualified name — as a class, ctor
+;; or no ctor: the runtime registers statics or a ctor for it, or the class graph
+;; models it (java.lang.Number, an interface).
+(define (host-class-known? class)
+  (let ((fqn (static-class-fqn class)))
+    (or (runtime-provides-class? fqn)
+        (lookup-class class-statics-tbl fqn)
+        (jch-known-exact? fqn)
+        (jch-interface? fqn))))

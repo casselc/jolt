@@ -90,13 +90,69 @@
                 (loop j (if (rdr-eof? form) acc (cons form acc)))
                 (reverse acc)))))))
 
-;; Is `f` an (ns ...) form? (Its only role in the image is alias registration; we
-;; never emit it — the def-var!s carry explicit ns names.)
+;; Is `f` an (ns ...) form? (Its role in the image is alias registration, plus the
+;; namespace's metadata, below; we never emit it — the def-var!s carry explicit ns
+;; names.)
 (define (ei-ns-form? f)
   (and (cseq? f)
        (let ((items (seq->list f)))
          (and (pair? items) (symbol-t? (car items))
               (string=? (symbol-t-name (car items)) "ns")))))
+
+;; The calls in an (ns ...) form's expansion named by one of NAMES, in order. An image
+;; runs no ns form, so it has to make two of them itself: the (reset-meta! ...) its
+;; metadata makes, since on the JVM (meta (find-ns 'x)) answers it, and each (load ...)
+;; from a (:load ...) clause. A (:require ...) is the closure scan's business. Reading
+;; them off the expansion leaves the ns macro the only place that knows the form's
+;; grammar, and refuses a malformed ns in a build as loading it would.
+(define (ei-ns-calls f names)
+  ;; Expanded in clojure.core, because the namespace being walked may not map `ns`.
+  (filter (lambda (x)
+            (and (cseq? x)
+                 (let ((h (seq->list x)))
+                   (and (pair? h) (symbol-t? (car h))
+                        (member (symbol-t-name (car h)) names)))))
+          (seq->list (hc-expand-1 (make-analyze-ctx "clojure.core") f nr-no-env))))
+(define (ei-ns-meta-forms f) (ei-ns-calls f '("reset-meta!")))
+(define (ei-ns-load-calls f) (ei-ns-calls f '("load")))
+
+;; --- parsed top-level forms, shared by a build's two walks -------------------
+;; `jolt build` reads and parses every app source TWICE: once in build.ss
+;; bld-wp-infer! (to analyze + type it) and once in the emit walk (to consume
+;; that analyzed IR positionally — one pop per form). Both read the same file
+;; with the same reader and must see the same form sequence, so parsing is
+;; exactly the kind of work the second walk can reuse instead of repeating.
+;; Measured on kmet's 311 namespaces, same binary, alternating runs: emit's
+;; per-namespace walk 40.1/41.2s with the cache against 46.3/47.2s without
+;; (the wp walk's 5.0-5.6s parse, the first one, is unchanged either way).
+;; The emit hook builds new forms rather than mutating them, so sharing is safe.
+;;
+;; Keyed by namespace with the SOURCE STRING it was parsed from, compared by
+;; value: an in-process rebuild (nREPL, a second `build` in one session) after an
+;; edit parses afresh instead of serving the previous source's forms.
+;; JOLT_NO_FORM_CACHE=1 opts out — the same two walks then parse as before, at
+;; the cost of the second parse — for a build on a memory-tight box, since the
+;; cache holds every namespace's forms from the wp walk until its emit walk
+;; reads them.
+(define ei-form-cache-off? (and (getenv "JOLT_NO_FORM_CACHE") #t))
+(define ei-form-cache (make-hashtable string-hash string=?))
+(define (ei-read-all-for ns-name src)
+  (if ei-form-cache-off?
+      (ei-read-all src)
+      (let ((e (hashtable-ref ei-form-cache ns-name #f)))
+        (if (and e (string=? (car e) src))
+            (cdr e)
+            (let ((forms (ei-read-all src)))
+              (hashtable-set! ei-form-cache ns-name (cons src forms))
+              forms)))))
+(define (ei-form-cache-clear!) (hashtable-clear! ei-form-cache))
+;; Hand a parse to the next walk that asks ei-read-all-for for it. The graph's
+;; scan (build.ss bld-scan-forms) fills this for sources it could read in normal
+;; mode, so the wp walk skips its own parse of them; the wp walk fills it for the
+;; rest before the emit walk consumes it.
+(define (ei-form-cache-put! ns-name src forms)
+  (unless ei-form-cache-off?
+    (hashtable-set! ei-form-cache ns-name (cons src forms))))
 
 ;; ei-macro-form? / ei-defmacro->fn moved to compile-eval.ss (ce-macro-form? /
 ;; ce-defmacro->fn, loaded before this) — shared with the runtime defmacro spine.
@@ -169,10 +225,31 @@
 ;; a build then sets (set-direct-link!/set-var-cache!) land on THIS unit — the same one
 ;; the per-form emit reads its emit-session state from.
 (define (ei-fresh-unit!) (set! ei-unit-box (jolt-ei-new-unit)) (ei-publish-unit!) ei-unit-box)
+;; Fork-only (aspect compiler line): which compiled root of a split reader form
+;; the effect evidence is being recorded for, or nil. A unit minted off an older
+;; seed has no such cell.
+(define (ei-effect-form-piece! i)
+  (let ((cell (jolt-get (ei-unit) (keyword #f "effect-form-piece") jolt-nil)))
+    (unless (jolt-nil? cell)
+      ((var-deref "clojure.core" "reset!") cell i))))
 ;; publish the current unit to the backend so the emit reads its emit-session state
 ;; (flags, gensym, cache-cells, ctor-shapes) and the contagion clone reaches it.
 ;; Guarded for the first re-mint off an older seed (no set-emit-unit! yet).
 (define (ei-publish-unit!) (when (procedure? jolt-set-emit-unit!) (jolt-set-emit-unit! (ei-unit))))
+;; A fresh unit starts with every mode flag off, so a driver that publishes one
+;; for a single emission must put the caller's unit back when it is done.
+;; Leaving the fresh unit published left the rest of the process compiling with
+;; var-cache off: every stdlib fasl build-jolt captured after the CLI AOT
+;; section resolved each var reference by name on every call (~7x a cached
+;; site), and an in-process build (nREPL) did the same to the session's later
+;; compiles. ei-save-unit / ei-restore-unit! bracket ei-fresh-unit!.
+(define jolt-current-emit-unit (var-deref "jolt.backend-scheme" "current-unit"))
+(define (ei-save-unit)
+  (cons ei-unit-box (and (procedure? jolt-current-emit-unit) (jolt-current-emit-unit))))
+(define (ei-restore-unit! saved)
+  (set! ei-unit-box (car saved))
+  (when (and (cdr saved) (procedure? jolt-set-emit-unit!))
+    (jolt-set-emit-unit! (cdr saved))))
 ;; --- whole-program analysis cache for --opt builds ----------------------------
 ;; bld-wp-infer! populates this; ei-compile-form checks it to skip re-analysis.
 (define ei-cached-ir (make-hashtable string-hash string=?))
@@ -288,6 +365,158 @@
                 (or (string=? n "*unchecked-math*")
                     (string=? n "*warn-on-reflection*")))))))
 
+;; --- loaded files ------------------------------------------------------------
+;; (load "x") with literal paths, at a file's top level or as (:load "x") in its ns
+;; form, compiles into the namespace, so a binary needs neither the file nor the
+;; compiler. Each walk visits the loaded file's forms where the load stood, with the
+;; file's own form counter and reader file, as the loader would: that is what the
+;; def-ordinal replay stamped (rt.ss). The enclosing files' positions go along too,
+;; since a var the outer file defines after the load is not visible in the loaded one.
+;;
+;; A file holding an ns form, or an in-ns to another namespace, stays a runtime load:
+;; its forms do not belong to this namespace's unit. So does a path only known at
+;; runtime, and a load that is not at top level.
+
+;; (ns path) -> the file a load of path would read, or #f. The build installs this
+;; (build.ss), so that the seed mint, which has no loader, never needs one.
+(define ei-load-file-resolver (make-parameter (lambda (ns path) #f)))
+(define ei-load-stack (make-parameter '()))   ; files being walked, for a cycle
+(define ei-load-noted (make-hashtable string-hash string=?))
+
+(define (ei-load-symbol? h)
+  (and (symbol-t? h)
+       (string=? (symbol-t-name h) "load")
+       (let ((n (symbol-t-ns h)))
+         (or (not n) (jolt-nil? n) (string=? n "clojure.core")))))
+
+(define (ei-string-literal x)
+  (cond ((string? x) x)
+        ((and (cseq? x)
+              (let ((q (seq->list x)))
+                (and (= (length q) 2) (symbol-t? (car q))
+                     (string=? (symbol-t-name (car q)) "quote")
+                     (string? (cadr q))
+                     (cadr q))))
+         => values)
+        (else #f)))
+
+;; The paths of a (load "a" "b") form, or #f for anything else.
+(define (ei-literal-load-paths f)
+  (and (cseq? f)
+       (let ((items (seq->list f)))
+         (and (pair? items) (pair? (cdr items))
+              (ei-load-symbol? (car items))
+              (let ((paths (map ei-string-literal (cdr items))))
+                (and (for-all values paths) paths))))))
+
+;; (in-ns 'x) -> "x", or #f for any other form. A computed target reads as "".
+(define (ei-in-ns-target f)
+  (and (cseq? f)
+       (let ((items (seq->list f)))
+         (and (= (length items) 2) (symbol-t? (car items))
+              (string=? (symbol-t-name (car items)) "in-ns")
+              (let ((q (cadr items)))
+                (if (cseq? q)
+                    (let ((qi (seq->list q)))
+                      (if (and (= (length qi) 2) (symbol-t? (cadr qi)))
+                          (symbol-t-name (cadr qi))
+                          ""))
+                    ""))))))
+
+(define (ei-load-note! ns-name path why)
+  (let ((k (string-append ns-name "\x1;" path)))
+  (unless (hashtable-ref ei-load-noted k #f)
+    (hashtable-set! ei-load-noted k #t)
+    (display (string-append "jolt build: note: in " ns-name ", (load " (ei-str-lit path)
+                            ") stays a runtime load, so the binary needs the file and"
+                            " the compiler: " why "\n")
+             (current-error-port)))))
+
+;; (file . forms) for a path this namespace can compile in, else #f.
+(define (ei-loaded-file ns-name path)
+  (let ((file ((ei-load-file-resolver) ns-name path)))
+    (cond
+      ((not file) (ei-load-note! ns-name path "the file is not on the source roots") #f)
+      ((member file (ei-load-stack)) (ei-load-note! ns-name path "it loads itself") #f)
+      (else
+       (let ((forms (parameterize ((rdr-source-file file))
+                      (ei-read-all-for file (ldr-read-source file)))))
+         (if (for-all (lambda (f)
+                        (and (not (ei-ns-form? f))
+                             (let ((t (ei-in-ns-target f)))
+                               (or (not t) (string=? t ns-name)))))
+                      forms)
+             (cons file forms)
+             (begin (ei-load-note! ns-name path "it switches to another namespace") #f)))))))
+
+;; The (file . forms) list a top-level form inlines to, or #f if it is not such a
+;; load. A namespace can define a `load` of its own, so the head has to resolve to
+;; core's.
+(define (ei-inlinable-load ns-name f)
+  (let ((paths (ei-literal-load-paths f)))
+    (and paths
+         (eq? (hc-resolve-cell (make-analyze-ctx ns-name) (car (seq->list f)))
+              (var-cell-lookup "clojure.core" "load"))
+         (let ((files (map (lambda (p) (ei-loaded-file ns-name p)) paths)))
+           (and (for-all values files) files)))))
+
+;; SETTLED and LATER: the files of the same load that ran before this one, this one
+;; included, and those still to run. They all stamp the enclosing file at one ordinal.
+(define (ei-walk-loaded ns-name lf ord settled later proc)
+  (let ((outer (rdr-source-file)) (file (car lf)))
+    ;; RT.load-parity bracket, as the loader's: a compiler-flag set! in the loaded
+    ;; file ends with it.
+    (dynamic-wind
+      jolt-ns-load-vars-push!
+      (lambda ()
+        (parameterize ((rdr-source-file file)
+                       (ei-load-stack (cons file (ei-load-stack)))
+                       (jolt-form-outer-frames
+                         (cons (vector outer ord settled later) (jolt-form-outer-frames))))
+          (jolt-enter-file! file)
+          (let loop ((forms (cdr lf)) (i 0))
+            (unless (null? forms)
+              ;; the file's (in-ns 'this-ns) has nothing to do in this namespace's unit
+              (unless (ei-in-ns-target (car forms))
+                (ei-walk-form ns-name (car forms) i proc))
+              (loop (cdr forms) (fx+ i 1))))))
+      jolt-ns-load-vars-pop!)
+    (when outer (jolt-enter-file! outer))))
+
+;; The load CALLS of one enclosing form, in order: one for a top-level load, one per
+;; (:load ...) clause for an ns form. A call that does not inline stays a form.
+(define (ei-walk-loads ns-name calls ord proc)
+  (let ((plans (map (lambda (c) (cons c (ei-inlinable-load ns-name c))) calls)))
+    (let next-call ((ps plans) (settled '()))
+      (unless (null? ps)
+        (if (cdar ps)
+            (let ((after (apply append (map (lambda (p) (map car (or (cdr p) '()))) (cdr ps)))))
+              (let next-file ((lfs (cdar ps)) (settled settled))
+                (if (null? lfs)
+                    (next-call (cdr ps) settled)
+                    (let ((settled (cons (caar lfs) settled)))
+                      (ei-walk-loaded ns-name (car lfs) ord settled
+                                      (append (map car (cdr lfs)) after) proc)
+                      (next-file (cdr lfs) settled)))))
+            (begin (proc (caar ps) ord)
+                   (next-call (cdr ps) settled)))))))
+
+(define (ei-walk-form ns-name f ord proc)
+  (cond
+    ((ei-ns-form? f)
+     (proc f ord)
+     (ei-walk-loads ns-name (ei-ns-load-calls f) ord proc))
+    ((ei-literal-load-paths f) (ei-walk-loads ns-name (list f) ord proc))
+    (else (proc f ord))))
+
+;; Call (proc form ordinal) for each form a namespace's file compiles to, loaded files
+;; included, in the order they would run.
+(define (ei-walk-forms ns-name forms proc)
+  (let loop ((forms forms) (ord 0))
+    (unless (null? forms)
+      (ei-walk-form ns-name (car forms) ord proc)
+      (loop (cdr forms) (fx+ ord 1)))))
+
 (define (ei-for-each-form ns-name src proc)
   (set-chez-ns! ns-name)               ; ::kw resolves against this ns
   (let ((hook (ei-emit-form-hook)))
@@ -297,23 +526,42 @@
     (dynamic-wind
       jolt-ns-load-vars-push!
       (lambda ()
-        (let loop ((forms (ei-read-all src)))
-          (unless (null? forms)
-            (let ((f (if hook (hook (car forms)) (car forms))))
-              (ce-scan-requires! f ns-name)
-              (cond
-                ((ei-ns-form? f) (loop (cdr forms)))
-                ((ce-macro-form? f)
-                 ;; macro kind hands proc (fn-form . meta-pmap-or-#f) — the
-                 ;; derived :doc/:arglists ride along to the def emission.
-                 (let-values (((nm fn-form mmap) (ce-defmacro->fn f)))
-                   (proc ns-name 'macro nm (cons fn-form mmap)))
-                 (loop (cdr forms)))
-                (else
-                 (when (ei-flag-set-form? f)
-                   (jolt-compile-eval-form f ns-name))
-                 (proc ns-name 'form #f f)
-                 (loop (cdr forms))))))))
+        (ei-walk-forms ns-name (ei-read-all-for ns-name src)
+          (lambda (form ord)
+            (let ((f (if hook (hook form) form)))
+              ;; ord mirrors the loader's per-file top-level form counter
+              ;; (load-jolt-file*): every form read, the ns form included, so the
+              ;; def-ordinal visibility replay (rt.ss var-def-ordinals) compares
+              ;; a form's analysis against the same stamps the in-order pass-1
+              ;; load wrote. Set around the whole dispatch — analysis AND the
+              ;; flag-form evals — and, like the loader's, left BEFORE the tail
+              ;; call, so a namespace's forms do not nest one parameterize per
+              ;; form for the length of the file.
+              (parameterize ((jolt-form-ordinal ord))
+                (ce-scan-requires! f ns-name)
+                (cond
+                  ((ei-ns-form? f)
+                   ;; These roots share the ns form's reader position. Number
+                   ;; them for the effect evidence (jolt.passes.effects
+                   ;; with-form-piece), which otherwise sees one subject
+                   ;; summarized several different ways.
+                   (let loop ((ms (ei-ns-meta-forms f)) (i 0))
+                     (unless (null? ms)
+                       (ei-effect-form-piece! i)
+                       (proc ns-name 'form #f (car ms))
+                       (ei-effect-form-piece! jolt-nil)
+                       (loop (cdr ms) (+ i 1)))))
+                  ((ce-macro-form? f)
+                   ;; macro kind hands proc (fn-form . meta-pmap-or-#f) — the
+                   ;; derived :doc/:arglists ride along to the def emission.
+                   (let-values (((nm fn-form mmap) (ce-defmacro->fn f)))
+                     (hc-mint-walked! ns-name nm)
+                     (hc-mint-ungated
+                       (lambda () (proc ns-name 'macro nm (cons fn-form mmap))))))
+                  (else
+                   (when (ei-flag-set-form? f)
+                     (jolt-compile-eval-form f ns-name))
+                   (proc ns-name 'form #f f))))))))
       jolt-ns-load-vars-pop!)))
 
 ;; Count of forms silently dropped during a guarded emit (a source form that
@@ -340,6 +588,19 @@
              #t)
             (else (loop (fx+ i 1)))))))
 
+;; What a mint report calls a form: the macro's name, else the name a
+;; (def… name …) form defines, else <top-level-form>.
+(define (ei-form-label nm form)
+  (or nm
+      (and (cseq? form)
+           (let ((items (seq->list form)))
+             (and (pair? items) (pair? (cdr items))
+                  (symbol-t? (car items)) (symbol-t? (cadr items))
+                  (let ((h (symbol-t-name (car items))))
+                    (and (fx>= (string-length h) 3) (string=? (substring h 0 3) "def")))
+                  (symbol-t-name (cadr items)))))
+      "<top-level-form>"))
+
 (define (ei-emit-ns* ns-name src optimize? guard?)
   (let ((acc '()))
     (ei-for-each-form ns-name src
@@ -348,15 +609,26 @@
                ;; a macro's expander is a bare fn form here, so hand the emitter
                ;; the macro's name for fn-form registration (see emit-top-form)
                (fnsrc-def (and (eq? kind 'macro) nm))
+               ;; A guarded form that fails is reported by name only; the
+               ;; reason is deliberately quiet during the fixpoint (an early
+               ;; pass compiles against an older seed and fails forms a later
+               ;; pass emits fine). JOLT_MINT_DEBUG=1 prints it, for the pass
+               ;; that stays failing at convergence.
                (scm (if guard?
-                        (guard (e (#t #f)) (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def))
+                        (guard (e (#t (when (getenv "JOLT_MINT_DEBUG")
+                                        (fprintf (current-error-port) "mint: ~a/~a raised: ~a\n" ns (ei-form-label nm form)
+                                                 (if (and (condition? e) (message-condition? e))
+                                                     (apply format (condition-message e) (if (irritants-condition? e) (condition-irritants e) '()))
+                                                     (guard (_ (#t "?")) (jolt-repl-str (jolt-unwrap-throw e))))))
+                                      #f))
+                          (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def))
                         (ei-compile-form (make-analyze-ctx ns) form optimize? fnsrc-def))))
           (if (and guard? (not scm))
               ;; a form the guard swallowed — report it so the drop isn't silent
               (begin
                 (set! ei-skipped-count (+ ei-skipped-count 1))
                 (fprintf (current-error-port) "mint: skipped ~a/~a (failed to compile)\n"
-                         ns (or nm "<top-level-form>")))
+                         ns (ei-form-label nm form)))
               (set! acc
                     (cons (if (eq? kind 'macro)
                               (ei-macro-string ns nm scm (ei-emit-meta ns (cdr f) guard?) guard?)
@@ -385,12 +657,21 @@
         (let* ((form (if (eq? kind 'macro) (car f) f))
                (ctx (make-analyze-ctx ns))
                (cached (ei-next-cached ns))
-               (ir (jolt-ce-run-passes (or cached (jolt-ce-analyze ctx form)) ctx (ei-unit)))
+               (analyzed (or cached
+                             (ei-timed "emit: analyze (uncached)"
+                               (lambda () (jolt-ce-analyze ctx form)))))
+               ;; the build's success-type check and its warnings: every app
+               ;; form passes here on every build (compile-eval.ss)
+               (_ (jolt-check-build-node! analyzed))
+               (ir (ei-timed "emit: run-passes"
+                     (lambda () (jolt-ce-run-passes analyzed ctx (ei-unit)))))
                (str (if (eq? kind 'macro)
-                        (ei-macro-string ns nm (ei-emit-top ir nm) (ei-emit-meta ns (cdr f) #f) #f)
-                        (jolt-ce-emit-top ir)))
+                        (ei-macro-string ns nm
+                          (ei-timed "emit: emit-macro" (lambda () (ei-emit-top ir nm)))
+                          (ei-emit-meta ns (cdr f) #f) #f)
+                        (ei-timed "emit: emit-top" (lambda () (jolt-ce-emit-top ir)))))
                (fqn (if (eq? kind 'macro) (string-append ns "/" nm) (dce-def-fqn ir)))
-               (refs (dce-app-refs ir str)))
+               (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
           (set! acc (cons (if fqn (dce-rec #f fqn refs str (dce-def-init-runs? ir)) (dce-rec #t #f refs str)) acc)))))
     (reverse acc)))
 
@@ -403,25 +684,52 @@
 (define (ei-bytes-lit s)
   (string-append "(string->utf8 " (ei-str-lit s) ")"))
 
-;; The compiler namespaces, in load order. The passes (fold/inline/types + the
-;; jolt.passes façade) load after ir so run-passes is available to the back end;
-;; fold/inline/types come before the façade that :refers them.
+;; The compiler namespaces, in load order: each after every namespace it
+;; requires, which the mint's in-order visibility gate holds it to. The passes
+;; (fold/inline/types + the jolt.passes façade) load after ir so run-passes is
+;; available to the back end; fold/inline/types come before the façade that
+;; :refers them, and the back end, which requires jolt.passes.types and
+;; jolt.passes.numeric, comes last.
 (define ei-compiler-ns-files
   (list (cons "jolt.op-registry" "jolt-core/jolt/op_registry.clj")
         (cons "jolt.ir" "jolt-core/jolt/ir.clj")
+        (cons "jolt.analyzer.diagnostics" "jolt-core/jolt/analyzer/diagnostics.clj")
+        (cons "jolt.analyzer.hints" "jolt-core/jolt/analyzer/hints.clj")
+        (cons "jolt.analyzer.tree" "jolt-core/jolt/analyzer/tree.clj")
+        (cons "jolt.analyzer.ffi" "jolt-core/jolt/analyzer/ffi.clj")
+        (cons "jolt.analyzer.interop" "jolt-core/jolt/analyzer/interop.clj")
+        (cons "jolt.analyzer.native" "jolt-core/jolt/analyzer/native.clj")
         (cons "jolt.canonical-edn" "jolt-core/jolt/canonical_edn.clj")
         (cons "jolt.aspect-contracts" "jolt-core/jolt/aspect_contracts.clj")
         (cons "jolt.aspects" "jolt-core/jolt/aspects.clj")
         (cons "jolt.analyzer" "jolt-core/jolt/analyzer.clj")
-        (cons "jolt.backend-scheme" "jolt-core/jolt/backend_scheme.clj")
+        (cons "jolt.passes.facts" "jolt-core/jolt/passes/facts.clj")
         (cons "jolt.passes.fold" "jolt-core/jolt/passes/fold.clj")
         (cons "jolt.passes.numeric" "jolt-core/jolt/passes/numeric.clj")
+        (cons "jolt.passes.transducers" "jolt-core/jolt/passes/transducers.clj")
         (cons "jolt.passes.inline" "jolt-core/jolt/passes/inline.clj")
+        (cons "jolt.passes.loop-maps" "jolt-core/jolt/passes/loop_maps.clj")
         (cons "jolt.passes.effects" "jolt-core/jolt/passes/effects.clj")
         (cons "jolt.passes.types.lattice" "jolt-core/jolt/passes/types/lattice.clj")
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
+        (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
+        (cons "jolt.passes.types.narrow" "jolt-core/jolt/passes/types/narrow.clj")
         (cons "jolt.passes.types" "jolt-core/jolt/passes/types.clj")
-        (cons "jolt.passes" "jolt-core/jolt/passes.clj")))
+        (cons "jolt.passes" "jolt-core/jolt/passes.clj")
+        (cons "jolt.backend-scheme.names" "jolt-core/jolt/backend_scheme/names.clj")
+        (cons "jolt.backend-scheme.session" "jolt-core/jolt/backend_scheme/session.clj")
+        (cons "jolt.backend-scheme.hoist" "jolt-core/jolt/backend_scheme/hoist.clj")
+        (cons "jolt.backend-scheme.calls" "jolt-core/jolt/backend_scheme/calls.clj")
+        (cons "jolt.backend-scheme.literals" "jolt-core/jolt/backend_scheme/literals.clj")
+        (cons "jolt.backend-scheme.once" "jolt-core/jolt/backend_scheme/once.clj")
+        (cons "jolt.backend-scheme.fnsrc" "jolt-core/jolt/backend_scheme/fnsrc.clj")
+        (cons "jolt.backend-scheme.ffi" "jolt-core/jolt/backend_scheme/ffi.clj")
+        (cons "jolt.backend-scheme.interop" "jolt-core/jolt/backend_scheme/interop.clj")
+        (cons "jolt.backend-scheme.lambda" "jolt-core/jolt/backend_scheme/lambda.clj")
+        (cons "jolt.backend-scheme.fused" "jolt-core/jolt/backend_scheme/fused.clj")
+        (cons "jolt.backend-scheme.slots" "jolt-core/jolt/backend_scheme/slots.clj")
+        (cons "jolt.backend-scheme.specialize" "jolt-core/jolt/backend_scheme/specialize.clj")
+        (cons "jolt.backend-scheme" "jolt-core/jolt/backend_scheme.clj")))
 
 ;; The clojure.core tiers + stdlib namespaces, in load order.
 ;; Re-emitting these on Chez is the
@@ -440,9 +748,15 @@
           (cons "clojure.set" "stdlib/clojure/set.clj")
           (cons "clojure.pprint" "stdlib/clojure/pprint.clj")
           (cons "clojure.repl" "stdlib/clojure/repl.clj")
-          ;; LAST: the generated :doc/:arglists shard fills what the sources
+          (cons "clojure.main" "stdlib/clojure/main.clj")
+          ;; LAST: the generated :doc/:arglists shards fill what the sources
           ;; above did not declare, for every image ns (tools/gen-core-docs.sh).
-          (cons "clojure.core" "jolt-core/clojure/core/90-docs.clj"))))
+          ;; 90-docs defines attach-core-doc-meta!, so it leads; the generator
+          ;; prints the shard range to keep this list in step with.
+          (cons "clojure.core" "jolt-core/clojure/core/90-docs.clj")
+          (cons "clojure.core" "jolt-core/clojure/core/91-docs.clj")
+          (cons "clojure.core" "jolt-core/clojure/core/92-docs.clj")
+          (cons "clojure.core" "jolt-core/clojure/core/93-docs.clj"))))
 
 ;; Join a list of form strings with "\n", no trailing newline.
 (define (ei-join forms)
@@ -453,9 +767,31 @@
       (else (join (cdr fs) (string-append out "\n" (car fs)))))))
 
 ;; Re-emit the whole list of (ns . file) pairs ON CHEZ as one Scheme string.
+;; Walked in list order, which is load order: Chez's `map` applies its procedure
+;; in no fixed order (right to left in practice), and the mint's in-order
+;; visibility gate (host-contract.ss hc-mint-unwalked) needs each namespace
+;; compiled after the ones it loads after.
+;;
+;; Each file is read with its CLASSPATH name as the reader's file, so a def in it
+;; carries :file the way the reference's does ("clojure/string.clj", resolvable
+;; with io/resource) instead of :line alone. The checkout prefix is what makes a
+;; path depend on where the tree sits, so it is the part dropped: the name is the
+;; same on every machine, and the seed stays a byte-fixpoint.
+(define (ei-classpath-name file)
+  (let loop ((ps '("jolt-core/" "stdlib/")))
+    (cond ((null? ps) file)
+          ((and (>= (string-length file) (string-length (car ps)))
+                (string=? (substring file 0 (string-length (car ps))) (car ps)))
+           (substring file (string-length (car ps)) (string-length file)))
+          (else (loop (cdr ps))))))
 (define (ei-emit-ns-files nfs)
-  (ei-join (apply append
-             (map (lambda (nf) (ei-emit-ns (car nf) (read-file-string (cdr nf)))) nfs))))
+  (let loop ((nfs nfs) (acc '()))
+    (if (null? nfs)
+        (ei-join (apply append (reverse acc)))
+        (loop (cdr nfs)
+              (cons (parameterize ((rdr-source-file (ei-classpath-name (cdr (car nfs)))))
+                      (ei-emit-ns (car (car nfs)) (read-file-string (cdr (car nfs)))))
+                    acc)))))
 
 ;; Emit the compiler image (jolt.ir + jolt.analyzer + jolt.backend-scheme) on Chez.
 (define (jolt-emit-image) (ei-emit-ns-files ei-compiler-ns-files))

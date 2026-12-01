@@ -66,9 +66,12 @@ misbehavior, not a crash.
 ## Capability degradations, by tier
 
 - **system**: `sa-run-process` raises without subprocess support (callers
-  genuinely need the child). GC hooks (`sa-gc-collect`, `sa-gc-trip-bytes!`)
-  may no-op. Clocks (`sa-real-time-ms`) and `sa-file-mtime-ms` are required —
-  do not fake them.
+  genuinely need the child). `sa-environment-pairs` is the whole environment
+  as the R7RS `get-environment-variables` alist, read in process, never by
+  running a program. `sa-os-release` may answer #f, which leaves
+  `os.version` out of the system properties. GC hooks (`sa-gc-collect`,
+  `sa-gc-trip-bytes!`) may no-op. Clocks (`sa-real-time-ms`) and
+  `sa-file-mtime-ms` are required — do not fake them.
 - **introspect**: `sa-continuation-frames` → `'()`, `sa-procedure-info` → #f,
   `sa-stats` → zero vector. The runtime keeps working: backtraces carry type
   and message without frames (the degradedbacktrace gate proves this mode),
@@ -90,6 +93,13 @@ misbehavior, not a crash.
   report unsupported. A target with its own serializer can implement them,
   but note the format contract: raw-traveling nongenerative record layouts
   are image-format surface.
+- **profile**: `sa-profile-instrument!` answers #f for on → `jolt.profile`
+  reports unsupported; the counts and releases are empty, a block-profile dump writes nothing and a unit load finds no data and `sa-profile-compile` just
+  calls its thunk.
+  Its `:debug` mode is refused the same way, and `jolt.debug` then finds no
+  frames on a throwable and never calls a break handler.
+- **sample**: `sa-stack-walk` answers #f → `jolt.profile/sample!` reports
+  unsupported; frame sources and code names are #f, the thread clock 0.
 - **threads**: absence is a designed mode, not a raise — THREADS.md specifies
   synchronous agents/futures per construct: what stays observably honest,
   what must raise instead of faking concurrency.

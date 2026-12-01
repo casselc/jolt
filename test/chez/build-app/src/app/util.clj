@@ -1,4 +1,4 @@
-(ns app.util
+(ns ^:tagged app.util "util doc" {:owner (clojure.core/inc 1)}
   (:require [clojure.string :as str]))
 
 (defn shout [s]
@@ -55,6 +55,16 @@
 ;; release default now), so the built binary can still redef/bind them at runtime.
 (def ^:redef redef-fn (fn [] :original))
 (def ^:dynamic *config* :default)
+
+;; jolt#1009: a PLAIN def — no ^:redef, no ^:dynamic — is direct-linked, and a
+;; direct-linked def is also LINKED: a root write reaches the jv$ binding that
+;; compiled value-position reads go to. Before that the binding froze at load,
+;; so in a built binary `(var-get #'root-val)` answered the new root while a
+;; compiled `root-val` kept answering the old one, forever. `nil` is the exact
+;; shape the issue was filed against (a plain `(def x nil)` holding no value yet
+;; — a config slot, a test fixture, an injected dependency).
+(def root-val nil)
+(defn root-fn [] :original)
 
 ;; A two-deep non-tail call chain that throws — exercises native stack traces in a
 ;; direct-link build (build-smoke runs -main with a --boom sentinel arg). deep-boom
@@ -134,6 +144,30 @@
   clojure.lang.ILookup
   (valAt [this k] (.valAt this k nil))
   (valAt [_ k d] (if (= k :a) :from-valat d)))
+
+;; Forward-reference resolution (issue #451): fwd-get is compiled BEFORE this
+;; namespace redefines `get`, so its bare `get` must resolve to
+;; clojure.core/get — in `jolt run` (in-order load) AND in a built binary
+;; (whose emit walk re-analyzes the source against the fully-loaded process,
+;; where app.util/get already exists). If the binary's second pass resolved
+;; the ns-local redefinition instead, (fwd-get env "K") would call
+;; (get env "K") = (assoc "K" :url env :method :get) — a ClassCastException
+;; (String cannot be cast to Associative) in the built binary only.
+;; The same shape through `first` (redefined further down) pins that the
+;; redef-visible window is "at-or-after the def", not file-wide.
+(defn fwd-get [env k] (get env k))
+
+;; compiled BEFORE the redefinition below: bare `first` is clojure.core/first.
+(defn fwd-first [coll] (first coll))
+
+;; The ns-local redefinitions, http-client / ring style: a helper library that
+;; shadows a core fn with a request-shaped one.
+(defn get [url opts] (assoc opts :url url :method :get))
+(defn first [req] (assoc req :seen-first true))
+
+;; a caller AFTER both redefs: the ns-local fns must win here in every mode
+;; (arguments in the redef's [url opts] order).
+(defn fwd-late [env k] [(get k env) (first {:req k})])
 
 (defn lk-read [t] (:a t))
 (def lk-box (atom nil))
