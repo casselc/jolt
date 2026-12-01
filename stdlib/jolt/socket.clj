@@ -972,18 +972,23 @@
                    p))]
     (ffi/free p)))
 
-(defn- do-recv [owner fd buf len]
-  ;; n <= 0 answers EOF: recv 0 is orderly shutdown. A reset has already raised
-  ;; in io-call, as Java's does, and retryable errnos are gone by this point, so
-  ;; a negative n here is some other terminal failure, which also reads as EOF.
-  (let [n (if (jolt.host/ref-get owner :in-shutdown?)
-            -1
-            (io-call owner #(native/c-recv fd buf len 0) fd :read
-                     (so-timeout owner) "Read timed out"))
-        ;; a read parked when shutdownInput landed is woken by it, and may find
-        ;; data that arrived meanwhile; the JDK answers EOF there too
-        n (if (jolt.host/ref-get owner :in-shutdown?) -1 n)]
-    (if (pos? n) n -1)))
+(defn- do-recv
+  ([owner fd buf len] (do-recv owner fd buf len (so-timeout owner)))
+  ([owner fd buf len timeout-ms]
+   ;; n <= 0 answers EOF: recv 0 is orderly shutdown. A reset has already raised
+   ;; in io-call, as Java's does, and retryable errnos are gone by this point, so
+   ;; a negative n here is some other terminal failure, which also reads as EOF.
+   (let [n (if (jolt.host/ref-get owner :in-shutdown?)
+             -1
+             (io-call owner #(native/c-recv fd buf len 0) fd :read
+                      timeout-ms "Read timed out"))
+         ;; a read parked when shutdownInput landed is woken by it, and may find
+         ;; data that arrived meanwhile; the JDK answers EOF there too
+         n (if (jolt.host/ref-get owner :in-shutdown?) -1 n)]
+     (if (pos? n) n -1))))
+
+(defn- stream-so-timeout [stream owner]
+  (so-timeout (or (jolt.host/ref-get stream :timeout-owner) owner)))
 
 ;; A stream of a closed socket must not reach its fd: close frees the number,
 ;; and the next socket to open is handed it, so a read would take that socket's
@@ -1032,7 +1037,8 @@
         want  (min len recv-max)
         [buf size] (take-recv-buf! owner want)]
     (try
-      (let [n (do-recv owner (jolt.host/ref-get self :fd) buf want)]
+      (let [n (do-recv owner (jolt.host/ref-get self :fd) buf want
+                       (stream-so-timeout self owner))]
         (when (pos? n) (ffi/read-into! buf :byte b 0 off n))
         n)
       (finally (return-recv-buf! owner buf size)))))
@@ -1045,7 +1051,8 @@
       (let [owner (jolt.host/ref-get self :socket)
             [buf size] (take-recv-buf! owner 1)]
         (try
-          (let [n (do-recv owner (jolt.host/ref-get self :fd) buf 1)]
+          (let [n (do-recv owner (jolt.host/ref-get self :fd) buf 1
+                           (stream-so-timeout self owner))]
             (if (pos? n) (bit-and (ffi/read buf :uint8 0) 0xff) -1))
           (finally (return-recv-buf! owner buf size)))))
      ([self b]
@@ -1786,6 +1793,192 @@
       (when-let [a (local-inet fd)]
         (make-isa nil a (local-port fd))))))
 
+;; SocketChannel.socket() is a view of the channel, not another fd owner. Its
+;; streams, options, shutdown flags and close all act on the channel, so closing
+;; either view retires the descriptor exactly once. SO_TIMEOUT stays on the
+;; adaptor and is consulted only by its input stream. The adaptor is cached as
+;; the JDK's is: repeated socket() calls answer the identical object.
+(defn- channel-socket-owner [self] (jolt.host/ref-get self :channel))
+
+(defn- channel-socket-remote [self]
+  (jolt.host/ref-get (channel-socket-owner self) :remote-addr))
+
+(defn- channel-socket-local [self]
+  (let [ch (channel-socket-owner self)]
+    (when (jolt.host/ref-get ch :connected?)
+      (if (jolt.host/ref-get ch :closed?)
+        (jolt.host/ref-get self :local-addr)
+        (let [a (try (channel-local-address ch) (catch Throwable _ nil))]
+          (when a (jolt.host/ref-put! self :local-addr a))
+          a)))))
+
+(defn- inet-endpoint-address [endpoint]
+  (when (and endpoint
+             (= :inet-socket-address (jolt.host/ref-get endpoint :jolt/type)))
+    (jolt.host/ref-get endpoint :addr)))
+
+(defn- endpoint-port [endpoint absent]
+  (if (and endpoint
+           (= :inet-socket-address (jolt.host/ref-get endpoint :jolt/type)))
+    (jolt.host/ref-get endpoint :port)
+    absent))
+
+(defn- channel-socket-option-key [self o]
+  (when (nil? o) (throw (NullPointerException.)))
+  (let [k (jolt.host/ref-get o :key)]
+    ;; A SocketChannel's associated Socket exposes Socket's option set.
+    (when-not (and k (contains? (jolt.host/ref-get o :kinds) :socket))
+      (throw (UnsupportedOperationException. (str "'" o "' not supported"))))
+    (ensure-socket-open! (channel-socket-owner self))
+    k))
+
+(defn- channel-socket-options []
+  (into #{} (filter #(contains? (jolt.host/ref-get % :kinds) :socket))
+        (vals standard-socket-options)))
+
+(defn- channel-socket->str [self]
+  (let [ch (channel-socket-owner self)
+        remote (channel-socket-remote self)
+        local (channel-socket-local self)]
+    (if (jolt.host/ref-get ch :connected?)
+      (str "Socket[addr="
+           (if-let [a (inet-endpoint-address remote)] (inet-address->str a) remote)
+           ",port=" (endpoint-port remote 0)
+           ",localport=" (endpoint-port local 0) "]")
+      "Socket[unconnected]")))
+
+(defn- channel-socket-methods-map []
+  {"setSoTimeout"
+   (fn [self ms]
+     (ensure-socket-open! (channel-socket-owner self))
+     (when (neg? ms) (throw (IllegalArgumentException. "timeout can't be negative")))
+     (jolt.host/ref-put! self :so-timeout (int ms))
+     nil)
+   "getSoTimeout"
+   (fn [self]
+     (ensure-socket-open! (channel-socket-owner self))
+     (so-timeout self))
+
+   "setReuseAddress" (fn [self on]
+                       (set-option! (channel-socket-owner self) :reuse-address (flag on)))
+   "getReuseAddress" (fn [self] (socket-reuse-address? (channel-socket-owner self)))
+   "setTcpNoDelay"   (fn [self on]
+                       (set-option! (channel-socket-owner self) :no-delay (flag on)))
+   "getTcpNoDelay"   (fn [self] (get-flag (channel-socket-owner self) :no-delay))
+   "setKeepAlive"    (fn [self on]
+                       (set-option! (channel-socket-owner self) :keep-alive (flag on)))
+   "getKeepAlive"    (fn [self] (get-flag (channel-socket-owner self) :keep-alive))
+   "setOOBInline"    (fn [self on]
+                       (set-option! (channel-socket-owner self) :oob-inline (flag on)))
+   "getOOBInline"    (fn [self] (get-flag (channel-socket-owner self) :oob-inline))
+   "setSoLinger"
+   (fn [self on secs]
+     (let [owner (channel-socket-owner self)]
+       (ensure-socket-open! owner)
+       (when (and on (neg? secs))
+         (throw (IllegalArgumentException. "invalid value for SO_LINGER")))
+       (set-option! owner :linger (if on (min secs 65535) -1))))
+   "getSoLinger" (fn [self] (get-option (channel-socket-owner self) :linger))
+   "setReceiveBufferSize"
+   (fn [self n]
+     (check-buffer-size! n "invalid receive size")
+     (set-option! (channel-socket-owner self) :rcvbuf n))
+   "getReceiveBufferSize" (fn [self] (get-option (channel-socket-owner self) :rcvbuf))
+   "setSendBufferSize"
+   (fn [self n]
+     (check-buffer-size! n "negative send size")
+     (set-option! (channel-socket-owner self) :sndbuf n))
+   "getSendBufferSize" (fn [self] (get-option (channel-socket-owner self) :sndbuf))
+   "setTrafficClass"
+   (fn [self tc]
+     (when-not (<= 0 tc 255)
+       (throw (IllegalArgumentException. "tc is not in range 0 -- 255")))
+     (set-option! (channel-socket-owner self) :tos tc))
+   "getTrafficClass" (fn [self] (get-option (channel-socket-owner self) :tos))
+   "sendUrgentData"  (fn [self b] (send-urgent! (channel-socket-owner self) b))
+
+   "getInputStream"
+   (fn [self]
+     (let [owner (channel-socket-owner self)]
+       (ensure-socket-connected! owner)
+       (when (jolt.host/ref-get owner :in-shutdown?)
+         (throw (java.net.SocketException. "Socket input is shutdown")))
+       (doto (tt :socket-input-stream "java.net.SocketInputStream")
+         (jolt.host/ref-put! :jolt/in-stream true)
+         (jolt.host/ref-put! :fd (jolt.host/ref-get owner :fd))
+         (jolt.host/ref-put! :socket owner)
+         ;; SO_TIMEOUT belongs to this Socket view, while close and fd lifetime
+         ;; belong to the channel. A Channels.newInputStream over the channel
+         ;; therefore remains untimed, as it does on the JVM.
+         (jolt.host/ref-put! :timeout-owner self))))
+   "getOutputStream"
+   (fn [self] ((get socket-methods "getOutputStream") (channel-socket-owner self)))
+   "close" (fn [self] (close-owner! (channel-socket-owner self)))
+   "shutdownInput"
+   (fn [self]
+     (socket-shutdown! (channel-socket-owner self) native/shut-rd :in-shutdown?
+                       "Socket input is already shutdown"))
+   "shutdownOutput"
+   (fn [self]
+     (socket-shutdown! (channel-socket-owner self) native/shut-wr :out-shutdown?
+                       "Socket output is already shutdown"))
+   "isInputShutdown" (fn [self]
+                       (boolean (jolt.host/ref-get (channel-socket-owner self) :in-shutdown?)))
+   "isOutputShutdown" (fn [self]
+                        (boolean (jolt.host/ref-get (channel-socket-owner self) :out-shutdown?)))
+   "isConnected" (fn [self]
+                   (boolean (jolt.host/ref-get (channel-socket-owner self) :connected?)))
+   "isClosed" (fn [self]
+                (boolean (jolt.host/ref-get (channel-socket-owner self) :closed?)))
+   ;; SocketChannel has no separate bind implementation yet, so its associated
+   ;; Socket becomes bound with the channel's successful connect.
+   "isBound" (fn [self]
+               (boolean (jolt.host/ref-get (channel-socket-owner self) :connected?)))
+
+   "getInetAddress" (fn [self] (inet-endpoint-address (channel-socket-remote self)))
+   "getRemoteSocketAddress" channel-socket-remote
+   "getPort" (fn [self] (endpoint-port (channel-socket-remote self) 0))
+   "getLocalAddress"
+   (fn [self]
+     (if (jolt.host/ref-get (channel-socket-owner self) :closed?)
+       (any-local)
+       (or (inet-endpoint-address (channel-socket-local self)) (any-local))))
+   "getLocalSocketAddress" channel-socket-local
+   "getLocalPort" (fn [self] (endpoint-port (channel-socket-local self) -1))
+   "getChannel" channel-socket-owner
+
+   "getOption"
+   (fn [self o]
+     (option-value (channel-socket-owner self) (channel-socket-option-key self o)))
+   "setOption"
+   (fn [self o v]
+     (let [k (channel-socket-option-key self o)]
+       (check-option-value! o k v)
+       (set-option! (channel-socket-owner self) k
+                    (if (= k :linger) (if (neg? v) -1 (min v 65535)) v))
+       self))
+   "supportedOptions"
+   (fn [_] (channel-socket-options))
+   "setPerformancePreferences" (fn [_ connection-time latency bandwidth] nil)
+   "toString" channel-socket->str})
+
+(def ^:private channel-socket-methods (channel-socket-methods-map))
+
+(defn- channel-socket [ch]
+  (when (= native/af-unix (jolt.host/ref-get ch :family))
+    (throw (UnsupportedOperationException. "Not supported")))
+  (or (jolt.host/ref-get ch :socket-adaptor)
+      (locking ch
+        (or (jolt.host/ref-get ch :socket-adaptor)
+            (let [socket (doto (tt :socket-channel-adaptor "sun.nio.ch.SocketAdaptor")
+                           (jolt.host/ref-put! :channel ch))]
+              ;; Capture the local endpoint while the fd is live so the Socket
+              ;; view keeps its port after either view closes.
+              (when (jolt.host/ref-get ch :connected?)
+                (channel-socket-local socket))
+              (jolt.host/ref-put! ch :socket-adaptor socket)
+              socket)))))
+
 (defn- channel-read! [ch bb]
   (ensure-channel-connected! ch)
   (let [want (min (.remaining bb) recv-max)]
@@ -2151,6 +2344,7 @@
    "getOption"      channel-get-option
    "setOption"      channel-set-option!
    "supportedOptions" channel-supported-options
+   "socket"         channel-socket
    "close"          (fn [ch] (close-owner! ch))
    "read"           channel-read!
    "write"          channel-write!
@@ -2304,6 +2498,8 @@
 
 (def ^:private tag->classes
   {:socket               #{"Socket" "java.net.Socket"}
+   :socket-channel-adaptor #{"Socket" "java.net.Socket" "sun.nio.ch.SocketAdaptor"
+                             "java.io.Closeable" "java.lang.AutoCloseable"}
    :socket-option        #{"SocketOption" "java.net.SocketOption"}
    :server-socket        #{"ServerSocket" "java.net.ServerSocket"}
    :socket-input-stream  #{"InputStream" "java.io.InputStream"}
@@ -2332,6 +2528,7 @@
 
 (def ^:private tag->render
   {:socket              socket->str
+   :socket-channel-adaptor channel-socket->str
    :server-socket       server->str
    :socket-option       (fn [o] (jolt.host/ref-get o :name))
    :inet-socket-address isa->str
@@ -2347,6 +2544,7 @@
 (defn register-all! []
   (when (compare-and-set! registered? false true)
     (clojure.core/__register-class-methods! :socket (merge socket-methods option-accessors))
+    (clojure.core/__register-class-methods! :socket-channel-adaptor channel-socket-methods)
     (clojure.core/__register-class-methods! :socket-option socket-option-methods)
     (clojure.core/__register-class-statics! "StandardSocketOptions" standard-socket-options)
     (clojure.core/__register-class-statics! "java.net.StandardSocketOptions" standard-socket-options)

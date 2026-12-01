@@ -1724,6 +1724,12 @@
                  (catch java.nio.channels.UnsupportedAddressTypeException _ :unsupported)
                  (finally (.close c))))
           :unsupported)
+(check-eq "a unix channel has no java.net.Socket adaptor"
+          (let [c (java.nio.channels.SocketChannel/open java.net.StandardProtocolFamily/UNIX)]
+            (try (.socket c) :socket
+                 (catch UnsupportedOperationException _ :unsupported)
+                 (finally (.close c))))
+          :unsupported)
 (check-eq "bind(null) names a unix listener in the temp directory"
           (let [s (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)]
             (.bind s nil)
@@ -1918,6 +1924,25 @@
         (finally (.close c) (.close peer))))
     (finally (.close server))))
 
+;; SocketChannel.socket() is the JDK's associated Socket view: it is cached,
+;; owns no second descriptor, and gives stream-oriented code SO_TIMEOUT while
+;; channel-oriented code retains the same SocketChannel (and its ByteBuffers).
+(let [ch (java.nio.channels.SocketChannel/open)
+      s  (.socket ch)]
+  (try
+    (check-eq "an unconnected channel caches its Socket adaptor"
+              [(identical? s (.socket ch))
+               (instance? java.net.Socket s)
+               (identical? (.getChannel s) ch)]
+              [true true true])
+    (check-eq "an unconnected channel's Socket has no endpoints"
+              [(.isConnected s) (.isBound s) (.getPort s) (.getLocalPort s)
+               (.getRemoteSocketAddress s) (.getLocalSocketAddress s)]
+              [false false 0 -1 nil nil])
+    (finally (.close ch)))
+  (check-eq "closing the channel closes its Socket view"
+            [(.isOpen ch) (.isClosed s)] [false true]))
+
 (let [server (java.nio.channels.ServerSocketChannel/open)]
   (try
     (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
@@ -2107,6 +2132,80 @@
     (check-eq "a Unix SocketChannel sets a supported option"
               (pos? (.getOption c java.net.StandardSocketOptions/SO_RCVBUF)) true)
     (finally (.close c) (.close s))))
+
+;; Connected Socket adaptor behavior uses its own listener; the preceding
+;; gathering and option tests have already retired theirs.
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [peer-result
+          (future
+            (let [peer (.accept server)]
+              (try
+                ;; The first client read must time out. A later byte proves the
+                ;; timeout did not consume data or close either view.
+                (Thread/sleep 100)
+                (.write peer (java.nio.ByteBuffer/wrap (.getBytes "A" "US-ASCII")))
+                (Thread/sleep 100)
+                (.write peer (java.nio.ByteBuffer/wrap (.getBytes "C" "US-ASCII")))
+                (let [bb (java.nio.ByteBuffer/allocate 1)
+                      n  (.read peer bb)]
+                  [n (when (pos? n) (bit-and (aget (.array bb) 0) 0xff))])
+                (finally (.close peer)))))
+          ch (java.nio.channels.SocketChannel/open (.getLocalAddress server))
+          s  (.socket ch)
+          in (.getInputStream s)
+          out (.getOutputStream s)
+          local-port (.getLocalPort s)]
+      (try
+        (check-eq "the Socket view shares the channel's endpoints"
+                  [(.getRemoteSocketAddress s) (.getRemoteAddress ch)
+                   (.getLocalSocketAddress s) (.getLocalAddress ch)
+                   (.isConnected s) (.isBound s)]
+                  [(.getRemoteAddress ch) (.getRemoteAddress ch)
+                   (.getLocalAddress ch) (.getLocalAddress ch)
+                   true true])
+        (.setTcpNoDelay s true)
+        (check-eq "a classic Socket option is visible through getOption"
+                  (.getOption s java.net.StandardSocketOptions/TCP_NODELAY) true)
+        (.setOption s java.net.StandardSocketOptions/TCP_NODELAY false)
+        (check-eq "a Socket setOption is visible through its classic getter"
+                  (.getTcpNoDelay s) false)
+        (check-eq "the associated Socket advertises TCP_NODELAY"
+                  (contains? (.supportedOptions s)
+                             java.net.StandardSocketOptions/TCP_NODELAY)
+                  true)
+        (.setSoTimeout s 25)
+        (check-eq "the associated Socket gives channel streams SO_TIMEOUT"
+                  (try (.read in) :read
+                       (catch java.net.SocketTimeoutException _ :timed-out))
+                  :timed-out)
+        (.setSoTimeout s 1000)
+        (check-eq "a channel stream remains usable after its Socket timeout"
+                  (.read in) (int \A))
+        ;; SO_TIMEOUT is a Socket-stream setting. It must not turn a direct
+        ;; SocketChannel read into a timed operation.
+        (.setSoTimeout s 25)
+        (let [bb (java.nio.ByteBuffer/allocate 1)]
+          (check-eq "Socket SO_TIMEOUT does not apply to SocketChannel.read"
+                    [(.read ch bb) (bit-and (aget (.array bb) 0) 0xff)]
+                    [1 (int \C)]))
+        (.write out (int \B))
+        (.flush out)
+        (check-eq "the Socket output stream writes through the channel fd"
+                  (deref peer-result 5000 :hung) [1 (int \B)])
+        (.shutdownOutput ch)
+        (check-eq "channel shutdown state is visible through the Socket"
+                  (.isOutputShutdown s) true)
+        (.shutdownInput s)
+        (check-eq "Socket shutdown state is shared with the channel owner"
+                  (.isInputShutdown s) true)
+        (finally (.close s)))
+      (check-eq "closing the Socket closes the channel and preserves endpoints"
+                [(.isOpen ch) (.isClosed s) (.getLocalPort s)
+                 (identical? (.getChannel s) ch)]
+                [false true local-port true]))
+    (finally (.close server))))
 
 (check-eq "channels are blocking only"
           (let [c (java.nio.channels.SocketChannel/open)]

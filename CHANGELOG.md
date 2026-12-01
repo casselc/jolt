@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel when it selects an address family, and Unix-domain channels expose
   only the smaller option set their sockets support.
 
+- **`SocketChannel.socket()` returns its associated `Socket`.** Repeated calls
+  return the same object, and the channel and Socket views share descriptor
+  lifetime, endpoints, streams, shutdown state and socket options. The Socket
+  view also supplies `SO_TIMEOUT` for bounded stream reads without making the
+  channel unusable after a timeout.
+
 - **The `Character`, boxed-number and `Float` statics that were still
   missing.** Each was "No matching field or method":
   - `Character`: `codePointBefore`, `codePointCount` and `offsetByCodePoints`;
