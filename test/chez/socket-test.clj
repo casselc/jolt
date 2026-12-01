@@ -4,7 +4,8 @@
 ;; parallel gates never collide on a port.
 (ns socket-test
   (:require [clojure.java.io :as io]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [jolt.socket.native :as socket-native]))
 
 (require 'jolt.socket)
 
@@ -1808,6 +1809,82 @@
                   (deref received 5000 :hung) "headbodyleft")
         @reader
         (finally (.close c))))
+    (finally (.close server))))
+
+;; Linux sendmsg pins one range per iovec. Reusing one backing array is a real
+;; nested-lock case, not merely another two-buffer write.
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [received (promise)
+          reader (future
+                   (let [peer (.accept server)
+                         arr (byte-array 65536)
+                         bb (java.nio.ByteBuffer/wrap arr)]
+                     (try
+                       (while (.hasRemaining bb) (.read peer bb))
+                       (deliver received (vec arr))
+                       (finally (.close peer)))))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))
+          arr (byte-array 65536)
+          _ (dotimes [i (alength arr)]
+              (aset arr i (unchecked-byte (mod (+ i 17) 251))))
+          a (java.nio.ByteBuffer/wrap arr 0 32768)
+          b (java.nio.ByteBuffer/wrap arr 32768 32768)
+          buffers (into-array java.nio.ByteBuffer [a b])]
+      (try
+        (check-eq "gather handles two slices of the same backing array"
+                  [(.write c buffers) (deref received 5000 :hung)]
+                  [65536 (vec arr)])
+        (finally (.close c) @reader)))
+    (finally (.close server))))
+
+;; Bound native iov depth below every supported IOV_MAX. A write beyond it may
+;; make partial progress, but must advance exactly that prefix.
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [segment-bytes 1024
+          expected-buffers (if socket-native/sendmsg-gather-supported? 64 65)
+          expected (* segment-bytes expected-buffers)
+          received (promise)
+          reader (future
+                   (let [peer (.accept server)
+                         bb (java.nio.ByteBuffer/allocate expected)]
+                     (try
+                       (while (.hasRemaining bb) (.read peer bb))
+                       (deliver received (.position bb))
+                       (finally (.close peer)))))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))
+          buffers (into-array java.nio.ByteBuffer
+                              (mapv #(java.nio.ByteBuffer/wrap
+                                      (byte-array segment-bytes (unchecked-byte %)))
+                                    (range 65)))]
+      (try
+        (let [n (.write c buffers)]
+          (check-eq "gather bounds native iov depth and reports its prefix"
+                    [n (deref received 5000 :hung)] [expected expected])
+          (check-eq "iov-bound partial progress advances only its prefix"
+                    (mapv #(.position (aget buffers %)) (range 65))
+                    (vec (concat (repeat expected-buffers segment-bytes)
+                                 (repeat (- 65 expected-buffers) 0)))))
+        (finally (.close c) @reader)))
+    (finally (.close server))))
+
+;; No iovec and no syscall for an all-empty selection.
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [peer (future (.accept server))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))
+          p @peer
+          a (java.nio.ByteBuffer/allocate 0)
+          b (java.nio.ByteBuffer/allocate 0)
+          buffers (into-array java.nio.ByteBuffer [a b])]
+      (try
+        (check-eq "an all-empty gathering write is a zero-progress no-op"
+                  [(.write c buffers) (.position a) (.position b)] [0 0 0])
+        (finally (.close c) (.close p))))
     (finally (.close server))))
 
 ;; A gathering write blocked behind a full send buffer owns the descriptor

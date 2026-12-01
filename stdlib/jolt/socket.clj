@@ -1810,18 +1810,43 @@
 ;; a gathering write is allowed to make partial progress, and an unbounded sum
 ;; would turn an array of buffers into an equally unbounded temporary copy.
 ;;
-;; TODO(native-gather): replace this copy with iovec/sendmsg(MSG_NOSIGNAL) on
-;; Linux, iovec/sendmsg plus SO_NOSIGPIPE on macOS, and WSABUF/WSASend on
-;; Windows. Keep gather-advance! as the shared partial-progress oracle.
-;; TODO(managed-array-loans): casselc/jolt 0148c8c9 (the HK0B prototype) pins
-;; an interior byte-array range without copying. A socket loan must surround
-;; only ONE nonblocking send attempt: release it before io-call parks for
-;; readiness, then reacquire it before retrying. This also needs a distinct
-;; nonblocking FFI binding: native/c-send is declared :blocking even though the
-;; descriptor is O_NONBLOCK, while HK0B correctly refuses managed loans on a
-;; collect-safe :blocking call. Never hold a managed pointer across a wait.
-;; Direct ByteBuffers need a parallel address-range loan.
+;; Linux array-backed ByteBuffers use iovec/sendmsg without copying. The
+;; portable bounded coalescing path remains for macOS, Windows, direct buffers,
+;; and read-only heap views (whose public ByteBuffer API deliberately hides the
+;; backing array). Keep gather-advance! as the shared partial-progress oracle.
+;;
+;; TODO(native-gather): add iovec/sendmsg plus SO_NOSIGPIPE on macOS and
+;; WSABUF/WSASend on Windows. Direct ByteBuffers need a parallel address-range
+;; loan. A loan surrounds exactly ONE nonblocking syscall attempt: io-call sees
+;; its result only after every pin has unwound, so an EAGAIN readiness wait owns
+;; no managed pointer and a retry reacquires pointers after any intervening GC.
 (def ^:private gather-copy-limit (* 64 1024))
+(def ^:private gather-iov-limit
+  ;; Below every supported POSIX IOV_MAX, and bounds both native stack depth
+  ;; (one dynamic loan per segment) and foreign metadata per call.
+  64)
+(def ^:private native-gather-min-bytes
+  ;; Nested scoped loans and iovec construction cost more than one bounded copy
+  ;; for tiny messages on Jolt. Native gather starts where avoiding the payload
+  ;; copy and zero-fill is material; the benchmark covers both sides.
+  (* 64 1024))
+
+;; Linux x86_64/aarch64: struct iovec {void *base; size_t len}; struct msghdr
+;; uses socklen_t for namelen, size_t for iovlen/controllen, and int for flags.
+;; ffi/layout supplies the ABI padding instead of baking in offsets.
+(def ^:private iovec-layout
+  (ffi/layout [:struct [[:base :pointer] [:len :size_t]]]))
+(def ^:private msghdr-layout
+  (ffi/layout [:struct [[:name :pointer]
+                        [:namelen :uint32]
+                        [:iov :pointer]
+                        [:iovlen :size_t]
+                        [:control :pointer]
+                        [:controllen :size_t]
+                        [:flags :int]]]))
+(def ^:private iovec-size (ffi/layout-size iovec-layout))
+(def ^:private iovec-base-offset (ffi/field-offset iovec-layout :base))
+(def ^:private iovec-len-offset (ffi/field-offset iovec-layout :len))
 
 (defn- byte-buffer-array? [x]
   ;; Array Class tokens are synthesized host values. Compare their JVM name so
@@ -1873,6 +1898,51 @@
           (.get (.duplicate bb) dest out take))
         (recur (inc i) (dec left) (+ out take))))))
 
+(defn- gather-heap-segments
+  "A bounded native prefix, {:segments ... :bytes ...}, or nil when a buffer
+  in that prefix cannot safely expose its heap array. The segment bound is
+  deliberately below IOV_MAX; more buffers make partial progress and continue
+  on the caller's next write, exactly like a kernel-short gathering write."
+  [srcs offset length n]
+  (loop [i offset left length remaining n result []]
+    (cond
+      (or (zero? remaining) (zero? left) (= (count result) gather-iov-limit))
+      {:segments result :bytes (- n remaining)}
+      :else
+      (let [bb (aget srcs i)
+            take (min (long (.remaining bb)) remaining)]
+        (if (zero? take)
+          (recur (inc i) (dec left) remaining result)
+          (if-not (.hasArray bb)
+            nil
+            (recur (inc i) (dec left) (- remaining take)
+                   (conj result [(.array bb)
+                                 (+ (long (.arrayOffset bb)) (long (.position bb)))
+                                 take]))))))))
+
+(defn- with-gather-loans
+  "Pin every segment simultaneously, write its current address to iov, then
+  run f. All pins have unwound when this function answers or throws."
+  [segments iov i f]
+  (if (= i (count segments))
+    (f)
+    (let [[arr off len] (nth segments i)
+          element (+ iov (* i iovec-size))]
+      (ffi/with-byte-array-pointer
+       arr off len
+       (fn [pointer _]
+         (ffi/write element :pointer pointer iovec-base-offset)
+         (ffi/write element :size_t len iovec-len-offset)
+         (with-gather-loans segments iov (inc i) f))))))
+
+(defn- native-gather-attempt
+  "One Linux sendmsg attempt. Foreign structs are caller-owned, while every
+  managed pointer is scoped to this nonblocking call."
+  [fd segments iov message]
+  (with-gather-loans
+   segments iov 0
+   #(native/c-sendmsg-nonblocking fd message native/msg-nosignal)))
+
 (defn- gather-advance!
   "Distribute one syscall's byte count over the selected buffers in order."
   [srcs offset length n]
@@ -1890,24 +1960,47 @@
   (let [n (gather-count srcs offset length)]
     (if (zero? n)
       0
-      (let [arr (byte-array n)
-            buf (ffi/alloc n)
-            fd  (jolt.host/ref-get ch :fd)]
-        (try
-          (gather-copy! srcs offset length arr n)
-          (ffi/write-array buf :byte arr 0 0 n)
-          ;; One send, not send-fully!: GatheringByteChannel may make partial
-          ;; progress. io-call still waits through EAGAIN and owns the fd for
-          ;; the whole attempt, so a close cannot recycle its number under us.
-          (let [sent (channel-io ch
-                       (io-call ch
-                                #(native/c-send fd buf n native/msg-nosignal)
-                                fd :write))]
-            (when-not (pos? sent)
-              (throw (java.net.SocketException. "Broken pipe")))
-            (gather-advance! srcs offset length sent)
-            sent)
-          (finally (ffi/free buf)))))))
+      (let [fd (jolt.host/ref-get ch :fd)
+            native-prefix (when (and native/sendmsg-gather-supported?
+                                     (>= n native-gather-min-bytes))
+                            (gather-heap-segments srcs offset length n))
+            segments (:segments native-prefix)]
+        (if (seq segments)
+          (let [iov (ffi/alloc (* (count segments) iovec-size))
+                message (ffi/alloc msghdr-layout)]
+            (try
+              (ffi/write message msghdr-layout
+                         {:name ffi/null :namelen 0
+                          :iov iov :iovlen (count segments)
+                          :control ffi/null :controllen 0 :flags 0})
+              ;; io-call may retry, but native-gather-attempt releases every
+              ;; loan before returning EAGAIN and reacquires them on the next
+              ;; attempt. with-op inside io-call prevents fd-number reuse.
+              (let [sent (channel-io ch
+                           (io-call ch
+                                    #(native-gather-attempt fd segments iov message)
+                                    fd :write))]
+                (when-not (pos? sent)
+                  (throw (java.net.SocketException. "Broken pipe")))
+                (gather-advance! srcs offset length sent)
+                sent)
+              (finally (ffi/free message) (ffi/free iov))))
+          (let [arr (byte-array n)
+                buf (ffi/alloc n)]
+            (try
+              (gather-copy! srcs offset length arr n)
+              (ffi/write-array buf :byte arr 0 0 n)
+              ;; One send, not send-fully!: GatheringByteChannel may make
+              ;; partial progress. This is also the portable/direct-buffer path.
+              (let [sent (channel-io ch
+                           (io-call ch
+                                    #(native/c-send fd buf n native/msg-nosignal)
+                                    fd :write))]
+                (when-not (pos? sent)
+                  (throw (java.net.SocketException. "Broken pipe")))
+                (gather-advance! srcs offset length sent)
+                sent)
+              (finally (ffi/free buf)))))))))
 
 (defn- channel-write!
   ([ch src]

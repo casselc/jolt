@@ -17,7 +17,8 @@
 (ns jolt.socket.native
   "fd-level sockets for macOS, Linux and Windows.
 
-  Raw calls: c-socket c-bind c-listen c-accept c-connect c-recv c-send
+  Raw calls: c-socket c-bind c-listen c-accept c-connect c-recv c-send,
+  and c-sendmsg-nonblocking on Linux
   c-shutdown c-close c-setsockopt c-getsockopt c-getsockname c-getpeername
   c-poll. Each answers [result error]; the error is only meaningful when result
   is negative. On Windows c-close is closesocket and c-poll is WSAPoll.
@@ -292,6 +293,24 @@
     (ffi/defcfn c-gai-strerror "gai_strerror" [:int] :pointer)
     (ffi/defcfn c-getifaddrs  "getifaddrs"  [:pointer] :int)
     (ffi/defcfn c-freeifaddrs "freeifaddrs" [:pointer] :void)))
+
+;; A managed byte-array loan cannot cross a collect-safe (:blocking) foreign
+;; call: Chez deactivates the Scheme thread while C runs, but the loan pins an
+;; object owned by that runtime. Socket descriptors are O_NONBLOCK, so Linux's
+;; gathering path has a deliberately distinct binding for ONE sendmsg attempt.
+;; Its caller releases every loan before it waits for readiness and reacquires
+;; fresh pointers before retrying. Do not substitute c-send here: that binding
+;; stays :blocking because it is also part of the raw, generally usable API.
+(if (= os :linux)
+  (ffi/defcfn c-sendmsg-nonblocking "sendmsg" [:int :pointer :int] :ssize_t
+    {:capture-native-error true})
+  (defn c-sendmsg-nonblocking [_fd _message _flags]
+    (throw (UnsupportedOperationException.
+            "sendmsg gathering writes are currently implemented only on Linux"))))
+
+(def sendmsg-gather-supported?
+  "Whether c-sendmsg-nonblocking is available with the Linux msghdr ABI."
+  (= os :linux))
 
 ;; -- errors ---------------------------------------------------------------------
 
