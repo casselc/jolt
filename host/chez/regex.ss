@@ -24,6 +24,14 @@
 ;; quadratic in the DFA size and unbounded in work, which made a large
 ;; alternation take seconds (or never finish) on its first match. See the file.
 (load "host/chez/regex-dfa.ss")
+;; …and java.util.regex's line anchors as O(1) zero-width primitives: expressed as
+;; the look-around SREs they are equivalent to, `^`/`$`/`\Z` paid the general
+;; look-around machinery at every candidate position. See the file (#1062).
+(load "host/chez/java/regex-anchors.ss")
+;; …and its SRE compiler, which compiles those primitives and bounds the vendored
+;; look-behind: that look-behind rescans from the chunk start, which made any
+;; pattern containing one quadratic. See the file (#1062).
+(load "host/chez/java/regex-anchor-sre.scm")
 
 
 ;; A jolt regex value: the source string (for printing / str) + the LAZILY
@@ -42,10 +50,32 @@
 ;; this matches the JVM's submatch semantics; irregex's DFA is POSIX leftmost-longest
 ;; and, worse, leaks a non-participating alternation group's capture (e.g.
 ;; #"(?:([0-9])|([0-9])r([0-9]+))" on "2r11" left group 1 = "2"), which broke
-;; tools.reader's number reader. Non-capturing patterns keep the fast DFA — with no
-;; groups to read, its whole-match result is all a caller sees. Which engine a
-;; pattern needs is read off its SRE (sre-count-submatches below), so each
-;; pattern builds exactly one engine, at first use.
+;; tools.reader's number reader.
+;;
+;; A NON-capturing pattern used to keep the DFA unconditionally, and that was
+;; wrong twice over (#1062). Leftmost-longest is visible without any groups — the
+;; JVM answers "a" for (re-find #"a|ab" "ab") and the DFA answered "ab" — and the
+;; DFA is not the fast engine for most patterns either: its transition lookup
+;; walks a list of char sets per character, so a literal or a class repetition
+;; measured 3-8x the backtracking matcher on the same input (#"zzz" 17 ms vs
+;; 2.8 ms over 5k lines, #"[0-9]+" 30 ms vs 3.8 ms).
+;;
+;; What the DFA IS for is the one shape backtracking is bad at: an unbounded
+;; repetition with more pattern after it, where a failed match retries that
+;; repetition from every start position. #".*z" over a line with no z is quadratic
+;; — 268 ms against the DFA's 16 ms, and babashka, itself a backtracking engine,
+;; takes 234 ms. So the DFA is kept for exactly those patterns and the
+;; backtracking matcher takes the rest, which is both faster and the JVM's own
+;; answer. sre-linear-backtrack? below is the test, and it is a WHITELIST: a shape
+;; it does not model keeps the DFA.
+;;
+;; Even there the DFA only answers WHERE the first match starts, which both
+;; semantics agree on; the backtracking matcher irx-finish! attaches runs from
+;; that start and decides where the match ends (jolt-6gkc). Keeping the DFA's own
+;; end made #"[ab]|c*.+" answer "bb" on "bb" where the JVM answers "b".
+;;
+;; Which engine a pattern needs is read off its SRE, so each pattern builds
+;; exactly one engine, at first use.
 
 ;; Compile a Java/Clojure pattern string → a regex-t. The pattern is parsed into an
 ;; irregex SRE via regex-translate.ss's java-pattern->sre, which handles the full
@@ -63,17 +93,142 @@
                          (and (< i (vector-length x))
                               (or (walk (vector-ref x i)) (lp (+ i 1))))))
           (else #f))))
+
+;; Can the backtracking matcher run this SRE in linear time per start position?
+;;
+;; It cannot when an UNBOUNDED repetition has consuming pattern after it: the
+;; repetition takes everything, the tail fails, and it gives a unit back and
+;; retries, once per start position. That is the #".*z" shape, and it is the only
+;; shape jolt keeps irregex's DFA for (see the engine note above). Two sources of
+;; it: a repetition followed by something that can consume, and a repetition
+;; nested inside another (#"(?:a+)+"), whose retries multiply.
+;;
+;; A WHITELIST, deliberately: an SRE shape not modelled here answers #f and keeps
+;; the DFA, so a new translator output can only cost speed, never correctness.
+;;
+;; A trailing ASSERTION does not count as pattern after the repetition. It can
+;; still fail and make the repetition give units back, so #"\s+$" is not strictly
+;; linear — but no pattern containing an assertion can have a DFA in the first
+;; place (irregex's sre->nfa answers #f for `bos`, `eol`, a look-around and jolt's
+;; own anchor primitives alike), so refusing those here would change nothing
+;; except to make irregex build the NFA twice before giving up.
+(define (sre-zero-width? x)
+  (cond ((symbol? x)
+         (and (memq x '(epsilon bos eos bol eol bow eow nwb commit
+                        %java-bol %java-eol %java-final-eol
+                        %java-bol-unix %java-final-eol-unix))
+              #t))
+        ((pair? x)
+         (case (car x)
+           ((look-ahead neg-look-ahead look-behind neg-look-behind) #t)
+           ((seq : submatch $ => submatch-named atomic w/case w/nocase)
+            (let lp ((xs (cdr x)))
+              (or (null? xs) (and (sre-zero-width? (car xs)) (lp (cdr xs))))))
+           ((or) (let lp ((xs (cdr x)))
+                   (or (null? xs) (and (sre-zero-width? (car xs)) (lp (cdr xs))))))
+           (else #f)))
+        (else #f)))
+
+(define (sre-unbounded-rep? x)
+  (and (pair? x)
+       (or (and (memq (car x) '(* + *? +? >= >=? word+)) #t)
+           (and (memq (car x) '(** **?)) (not (number? (caddr x)))))))
+
+(define (sre-has-unbounded-rep? x)
+  (or (sre-unbounded-rep? x)
+      (and (pair? x)
+           (let lp ((xs (cdr x)))
+             (and (pair? xs) (or (sre-has-unbounded-rep? (car xs)) (lp (cdr xs))))))))
+
+(define (sre-linear-backtrack? sre)
+  (let walk ((x sre))
+    (cond
+      ((char? x) #t)
+      ((string? x) #t)
+      ((symbol? x) #t)                       ; a named class or an assertion
+      ((not (pair? x)) #f)
+      ((string? (car x)) #t)                 ; ("abc"), an enumerated char set
+      (else
+       (case (car x)
+         ((~ & - /) #t)                      ; a char set: one unit, no retry
+         ((seq : submatch $ => submatch-named atomic w/case w/nocase)
+          ;; every element safe, and nothing that can consume after a repetition
+          (let lp ((xs (if (memq (car x) '(=> submatch-named)) (cddr x) (cdr x))))
+            (cond ((null? xs) #t)
+                  ((not (walk (car xs))) #f)
+                  ((and (sre-has-unbounded-rep? (car xs))
+                        (let tail ((ys (cdr xs)))
+                          (and (pair? ys)
+                               (or (not (sre-zero-width? (car ys))) (tail (cdr ys))))))
+                   #f)
+                  (else (lp (cdr xs))))))
+         ((or) (let lp ((xs (cdr x)))
+                 (or (null? xs) (and (walk (car xs)) (lp (cdr xs))))))
+         ((? ??) (let ((body (sre-sequence (cdr x))))
+                   (and (walk body) (not (sre-has-unbounded-rep? body)))))
+         ((* + *? +? word+)
+          ;; a repetition whose body repeats is the #"(?:a+)+" blowup
+          (let ((body (sre-sequence (cdr x))))
+            (and (walk body) (not (sre-has-unbounded-rep? body)))))
+         ((** **?)
+          (let ((body (sre-sequence (cdddr x))))
+            (and (number? (cadr x)) (number? (caddr x))
+                 (walk body) (not (sre-has-unbounded-rep? body)))))
+         ((=) (let ((body (sre-sequence (cddr x))))
+                (and (number? (cadr x)) (walk body)
+                     (not (sre-has-unbounded-rep? body)))))
+         (else #f))))))
+
 (define regex-cache (make-hashtable string-hash string=?))
 (define regex-cache-mutex (make-mutex 'regex-cache))
 
 ;; A pattern the engine will not compile is a PatternSyntaxException, the same
 ;; catchable thing the JVM throws — not the raw internal error, which surfaced as
 ;; an unnamed condition no (catch PatternSyntaxException …) could see.
+;; The exact string java.util.regex.PatternSyntaxException.getMessage() builds:
+;; the description, " near index N" ONLY when N >= 0, a newline, the whole pattern,
+;; and — when N lands inside the pattern — another newline and a caret under that
+;; column. The caret padding is one character per column before N: a space, or a
+;; tab where the pattern has a tab (PatternSyntaxException.java). N is an index
+;; into the pattern's CODE POINTS (Pattern parses those), but getMessage measures
+;; and pads it against the Java String's UTF-16 units, so a supplementary
+;; character before N is two columns of padding and counts two toward the
+;; "inside the pattern" test — a JDK quirk, reproduced.
+(define (pattern-syntax-message desc idx source)
+  (define (units c) (if (> (char->integer c) #xFFFF) 2 1))
+  (define utf16-length
+    (let loop ((k 0) (u 0))
+      (if (>= k (string-length source)) u (loop (+ k 1) (+ u (units (string-ref source k)))))))
+  (string-append
+   desc
+   (if (and (integer? idx) (>= idx 0))
+       (string-append " near index " (number->string idx))
+       "")
+   "\n" source
+   (if (and (integer? idx) (>= idx 0) (< idx utf16-length))
+       (string-append
+        "\n"
+        (let loop ((k 0) (u 0) (pad ""))
+          (if (or (>= u idx) (>= k (string-length source)))
+              pad
+              (let ((c (string-ref source k)))
+                (loop (+ k 1) (+ u (units c))
+                      (string-append pad (if (char=? c #\tab) "\t" " ")
+                                     (if (and (= (units c) 2) (< (+ u 1) idx)) " " ""))))))
+        "^")
+       "")))
+
 (define (regex-syntax-error source e)
-  (jolt-throw
-   (jolt-host-throwable "java.util.regex.PatternSyntaxException"
-     (string-append (guard (e2 (#t "Unsupported pattern")) (condition-message-of e))
-                    " near index 0\n" source))))
+  (let ((desc (if (java-pattern-error? e)
+                  (java-pattern-error-desc e)
+                  (guard (e2 (#t "Unsupported pattern")) (condition-message-of e))))
+        (idx (if (java-pattern-error? e) (java-pattern-error-index e) 0)))
+    (jolt-throw
+     (jolt-host-throwable/detail "java.util.regex.PatternSyntaxException"
+       (if (java-pattern-error? e)
+           (pattern-syntax-message desc idx source)
+           (string-append desc " near index 0\n" source))
+       (vector desc idx source)))))
 
 (define (condition-message-of e)
   (if (and (condition? e) (message-condition? e)) (condition-message e) "Unsupported pattern"))
@@ -91,23 +246,54 @@
                          (if (< i (vector-length x)) (lp (+ i 1) (walk (vector-ref x i) n)) n)))
           (else n))))
 
-;; Two cache stages per source, both under the mutex (dynamic-wind, not a bare
-;; release: a pattern that fails used to leave the mutex held, blocking every
-;; later compile). 'parsed holds the validated SRE; 'irx the built engine.
+;; Two cache stages per source. 'parsed holds the validated SRE; 'irx the built
+;; engine. The HIT is read without the mutex and only a miss takes it, then
+;; re-reads under it: every (jolt-regex "src") — which is what a #"…" literal
+;; evaluates each time it is reached — comes through here, and with the lookup
+;; inside the lock eight threads matching literals ran 24x slower per thread
+;; than one. A string-keyed hashtable read racing a locked writer answers stale
+;; or not-found, never a torn entry (the class-graph caches read the same way),
+;; and a not-found just takes the locked path. The writer holds the mutex under
+;; dynamic-wind, not a bare release: a pattern that fails used to leave it held,
+;; blocking every later compile.
 (define (regex-parsed-entry source)
-  (jolt-lock! regex-cache-mutex)
-  (dynamic-wind
-    (lambda () #f)
-    (lambda ()
-      (or (hashtable-ref regex-cache source #f)
-          (let ((entry (guard (e (#t (regex-syntax-error source e)))
-                         (let-values (((sre opts) (java-pattern->sre source)))
-                           (vector 'parsed sre opts
-                                   (or (sre-has-backref? sre)
-                                       (> (sre-count-submatches sre) 0)))))))
-            (hashtable-set! regex-cache source entry)
-            entry)))
-    (lambda () (jolt-unlock! regex-cache-mutex))))
+  (or (hashtable-ref regex-cache source #f)
+      (begin
+        (jolt-lock! regex-cache-mutex)
+        (dynamic-wind
+          (lambda () #f)
+          (lambda ()
+            (or (hashtable-ref regex-cache source #f)
+                (let ((entry (guard (e (#t (regex-syntax-error source e)))
+                               (let-values (((sre opts) (java-pattern->sre source)))
+                                 (vector 'parsed sre opts
+                                         (or (sre-has-backref? sre)
+                                             (> (sre-count-submatches sre) 0)
+                                             (sre-linear-backtrack? sre)))))))
+                  (hashtable-set! regex-cache source entry)
+                  entry)))
+          (lambda () (jolt-unlock! regex-cache-mutex))))))
+
+;; Two adjustments to a freshly built irregex, made before it is cached.
+;;
+;; A DFA-compiled pattern also gets the BACKTRACKING matcher, in the irregex's
+;; otherwise empty nfa slot. The DFA is POSIX leftmost-longest and only finds
+;; where a match starts; regex-dfa.ss's search runs this matcher from there, so
+;; the match ends where java.util.regex's would (jolt-6gkc: #"[ab]|c*.+" on "bb"
+;; is "b", the first alternative, not the DFA's "bb"). Building it is cheap: the
+;; matcher is closures over the SRE, not an automaton.
+;;
+;; And ~consumer? is kept only on a pattern anchored at the start of input.
+;; irregex also sets it on one that ENDS in `.*`, on the reasoning that a match
+;; runs to the end of the input so there is nothing left to find — but #"(?s).*"
+;; finds "" at the end after "c", and (.find m 1) on #"(?s)b.*" over "ab" finds
+;; "b". The scan loops below stop at a consumer, so both came back nil.
+(define (irx-finish! sre irx opts)
+  (when (irregex-dfa irx)
+    (vector-set! irx 3 (irregex-nfa (apply irregex sre 'backtrack opts))))
+  (when (and (flag-set? (irregex-flags irx) ~consumer?) (not (sre-bos? sre)))
+    (vector-set! irx 4 (flag-clear (irregex-flags irx) ~consumer?)))
+  irx)
 
 ;; the built engine for source, compiling once on first demand. A capturing
 ;; pattern gets irregex's BACKTRACKING matcher (see the engine note above); a
@@ -127,9 +313,12 @@
                     (vector-ref entry 1)
                     (let* ((sre (vector-ref entry 1)) (opts (vector-ref entry 2))
                            (irx (guard (e (#t (regex-syntax-error source e)))
-                                  (if (vector-ref entry 3)
-                                      (apply irregex sre 'backtrack opts)
-                                      (apply irregex sre opts)))))
+                                  (irx-finish!
+                                   sre
+                                   (if (vector-ref entry 3)
+                                       (apply irregex sre 'backtrack opts)
+                                       (apply irregex sre opts))
+                                   opts))))
                       (hashtable-set! regex-cache source (vector 'irx irx))
                       irx))))
             (lambda () (jolt-unlock! regex-cache-mutex)))))))
@@ -148,19 +337,48 @@
 (define (jolt-regex? x) (regex-t? x))
 (define (jolt-re-pattern x) (if (regex-t? x) x (jolt-regex x)))
 
+;; Group N's text of match M, or #f for a group that took no part (#1713). A
+;; match over a plain string carries irregex's string chunker, whose chunk is
+;; (str start end) with absolute indices, so the group is one substring of
+;; str: irregex-match-substring reached the same substring through its index
+;; check and the chunker's closures, ~50 ns of a ~95 ns .group against the
+;; JVM's 6. Any other chunker goes through irregex. N is a valid group index.
+;; The slots are read with fixnum arithmetic: irregex's own accessors
+;; (irregex.scm %irregex-match-start-chunk and friends: group n's start chunk,
+;; start index, end chunk and end index at 3+4n .. 6+4n) and its
+;; irregex-match-num-submatches use generic + * quotient, which cost more than
+;; the substring.
+(define (irx-group-substring m n)
+  (if (eq? (vector-ref m 1) irregex-basic-string-chunker)   ; irregex-match-chunker
+      (let* ((b (fx+ 3 (fx* n 4))) (sc (vector-ref m b)))
+        (and sc
+             (substring (car sc) (vector-ref m (fx+ b 1)) (vector-ref m (fx+ b 3)))))
+      (irregex-match-substring m n)))
+;; irregex-match-num-submatches, in fixnums
+(define (irx-num-submatches m) (fx- (fxquotient (fx- (vector-length m) 3) 4) 2))
 ;; An irregex match -> the Clojure result: whole string (no groups) or the
 ;; [whole g1 ... gn] vector (nil for a non-participating group).
+;; The groups vector is built straight into its slot vector: it used to go
+;; through a list and apply (a cons per group plus the list->vector copy) on
+;; every capturing match.
 (define (irx-result m)
-  (let ((n (irregex-match-num-submatches m)))
-    (if (= n 0)
-        (irregex-match-substring m 0)
-        (let loop ((i n) (acc '()))
-          (if (< i 0)
-              (apply jolt-vector acc)
-              (let ((s (irregex-match-substring m i)))
-                (loop (- i 1) (cons (if s s jolt-nil) acc))))))))
+  (let ((n (irx-num-submatches m)))
+    (if (fx=? n 0)
+        (irx-group-substring m 0)
+        (let ((out (make-vector (fx+ n 1))))
+          (let loop ((i 0))
+            (if (fx>? i n)
+                (make-pvec out)
+                (let ((s (irx-group-substring m i)))
+                  (vector-set! out i (if s s jolt-nil))
+                  (loop (fx+ i 1)))))))))
 
+;; re-matches, re-find and re-seq answer nil for a nil string, as the
+;; clojure.string searches do (nil-punning; the JVM throws
+;; NullPointerException, a :permissive divergence). A nil pattern still throws.
 (define (jolt-re-matches re s)
+  (if (jolt-nil? s) (begin (jolt-re-pattern re) jolt-nil) (jolt-re-matches* re s)))
+(define (jolt-re-matches* re s)
   (let* ((s (rx-charseq->string s))
          (m (irregex-match (regex-t-irx (jolt-re-pattern re)) s)))
     (if m (irx-result m) jolt-nil)))
@@ -176,9 +394,56 @@
 ;; as (s from rend), so bos sits at the search origin and eos at the region end.
 ;; The consumer guard below is what keeps ^ from re-anchoring at a resumed scan
 ;; position instead of the region start.
+;; A matcher OWNS its match machinery: one irregex match vector (allocated at
+;; the first search, reset before each — the way irregex-fold reuses its own)
+;; and one (string start end) source triple, rebuilt only when the region
+;; changes. Each find used to allocate both, plus a chunker cons, before any
+;; matching: ~200 bytes per attempt on the call a tokenizer makes per token.
+;; `last` is that same vector after a hit — .group/.start/.end read the LAST
+;; match, as on the JVM — and #f after a miss, so a stale read is a "No match
+;; found" rather than the previous match. test/chez/regex-matcher-test.ss.
 (define-record-type matcher-t
-  (fields irx str (mutable pos) (mutable last) (mutable rstart) (mutable rend))
-  (nongenerative jolt-matcher-v2))
+  (fields irx str (mutable pos) (mutable last) (mutable rstart) (mutable rend)
+          (mutable matches) (mutable src))
+  (nongenerative jolt-matcher-v3))
+(define (matcher-matches! m)
+  (or (matcher-t-matches m)
+      (let ((mm (irregex-new-matches (matcher-t-irx m))))
+        (matcher-t-matches-set! m mm)
+        mm)))
+;; The source triple (string start end) irregex's string chunker reads, and the
+;; (triple . origin) pair the search starts from, allocated once per matcher
+;; and UPDATED IN PLACE when the region moves — a tokenizer sets the region
+;; before every attempt, and a rebuilt triple per attempt was 64 bytes of the
+;; ~200 this file's header counts. In place is sound because irregex reads the
+;; triple only during a search and no search is in flight when the region is
+;; set (a matcher is one thread's cursor, as on the JVM).
+(define (matcher-src! m)
+  (or (matcher-t-src m)
+      (let* ((src (list (matcher-t-str m) (matcher-t-rstart m) (matcher-t-rend m)))
+             (init (cons src (matcher-t-rstart m))))
+        (matcher-t-src-set! m init)
+        init)))
+(define (matcher-region-set! m a b)
+  (matcher-t-rstart-set! m a)
+  (matcher-t-rend-set! m b)
+  (let ((init (matcher-t-src m)))
+    (when init
+      (let ((src (car init)))
+        (set-car! (cdr src) a)
+        (set-car! (cddr src) b)
+        (set-cdr! init a)))))
+;; The matcher's own search: irx-search-from's body over the matcher's reused
+;; vector and triple. Answers the match vector (the matcher's own) or #f.
+(define (matcher-search! m i)
+  (let ((irx (matcher-t-irx m)) (origin (matcher-t-rstart m)))
+    (and (or (= i origin) (not (flag-set? (irregex-flags irx) ~consumer?)))
+         (let* ((init (matcher-src! m))
+                (matches (matcher-matches! m)))
+           (irregex-reset-matches! matches)
+           (irregex-match-chunker-set! matches irregex-basic-string-chunker)
+           (irregex-search/matches irx irregex-basic-string-chunker
+                                   init (car init) i matches)))))
 ;; EVERY regex entry point takes a CharSequence on the JVM, not just a String, and
 ;; a library matching over a WINDOW of a larger string passes its own
 ;; implementation rather than copying — instaparse's Segment is a deftype with
@@ -200,7 +465,7 @@
         (else (jolt-need-str s))))
 (define (jolt-re-matcher re s)
   (let ((s (rx-charseq->string s)))
-    (make-matcher-t (regex-t-irx (jolt-re-pattern re)) s 0 #f 0 (string-length s))))
+    (make-matcher-t (regex-t-irx (jolt-re-pattern re)) s 0 #f 0 (string-length s) #f #f)))
 (define (jolt-matcher? x) (matcher-t? x))
 
 ;; java.util.regex.Pattern.flags(). jolt compiles a pattern from its source alone,
@@ -226,20 +491,21 @@
                   ((#\s) (loop (fx+ i 1) (fxlogor acc 32)))   ; DOTALL
                   ((#\u) (loop (fx+ i 1) (fxlogor acc 64)))   ; UNICODE_CASE
                   ((#\d) (loop (fx+ i 1) (fxlogor acc 1)))    ; UNIX_LINES
+                  ((#\U) (loop (fx+ i 1) (fxlogor acc 256)))  ; UNICODE_CHARACTER_CLASS
                   (else 0))))))))                ; (?:, (?=, a flag we don't model
 
 ;; re-find: stateless over (re s), or stateful over a matcher (advance + remember).
 (define jolt-re-find
   (case-lambda
     ((re s)
-     (let ((m (irregex-search (regex-t-irx (jolt-re-pattern re)) (rx-charseq->string s))))
-       (if m (irx-result m) jolt-nil)))
+     (if (jolt-nil? s)
+         (begin (jolt-re-pattern re) jolt-nil)
+         (let ((m (irregex-search (regex-t-irx (jolt-re-pattern re)) (rx-charseq->string s))))
+           (if m (irx-result m) jolt-nil))))
     ((m)
-     (let* ((str (matcher-t-str m))
-            (end (matcher-t-rend m))
+     (let* ((end (matcher-t-rend m))
             (start (matcher-t-pos m))
-            (mm (and (<= start end)
-                     (irx-search-from (matcher-t-irx m) str start (matcher-t-rstart m) end))))
+            (mm (and (<= start end) (matcher-search! m start))))
        (if mm
            (let ((ms (irregex-match-start-index mm 0))
                  (e (irregex-match-end-index mm 0)))
@@ -272,13 +538,62 @@
 ;; could not select — the same shape of bug as a raw host condition escaping.
 (define (jolt-matcher-no-match)
   (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException" "No match found")))
-(define (jolt-matcher-group m . n)
+;; .group with a group number in range is the common call (tools.reader reads
+;; every number literal through eight of them): no rest list, and no index
+;; check beyond the bounds test itself. Anything else (a name, an index out of
+;; range, no match yet) takes the general path and its JVM-worded errors.
+(define jolt-matcher-group
+  (case-lambda
+    ((m) (jolt-matcher-group-n m 0))
+    ((m n) (jolt-matcher-group-n m n))
+    ((m . n) (apply jolt-matcher-group-slow m n))))
+(define (jolt-matcher-group-n m n)
+  (let ((last (matcher-t-last m)))
+    (if (and last (fixnum? n) (fx>=? n 0) (fx<=? n (irx-num-submatches last)))
+        (let ((s (irx-group-substring last n))) (if s s jolt-nil))
+        (jolt-matcher-group-slow m n))))
+(define (jolt-matcher-group-slow m . n)
   (let ((last (matcher-t-last m)))
     (if last
-        (let ((s (irregex-match-substring last (if (pair? n) (->idx (car n)) 0))))
+        (let* ((arg (if (pair? n) (car n) 0))
+               (s (irx-group-substring last (matcher-group-ref last arg))))
           (if s s jolt-nil))
         (jolt-matcher-no-match))))
 (define (jolt-matcher-group-count m) (irregex-num-submatches (matcher-t-irx m)))
+;; The submatch index a Matcher group argument names: a String is a group NAME
+;; (name-only, as on the JVM: an unknown one is IllegalArgumentException even
+;; when it looks like a number, and nil is the NPE Objects.requireNonNull
+;; raises), anything else a group number. group/start/end all read through here.
+(define (matcher-group-ref mm arg)
+  (cond
+    ((string? arg)
+     (let ((p (assq (string->symbol arg) (irregex-match-names mm))))
+       (if p
+           (cdr p)
+           (jolt-throw (jolt-host-throwable
+                        "java.lang.IllegalArgumentException"
+                        (string-append "No group with name <" arg ">"))))))
+    ((jolt-nil? arg) (jolt-throw (jolt-host-throwable "java.lang.NullPointerException" "Group name")))
+    (else (matcher-group-index mm arg))))
+;; A group number as the index irregex takes, or the JVM's IndexOutOfBounds
+;; ("No group N") when it is negative or past the match's group count. Every
+;; numbered-group read on a Matcher (group/start/end) goes through here.
+(define (matcher-group-index mm n)
+  (let ((i (->idx n)))
+    (if (and (fixnum? i) (fx>=? i 0) (fx<=? i (irregex-match-num-submatches mm)))
+        i
+        (jolt-throw (jolt-host-throwable
+                     "java.lang.IndexOutOfBoundsException"
+                     (string-append "No group " (jolt-str-render-one i)))))))
+;; .start(g)/.end(g) of the last match: -1 for a group that took no part in it,
+;; as the JVM answers (irregex says #f).
+(define (jolt-matcher-bound m n end?)
+  (let ((mm (matcher-t-last m)))
+    (if mm
+        (let* ((i (matcher-group-ref mm n))
+               (b (if end? (irregex-match-end-index mm i) (irregex-match-start-index mm i))))
+          (if b b -1))
+        (jolt-matcher-no-match))))
 ;; .lookingAt: anchored at the region START, matching a PREFIX — the middle ground
 ;; between .matches (the whole region) and .find (anywhere). It does NOT resume
 ;; from the find cursor: on the JVM both .matches and .lookingAt anchor at the
@@ -297,7 +612,7 @@
   #t)
 (define (jolt-matcher-looking-at m)
   (let* ((origin (matcher-t-rstart m))
-         (mm (irregex-search (matcher-t-irx m) (matcher-t-str m) origin (matcher-t-rend m))))
+         (mm (matcher-search! m origin)))
     (if (and mm (= (irregex-match-start-index mm 0) origin))
         (matcher-note-match! m mm)
         (begin (matcher-t-last-set! m #f) #f))))
@@ -308,8 +623,7 @@
 ;; in terms of on the JVM, and it returns the matcher so .reset chains.
 (define (matcher-reset! m)
   (matcher-t-last-set! m #f)
-  (matcher-t-rstart-set! m 0)
-  (matcher-t-rend-set! m (string-length (matcher-t-str m)))
+  (matcher-region-set! m 0 (string-length (matcher-t-str m)))
   (matcher-t-pos-set! m 0)
   m)
 ;; .find(int from): RESET the matcher — region included, which is why the bounds
@@ -335,8 +649,7 @@
     (when (or (< b 0) (> b n)) (oob "end"))
     (when (> a b) (oob "start > end"))
     (matcher-reset! m)
-    (matcher-t-rstart-set! m a)
-    (matcher-t-rend-set! m b)
+    (matcher-region-set! m a b)
     (matcher-t-pos-set! m a)
     m))
 
@@ -381,6 +694,8 @@
 ;; one on a zero-width match). nil when there are no matches (Clojure: seq-able as
 ;; nil, so (if-let [m (re-seq ...)] ...) works).
 (define (jolt-re-seq re s)
+  (if (jolt-nil? s) (begin (jolt-re-pattern re) jolt-nil) (jolt-re-seq* re s)))
+(define (jolt-re-seq* re s)
   (let* ((s (rx-charseq->string s))
          (irx (regex-t-irx (jolt-re-pattern re)))
          (len (string-length s)))
@@ -405,3 +720,250 @@
 ;; asserts a fresh pattern answers false and a matched one true.
 (def-var! "jolt.host" "regex-compiled?"
   (lambda (x) (if (and (regex-t? x) (regex-t-irx-cell x)) #t #f)))
+
+;; ---- splitting ----------------------------------------------------------------
+;; The two halves clojure.string/split and String.split share, here rather than
+;; in java/natives-str.ss because the Gambit boot's string surface (rt-core.ss)
+;; splits on a regex too and that file is not shared.
+
+;; The exact text a pattern matches, when it matches exactly one string — or #f
+;; when the pattern has any regex structure at all.
+;;
+;; A great many regex splits are not really regex splits: #"\n" is the single
+;; commonest separator in line-oriented code, and it costs a full irregex search
+;; per line to find a character. Splitting 20k lines on #"\n" measured ~10x
+;; babashka (1086 ms vs 106 ms). Recognising the literal lets the same call take
+;; the non-allocating str-index-of scan the literal-separator arm already uses.
+;;
+;; This is Java regex SOURCE, so a backslash escape is either a control letter or
+;; a quoted punctuation character. Anything that can match more than one string —
+;; a metacharacter, a quantifier, a class, a group, an anchor, a predefined class
+;; like \d, an inline flag like (?i) — declines and keeps the engine. Declining
+;; is always safe; only accepting wrongly would be a bug.
+(define (regex-literal-text src)
+  (let ((n (string-length src)))
+    (and (fx>? n 0)
+         (let ((out (open-output-string)))
+           (let loop ((i 0))
+             (if (fx>=? i n)
+                 (get-output-string out)
+                 (let ((c (string-ref src i)))
+                   (cond
+                     ((memv c '(#\. #\* #\+ #\? #\[ #\] #\( #\) #\{ #\} #\| #\^ #\$)) #f)
+                     ((char=? c #\\)
+                      (and (fx<? (fx+ i 1) n)
+                           (let ((e (string-ref src (fx+ i 1))))
+                             (cond
+                               ((char=? e #\n) (write-char #\newline out) (loop (fx+ i 2)))
+                               ((char=? e #\r) (write-char #\return out) (loop (fx+ i 2)))
+                               ((char=? e #\t) (write-char #\tab out) (loop (fx+ i 2)))
+                               ((char=? e #\f) (write-char #\page out) (loop (fx+ i 2)))
+                               ;; a quoted punctuation character stands for itself;
+                               ;; a quoted LETTER or DIGIT is a class or a back
+                               ;; reference (\d \w \s \b \Q \p \1), never a literal
+                               ((and (char>? e #\space) (char<=? e #\~)
+                                     (not (char-alphabetic? e)) (not (char-numeric? e)))
+                                (write-char e out) (loop (fx+ i 2)))
+                               (else #f)))))
+                     (else (write-char c out) (loop (fx+ i 1)))))))))))
+
+;; (re-split irx s limit) -> parts, splitting at each match. Keeps interior AND
+;; trailing empty strings (the clojure.string wrapper drops trailing for limit 0);
+;; a positive limit yields at most `limit` parts (the rest kept unsplit).
+;; The clojure.string.clj split wrapper
+;; layers the trailing-empty trim on top.
+(define (re-split irx s limit)
+  (let* ((s (jolt-need-str s))
+         (len (string-length s)))
+    ;; nout counts out — (length out) per part made a limited split O(parts^2)
+    (let loop ((start 0) (last 0) (out '()) (nout 0))
+      (if (and limit (fx>=? nout (fx- limit 1)))
+          (reverse (cons (substring s last len) out))
+          (let ((m (and (fx<=? start len) (irx-search-from irx s start))))
+            (if (not m)
+                (reverse (cons (substring s last len) out))
+                (let ((ms (irregex-match-start-index m 0))
+                      (me (irregex-match-end-index m 0)))
+                  (if (fx=? me ms)                 ; zero-width: emit single-char segment
+                      (if (fx>=? start len)
+                          (reverse (cons (substring s last len) out))
+                          ;; Emit the segment from last to this match point, skip
+                          ;; leading empty (JVM semantics for zero-width splits).
+                          ;; Resume at me+1, not start+1 — start+1 can still sit at
+                          ;; or before ms and re-find this same match (#940).
+                          (let ((seg (substring s last ms)))
+                            (if (and (string=? seg "") (null? out))
+                                (loop (fx+ me 1) me out nout)
+                                (loop (fx+ me 1) me (cons seg out) (fx+ nout 1)))))
+                      (loop me me (cons (substring s last ms) out) (fx+ nout 1))))))))))
+
+;; ---- replacing --------------------------------------------------------------
+;; The same split of labor for clojure.string/replace and replace-first: here
+;; so rt-core.ss's Gambit string surface replaces on a regex with the code
+;; natives-str.ss uses.
+(define (string-has-char? s c)
+  (let loop ((i 0))
+    (cond ((fx=? i (string-length s)) #f)
+          ((char=? (string-ref s i) c) #t)
+          (else (loop (fx+ i 1))))))
+
+;; Group N's replacement text: empty when the group did not participate, and the
+;; JVM's IndexOutOfBoundsException ("No group N") when N exceeds the count.
+(define (group-text m ref)
+  (if (fx>? ref (irregex-match-num-submatches m))
+      (jolt-throw (jolt-host-throwable
+                   "java.lang.IndexOutOfBoundsException"
+                   (string-append "No group " (number->string ref))))
+      (let ((g (irregex-match-substring m ref)))
+        (if g g ""))))
+
+;; A ${name} reference: `i` is the index of the `{`. Returns (next-index . text).
+;; The braced form names a group (never a number): a missing `}`, an empty or
+;; digit-leading name, and a name no group carries are each the JVM's error.
+(define (parse-braced-ref repl m i)
+  (let ((len (string-length repl)))
+    (define (bad msg)
+      (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException" msg)))
+    (let close ((k (fx+ i 1)))
+      (if (fx>=? k len)
+          (bad "named capturing group is missing trailing '}'")
+          (if (char=? (string-ref repl k) #\})
+              (let ((name (substring repl (fx+ i 1) k)))
+                (cond
+                  ((fx=? (string-length name) 0)
+                   (bad "named capturing group has 0 length name"))
+                  ((char<=? #\0 (string-ref name 0) #\9)
+                   (bad (string-append "capturing group name {" name
+                                       "} starts with digit character")))
+                  (else
+                   (let ((sym (string->symbol name)))
+                     (if (assq sym (irregex-match-names m))
+                         (let ((g (irregex-match-substring m sym)))
+                           (cons (fx+ k 1) (if g g "")))
+                         (bad (string-append "No group with name {" name "}")))))))
+              (close (fx+ k 1)))))))
+
+;; The group number of a $N reference starting at index i (a digit): a greedy run
+;; of digits clipped to the longest prefix that is a valid group (JVM
+;; appendReplacement), so "$12" with one group is group 1 then a literal "2".
+;; Returns (next-index . text).
+(define (parse-group-ref repl m i)
+  (let ((len (string-length repl))
+        (ngroups (irregex-match-num-submatches m)))
+    (define (digit? c) (char<=? #\0 c #\9))
+    (define (dv c) (fx- (char->integer c) 48))
+    (let consume ((j (fx+ i 1)) (ref (dv (string-ref repl i))))
+      (if (and (fx<? j len)
+               (digit? (string-ref repl j))
+               (fx<=? (+ (* ref 10) (dv (string-ref repl j))) ngroups))
+          (consume (fx+ j 1) (+ (* ref 10) (dv (string-ref repl j))))
+          (cons j (group-text m ref))))))
+
+;; Matcher.appendReplacement syntax: $N inserts group N's text and ${name} the
+;; text of the named group, while a backslash escapes the next character, so \\
+;; inserts one backslash and \$ a literal dollar. A dangling backslash, a `$`
+;; that does not start a group reference, and a group index past the count are
+;; errors, matching the JVM. Unlike $N, ${...} is a name reference and never a
+;; number, so ${1} is the same error as ${y} when no group is named "1".
+(define (expand-dollar repl m)
+  (let ((len (string-length repl)))
+    (let loop ((i 0) (acc '()))
+      (if (fx>=? i len)
+          (apply string-append (reverse acc))
+          (let ((c (string-ref repl i)))
+            (cond
+              ((char=? c #\\)
+               (if (fx>=? (fx+ i 1) len)
+                   (jolt-throw (jolt-host-throwable
+                                "java.lang.IllegalArgumentException"
+                                "character to be escaped is missing"))
+                   (loop (fx+ i 2)
+                         (cons (string (string-ref repl (fx+ i 1))) acc))))
+              ((and (char=? c #\$) (fx>=? (fx+ i 1) len))
+               (jolt-throw (jolt-host-throwable
+                            "java.lang.IllegalArgumentException"
+                            "Illegal group reference: group index is missing")))
+              ((and (char=? c #\$)
+                    (char<=? #\0 (string-ref repl (fx+ i 1)) #\9))
+               (let ((r (parse-group-ref repl m (fx+ i 1))))
+                 (loop (car r) (cons (cdr r) acc))))
+              ((and (char=? c #\$) (char=? (string-ref repl (fx+ i 1)) #\{))
+               (let ((r (parse-braced-ref repl m (fx+ i 1))))
+                 (loop (car r) (cons (cdr r) acc))))
+              ((char=? c #\$)
+               (jolt-throw (jolt-host-throwable
+                            "java.lang.IllegalArgumentException"
+                            "Illegal group reference")))
+              (else (loop (fx+ i 1) (cons (string c) acc)))))))))
+
+
+;; One match's replacement text. A string gets $N expansion; a fn (jolt closure)
+;; is called with the match result (whole string, or [whole g1 ...] when grouped)
+;; and its result stringified.
+(define (replacement-text replacement m)
+  (cond
+    ((string? replacement) (expand-dollar replacement m))
+    ((procedure? replacement) (jolt-str-render-one (jolt-invoke replacement (irx-result m))))
+    (else (jolt-str-render-one replacement))))
+
+;; regex replace, first or all matches.
+(define (re-replace irx s replacement all?)
+  (let ((len (string-length s)))
+    (let loop ((start 0) (last 0) (acc '()))
+      (let ((m (and (fx<=? start len) (irx-search-from irx s start))))
+        (if (not m)
+            (apply string-append (reverse (cons (substring s last len) acc)))
+            (let ((ms (irregex-match-start-index m 0))
+                  (me (irregex-match-end-index m 0)))
+              (let ((acc2 (cons (replacement-text replacement m)
+                                (cons (substring s last ms) acc))))
+                ;; advance to the match end, or one past a zero-width match —
+                ;; which is emitted like any other, then stepped over. The same
+                ;; rule re-seq and the matcher's .find use.
+                (if all?
+                    (loop (if (fx=? me ms) (fx+ me 1) me) me acc2)
+                    (apply string-append (reverse (cons (substring s me len) acc2)))))))))))
+
+;; Matcher.replaceAll / .replaceFirst: substitute every match in the region (or
+;; just the first), expanding $N in the replacement, then leave the matcher
+;; reset with no match — the JVM's post-state. The region confines where matches
+;; are sought; the whole input is returned with the region's replacements.
+(define (jolt-matcher-replace m replacement all?)
+  (let* ((s (matcher-t-str m))
+         (irx (matcher-t-irx m))
+         (len (string-length s))
+         (a (matcher-t-rstart m))
+         (b (matcher-t-rend m)))
+    (let loop ((pos a) (last a) (acc '()))
+      (let ((mm (and (fx<=? pos b) (irx-search-from irx s pos a b))))
+        (if (not mm)
+            (begin
+              (matcher-reset! m)
+              (apply string-append (reverse (cons (substring s last len) acc))))
+            (let ((ms (irregex-match-start-index mm 0))
+                  (me (irregex-match-end-index mm 0)))
+              (let ((acc2 (cons (expand-dollar replacement mm)
+                                (cons (substring s last ms) acc))))
+                ;; same zero-width advance rule as re-replace/re-seq/.find
+                (if all?
+                    (loop (if (fx=? me ms) (fx+ me 1) me) me acc2)
+                    (begin
+                      (matcher-reset! m)
+                      (apply string-append (reverse (cons (substring s me len) acc2))))))))))))
+
+;; A regex that is really a literal, replaced by a string that is really a
+;; literal, is a plain search-and-replace — the same recognition split uses.
+;; (str/replace s #"abc" "xyz") ran the engine over every position and measured
+;; ~10x babashka (1661 ms vs 174 ms) where THIS function's own literal arm did
+;; the identical work in 171 ms.
+;;
+;; Answers the literal text to search for, or #f to keep the engine. It declines
+;; whenever the replacement could mean more than itself: a $-group reference or
+;; a backslash escape, both of which the engine path expands, or a FUNCTION,
+;; which has to be called with each match. Declining is always safe.
+(define (literal-replace-text pat repl)
+  (and (jolt-regex? pat)
+       (string? repl)
+       (not (string-has-char? repl #\$))
+       (not (string-has-char? repl #\\))
+       (regex-literal-text (regex-t-source pat))))

@@ -28,19 +28,34 @@
   (or (pvec? x) (pmap? x) (pset? x) (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)))
 (define (jolt-number? x) (number? x))
 (define (jolt-string? x) (string? x))
-(define (jolt-char-pred? x) (char? x))
+(define (jolt-char-pred? x) (or (char? x) (jsurr? x)))   ; a surrogate unit is a Character too
 ;; JVM-parity number-type predicates over the Chez numeric tower. integer? is the
 ;; INTEGER TYPE (exact integer = Long/BigInt), NOT integer-VALUED: (integer? 3.0)
 ;; is false on the JVM (3.0 is a Double). float? = flonum (double). ratio? = exact
 ;; non-integer (= JVM Ratio). rational? = exact (integer or ratio; jolt has no
 ;; BigDecimal). decimal? is always false (no BigDecimal type).
 (define (jolt-integer? x) (and (number? x) (exact? x) (integer? x)))
-(define (jolt-float? x) (and (number? x) (flonum? x)))
+;; int? is a fixed-precision integer, Long/Integer/Short/Byte on the JVM, which
+;; here is any integer in the signed 64-bit range: past it the value classes as
+;; clojure.lang.BigInt. Its own procedure, not integer?'s — the JVM's two are
+;; distinct fns, and a map or set literal keyed by both (spec.alpha's generator
+;; table) must not see one key twice.
+(define (jolt-int? x)
+  (or (fixnum? x)
+      (and (integer? x) (exact? x)
+           (<= -9223372036854775808 x 9223372036854775807))))
+;; float? is Double or Float; double? only a Double (a jfloat is a Float).
+(define (jolt-float? x) (or (flonum? x) (jfloat? x)))
+(define (jolt-double? x) (flonum? x))
 ;; ratio?/rational? live in the overlay (clojure/core/20-coll.clj), built on the
 ;; jolt.host tower tests. decimal? stays native: the optional bigdec module
 ;; (java/bigdec.ss) re-binds it to jbigdec?, so it can't be a static overlay const.
 (define (jolt-decimal? x) #f)
-(define (jolt-fn? x) (procedure? x))
+;; fn? is (instance? clojure.lang.Fn x) on the JVM, so a deftype or reify that
+;; declares the Fn marker answers true too, as instance? already does here.
+;; own-type-declares? is records-interop.ss's, loaded later; it is reached at
+;; call time, and only for a value that is not already a procedure.
+(define (jolt-fn? x) (or (procedure? x) (own-type-declares? "clojure.lang.Fn" x)))
 (define (jolt-boolean-pred? x) (boolean? x))
 
 ;; (boolean x) coerces truthiness (nil/false -> false, else true). MUST stay native:
@@ -91,34 +106,42 @@
          (= (exact->inexact a) (exact->inexact b))
          (= a b)))
     (else (throw-jvm (quote ClassCastException) "== requires numbers"))))
-(define (jolt-num-equiv . xs)
+(define (jolt-num-equiv-numeric? x) (or (number? x) (jolt-num-slow? x)))
+;; One pair, in the reference's order (Numbers.equiv(Object, Object) casts x and
+;; then y to Number, then dispatches on their categories): a non-number on
+;; either side is the ClassCastException, left first, and only then is a nil the
+;; NullPointerException -- (== :a nil) is the cast error, (== 1 nil) the NPE.
+(define (jolt-num-equiv-pair a b)
+  (unless (or (jolt-num-equiv-numeric? a) (jolt-nil? a)) (jolt-num-cast-throw a))
+  (unless (or (jolt-num-equiv-numeric? b) (jolt-nil? b)) (jolt-num-cast-throw b))
+  (when (jolt-nil? a) (jolt-num-cast-throw a))
+  (when (jolt-nil? b) (jolt-num-cast-throw b))
+  (cond
+    ((or (jolt-num-slow? a) (jolt-num-slow? b))
+     ;; a shim-number operand (BigDecimal): by value through its slow arm
+     (jolt-num-equiv-slow a b))
+    ;; JVM == on a long and a double compares as doubles (the category ops
+    ;; promote), so it agrees with the fl=? the numeric pass emits in call
+    ;; position: (== 9007199254740993 9e15-ish) is true because the long rounds
+    ;; to the same double. Chez = would promote the double to exact instead.
+    ((or (inexact? a) (inexact? b)) (= (exact->inexact a) (exact->inexact b)))
+    (else (= a b))))
+(define (jolt-num-equiv x0 . more)
   ;; 1-arity short-circuits to true for ANY value (Clojure's == 1-arg returns true
-  ;; before the number check); 2+ args must all be numbers.
-  (define (numeric? x) (or (number? x) (jolt-num-slow? x)))
-  (if (and (pair? xs) (null? (cdr xs)))
-      #t
-      (let all-num? ((ys xs))
-        (cond
-          ((null? ys)
-           (if (exists jolt-num-slow? xs)
-               ;; a shim-number operand (BigDecimal): compare consecutive pairs
-               ;; by value through the shim's num-equiv-slow arm
-               (let loop ((a (car xs)) (zs (cdr xs)))
-                 (cond ((null? zs) #t)
-                       ((jolt-num-equiv-slow a (car zs)) (loop (car zs) (cdr zs)))
-                       (else #f)))
-               ;; JVM == on a mixed long/double set compares as doubles (the
-               ;; category ops promote), so it agrees with the fl=? the numeric
-               ;; pass emits in call position: (== 9007199254740993 9e15-ish)
-               ;; is true because the long rounds to the same double. Chez `=`
-               ;; would instead promote the double to exact and answer false, so
-               ;; the fn path (apply/HOF) disagreed with the call path. Match the
-               ;; call path: if any operand is inexact, compare all as doubles.
-               (if (exists (lambda (x) (and (number? x) (inexact? x))) xs)
-                   (apply = (map (lambda (x) (exact->inexact x)) xs))
-                   (or (null? xs) (apply = xs)))))
-          ((numeric? (car ys)) (all-num? (cdr ys)))
-          (else (throw-jvm (quote ClassCastException) "== requires numbers"))))))
+  ;; before the number check). More than one: pairwise, left to right, stopping
+  ;; at the first unequal pair as the reference's variadic arity does, so
+  ;; (== 1 2 :a) is false and never looks at :a. (==) is an arity error, as on
+  ;; the JVM: x0 is required.
+  (let loop ((a x0) (ys more))
+    (cond ((null? ys) #t)
+          ((jolt-num-equiv-pair a (car ys)) (loop (car ys) (cdr ys)))
+          (else #f))))
+;; Two-arg == when operand types aren't proven: fixnum and flonum pairs answer
+;; directly, everything else goes to jolt-num-equiv above.
+(define (jolt-num-equiv2 a b)
+  (cond ((and (fixnum? a) (fixnum? b)) (fx=? a b))
+        ((and (flonum? a) (flonum? b)) (fl=? a b))
+        (else (jolt-num-equiv a b))))
 (def-var! "clojure.core" "==" jolt-num-equiv)
 (def-var! "clojure.core" "symbol?" jolt-symbol?)
 (def-var! "clojure.core" "keyword?" keyword?)

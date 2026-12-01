@@ -38,6 +38,20 @@
 (define (sa-run-process cmd transcoder)
   (error 'sa-run-process "subprocess support is unsupported on the gambit target" cmd))
 
+;; (sa-environment-pairs) -> list of (name . value)
+;; The whole process environment, the alist R7RS get-environment-variables
+;; answers, which Gambit provides. Contract: that alist. Degradation: none.
+(define (sa-environment-pairs)
+  (get-environment-variables))
+
+;; (sa-os-release) -> string | #f
+;; The OS's own version string (the product version on macOS, the kernel
+;; release elsewhere), or #f. Contract: that string or #f. Degradation: #f,
+;; which leaves os.version out of the system properties; the demo target does
+;; not probe the OS.
+(define (sa-os-release)
+  #f)
+
 ;; (sa-gc-collect) -> void
 ;; A full collection hint (every generation) — what the Runtime.gc /
 ;; System.gc callers mean: weak references clear and guardians fire.
@@ -55,6 +69,14 @@
         (if (eq? (vector-ref r k) old)
             (begin (vector-set! r k new) #t)
             #f)))))
+
+;; sa-box-cas!: the same swap on a box, under the same mutex.
+(define (sa-box-cas! b old new)
+  (jwm-call sa-record-cas-mu
+    (lambda ()
+      (if (eq? (unbox b) old)
+          (begin (set-box! b new) #t)
+          #f))))
 
 (define (sa-gc-collect)
   #f)
@@ -86,6 +108,13 @@
 (define (sa-total-memory-bytes)
   9223372036854775807)
 
+;; (sa-static-memory-bytes) -> exact integer
+;; The boot image's share of sa-bytes-allocated, which the heap ceiling leaves
+;; out. Contract: bytes the program's data can never use. Degradation: 0 --
+;; Gambit installs no ceiling, and has no static generation to report.
+(define (sa-static-memory-bytes)
+  0)
+
 ;; (sa-max-memory-bytes) -> exact integer
 ;; Peak heap bytes since the last sa-reset-max-memory-bytes! -- the high-water
 ;; mark behind jolt.host/maximum-memory-bytes (not the JVM's maxMemory, which
@@ -102,13 +131,45 @@
 (define (sa-reset-max-memory-bytes!)
   #f)
 
-;; (sa-gc-install-ceiling! soft hard on-exceeded) -> boolean
+;; (sa-gc-install-after-collect! maintain observe) -> boolean
 ;; Permitted degradation: Gambit exposes no hook equivalent to Chez's
 ;; collect-request-handler, so answer #f and install nothing. The heap is then
-;; unbounded, which is what every jolt before 0.8.5 did on every target, and
-;; the caller reports maxMemory as unbounded rather than promising a bound it
-;; cannot enforce.
-(define (sa-gc-install-ceiling! soft hard on-exceeded)
+;; unbounded and the nursery fixed, which is what every jolt before 0.8.5 did on
+;; every target, and the caller reports maxMemory as unbounded rather than
+;; promising a bound it cannot enforce.
+(define (sa-gc-install-after-collect! maintain observe)
+  #f)
+
+;; (sa-gc-set-collect-guard! guard): no collection hook to run it from (above),
+;; and Gambit's collector starts no threads of its own; nothing to do.
+(define (sa-gc-set-collect-guard! guard) (void))
+
+;; (sa-gc-install-stall-watch! seconds on-stall) -> boolean
+;; Permitted degradation: Gambit's collector is not a rendezvous of active
+;; threads that a foreign call can hold off, and it exposes no hook on the
+;; wait; answer #f and install nothing. The diagnostic is then absent, which
+;; is what every release before 0.8.9 did on every target.
+(define (sa-gc-install-stall-watch! seconds on-stall)
+  #f)
+
+;; (sa-gc-install-after-rendezvous! thunk) -> boolean
+;; (sa-current-stack-bytes) -> exact integer | #f
+;; Permitted degradation: #f from both. Gambit's collector is not a rendezvous
+;; every thread passes through, and its continuation frames are measured only by
+;; walking them. The stack is then unbounded, as it was on every target before
+;; the limit: a runaway recursion grows the heap until Gambit's own heap limit
+;; (or the JS engine's) stops it. The policy (rt.ss jolt-install-stack-limit!)
+;; is Chez's; the Gambit kernel (rt-core.ss) does not carry it.
+(define (sa-gc-install-after-rendezvous! thunk)
+  #f)
+(define (sa-current-stack-bytes)
+  #f)
+
+;; (sa-thread-id-of t) -> fixnum | #f
+;; Permitted degradation: #f — no per-thread number is readable from a
+;; thread object here, so the fork wrapper records nothing for the child and
+;; nothing consumes the record (no stall watch is installed on this host).
+(define (sa-thread-id-of t)
   #f)
 
 ;; (sa-real-time-ms) -> exact integer
@@ -119,6 +180,20 @@
 ;; exact ms count.
 (define (sa-real-time-ms)
   (inexact->exact (floor (* (real-time) 1000))))
+
+;; (sa-epoch-ms) -> exact integer
+;; Wall-clock milliseconds since the Unix epoch. Contract: differs between two
+;; processes started at different times, which sa-real-time-ms (measured from
+;; process start on Chez) does not -- used to salt ids that code compiled in one
+;; process must not share with code another emitted. Degradation: none.
+(define (sa-epoch-ms)
+  (inexact->exact (floor (* (time->seconds (current-time)) 1000))))
+
+;; (sa-process-id) -> exact integer
+;; The operating-system id of this process. Contract: differs between two
+;; processes alive at the same time -- with sa-epoch-ms, the salt that keeps ids
+;; one process compiled from colliding with another's. Degradation: none.
+(define (sa-process-id) (##os-getpid))
 
 ;; ---- R5: io remainder (mtime) + the last GC hook -----------------------------
 
@@ -135,6 +210,25 @@
     (if (number? t)
         (inexact->exact (floor (* t 1000)))
         (inexact->exact (floor (* (time->seconds t) 1000))))))
+
+;; (sa-gc-tight! limit) -> void
+;; Permitted degradation: Gambit has no in-place collection mode, so this is
+;; ignored.
+(define (sa-gc-tight! limit) (if #f #f))
+
+;; (sa-make-large-bytevector n) -> bytevector
+;; Permitted degradation: an ordinary bytevector; Gambit has no immobile
+;; allocation to ask for.
+(define (sa-make-large-bytevector n) (make-bytevector n 0))
+;; (sa-pin-for-owner! owner obj) / (sa-unpin-for-owner! owner) -> void
+;; Permitted degradation: both no-op; Gambit cannot be asked not to move an
+;; object, and does not load the arrays that ask.
+(define (sa-pin-for-owner! owner obj) (if #f #f))
+(define (sa-unpin-for-owner! owner) (if #f #f))
+
+;; (sa-gc-reserve-ratio! r) -> void
+;; Permitted degradation: Gambit sizes its own heap reserve, so this is ignored.
+(define (sa-gc-reserve-ratio! r) (if #f #f))
 
 ;; (sa-gc-trip-bytes! n) -> void
 ;; Set the allocation threshold at which a trip collection triggers — the
@@ -186,17 +280,29 @@
 ;; Byte order of the host. Contract: the byte order. The gambit target's
 ;; double-to-raw-bits byte layout (hasheq.ss) assumes little-endian; both
 ;; supported platforms (arm64/x86-64 macOS and linux) are little-endian.
+;; (sa-flonum->bits x) / (sa-bits->flonum b): binary64 pattern as an unsigned
+;; 64-bit integer and back; the high-word pair is the upper 32 bits of it.
+(define (sa-flonum->bits x) (##flonum->ieee754-64 x))
+(define (sa-bits->flonum b) (##ieee754-64->flonum b))
+(define (sa-flonum-hi32 x) (quotient (##flonum->ieee754-64 x) 4294967296))
+(define (sa-flonum-lo32 x) (remainder (##flonum->ieee754-64 x) 4294967296))
+;; (sa-bignum-s64? x): whether a bignum lies in signed 64 bits, [-2^63, 2^63).
+(define (sa-bignum-s64? x)
+  (and (>= x -9223372036854775808) (<= x 9223372036854775807)))
+(define (sa-hi32->flonum h) (##ieee754-64->flonum (* h 4294967296)))
+
 (define (sa-endian)
   'little)
 
 ;; (sa-stats) -> #(cpu-nanos real-nanos gc-count gc-cpu-nanos gc-real-nanos
-;;                gc-bytes)
-;; One statistics snapshot as the six exact-integer fields rt.ss reads into
-;; the jolt.host telemetry vars (time fields pre-converted to nanos). Contract:
-;; the six fields in this order. Degradation: a zero vector — the OTel layer
-;; maps zeros to absent metrics.
+;;                gc-bytes allocated-bytes)
+;; One statistics snapshot as the seven exact-integer fields rt.ss reads into
+;; the jolt.host telemetry vars (time fields pre-converted to nanos).
+;; allocated-bytes is every byte allocated since the process started, freed or
+;; not. Contract: the seven fields in this order. Degradation: a zero vector —
+;; the OTel layer maps zeros to absent metrics.
 (define (sa-stats)
-  (vector 0 0 0 0 0 0))
+  (vector 0 0 0 0 0 0 0))
 
 ;; (sa-continuation-frames k) -> list of frame inspectors | '()
 ;; The continuation's frames, innermost first. Contract: stepping a throw
@@ -211,6 +317,13 @@
 ;; closure ('image-no), the same verdict as today's no-inspector builds.
 (define (sa-procedure-info x)
   #f)
+
+;; (sa-procedure-code-name p) -> string | #f. Gambit names a procedure by its
+;; define, not by a let binding, so a closure of an inner lambda answers #f;
+;; the contract permits #f.
+(define (sa-procedure-code-name p)
+  (let ((n (##procedure-name p)))
+    (and (symbol? n) (symbol->string n))))
 
 ;; ---- R7: ffi tier (capability: ffi) — entirely unsupported, all raise -------
 
@@ -319,6 +432,8 @@
   (sa-ffi-raise 'sa-foreign-bytes-ref!))
 (define (sa-foreign-bytes-set! addr bv n)
   (sa-ffi-raise 'sa-foreign-bytes-set!))
+(define (sa-foreign-zero! addr n)
+  (sa-ffi-raise 'sa-foreign-zero!))
 
 ;; (sa-foreign-sizeof type) -> exact integer
 ;; Size in bytes of a foreign type. Degradation: raise.
@@ -408,6 +523,35 @@
 ;; sa-fasl-write wrote. Degradation: raise — same story as sa-fasl-write.
 (define (sa-fasl-read port . rest)
   (error 'sa-fasl-read "fasl serialization is unsupported on the gambit target"))
+
+;; ---- execution-count profiling (capability: profile) -----------------------
+;; Gambit's compiler has no per-expression counters to read back, so this tier
+;; takes the contract's degradation throughout: jolt.profile reports profiling
+;; as unsupported and every reading is empty.
+(define (sa-profile-instrument! on?) (not on?))
+(define (sa-profile-instrumenting?) #f)
+(define (sa-profile-compile thunk) (thunk))
+(define (sa-profile-counts) '())
+(define (sa-profile-release!) '())
+;; no block counters, so no build here can be profile-guided
+(define (sa-block-profile-dump! path tag) 0)
+(define (sa-block-profile-tag path) (error 'sa-block-profile-tag "no block profiles on this target" path))
+(define (sa-block-profile-load-unit! paths src) #f)
+(define (sa-profile-clear!) (if #f #f))
+
+;; ---- stack sampling (capability: sample) ------------------------------------
+;; No engine timer per thread to drive a sampler from, so this tier degrades:
+;; jolt.profile reports sampling as unsupported.
+(define (sa-stack-walk k cap proc) #f)
+(define (sa-frame-source-pair frame) #f)
+(define (sa-code-name code) #f)
+(define (sa-thread-cpu-nanos) 0)
+;; The shared lazy-bridge.ss fork wrapper asks the Chez tick scheduler whether a
+;; new thread should join the sampler (host/chez/ticks.ss). Never, here.
+(define jolt-tick-sampling? #f)
+(define (jolt-tick-join-sampling!) (if #f #f))
+(define (jolt-tick-watch!) (if #f #f))
+
 
 ;; ---- continuations tier (capability: continuations) -------------------------
 
@@ -564,6 +708,29 @@
           (begin (jolt-fiber-run f) (loop))
           #f))))
 
+;; ---- terminal tier (capability: terminal) -----------------------------------
+;; No terminal on this target, the contract's permitted degradation: the
+;; terminal is never claimed, and the REPL reads lines as it does from a pipe.
+;; (sa-make-output-port name put! put-some! flush! clear! close!) -> #f: no
+;; handler-backed ports here, so the process streams stay Gambit's own.
+(define (sa-make-output-port . _) #f)
+(define (sa-term-open) #f)
+(define (sa-term-closed . _) (error "sa-term: no terminal on this target"))
+(define sa-term-raw! sa-term-closed)
+(define sa-term-cooked! sa-term-closed)
+(define sa-term-read-char sa-term-closed)
+(define sa-term-size sa-term-closed)
+(define sa-term-write-char sa-term-closed)
+(define sa-term-char-width sa-term-closed)
+(define sa-term-flush sa-term-closed)
+(define sa-term-move! sa-term-closed)
+(define sa-term-clear! sa-term-closed)
+(define sa-term-cr! sa-term-closed)
+(define sa-term-lf! sa-term-closed)
+(define sa-term-bell! sa-term-closed)
+(define sa-term-pause! sa-term-closed)
+(define sa-term-color! sa-term-closed)
+
 ;; --- capability-unchecked ---------------------------------------------------
 ;; The unchecked fixnum / vector primitives (CONTRACT.txt): this target expands
 ;; them to the checked primitives — the permitted degradation.
@@ -572,8 +739,48 @@
 (define-syntax sa-ufx<? (syntax-rules () ((_ a b) (fx<? a b))))
 (define-syntax sa-ufx>=? (syntax-rules () ((_ a b) (fx>=? a b))))
 (define-syntax sa-ufx=? (syntax-rules () ((_ a b) (fx=? a b))))
+(define-syntax sa-ufxand (syntax-rules () ((_ a b) (fxand a b))))
+(define-syntax sa-ufxxor (syntax-rules () ((_ a b) (fxxor a b))))
+(define-syntax sa-ufx* (syntax-rules () ((_ a b) (fx* a b))))
+(define-syntax sa-ufxior (syntax-rules () ((_ a b) (fxior a b))))
+(define-syntax sa-ufxsra (syntax-rules () ((_ a b) (fxsra a b))))
+(define-syntax sa-ufxsll (syntax-rules () ((_ a b) (fxsll a b))))
 (define-syntax sa-uvector-ref (syntax-rules () ((_ v i) (vector-ref v i))))
 (define-syntax sa-uvector-set! (syntax-rules () ((_ v i x) (vector-set! v i x))))
-;; gambit's vector-copy! has the R7RS shape already
+(define-syntax sa-ustring-ref (syntax-rules () ((_ s i) (string-ref s i))))
+(define-syntax sa-ustring-set! (syntax-rules () ((_ s i c) (string-set! s i c))))
+;; The flonum family. Gambit binds no flvector and no R6RS bytevector-ieee
+;; accessors: its flonum vector is the f64vector, a bytevector is a u8vector,
+;; and an IEEE pattern converts through ##flonum->ieee754-32/64 and back. So
+;; these are the checked equivalents built from those, in native byte order
+;; (sa-endian: little on every supported platform). Nothing on this target
+;; calls them yet (typed arrays and the ffi tier are Chez-only); they keep the
+;; contract whole for the day something does.
+(define (sa-g-bv-uint bv at width)
+  (let loop ((k (- width 1)) (acc 0))
+    (if (< k 0) acc (loop (- k 1) (+ (* acc 256) (u8vector-ref bv (+ at k)))))))
+(define (sa-g-bv-uint-set! bv at width n)
+  (let loop ((k 0) (n n))
+    (when (< k width)
+      (u8vector-set! bv (+ at k) (bitwise-and n 255))
+      (loop (+ k 1) (arithmetic-shift n -8)))))
+(define-syntax sa-uflvector-ref (syntax-rules () ((_ v i) (f64vector-ref v i))))
+(define-syntax sa-uflvector-set! (syntax-rules () ((_ v i x) (f64vector-set! v i x))))
+(define-syntax sa-ubytevector-ieee-single-native-ref
+  (syntax-rules () ((_ bv at) (##ieee754-32->flonum (sa-g-bv-uint bv at 4)))))
+(define-syntax sa-ubytevector-ieee-single-native-set!
+  (syntax-rules () ((_ bv at x) (sa-g-bv-uint-set! bv at 4 (##flonum->ieee754-32 x)))))
+(define-syntax sa-ubytevector-ieee-double-native-ref
+  (syntax-rules () ((_ bv at) (##ieee754-64->flonum (sa-g-bv-uint bv at 8)))))
+(define-syntax sa-ubytevector-ieee-double-native-set!
+  (syntax-rules () ((_ bv at x) (sa-g-bv-uint-set! bv at 8 (##flonum->ieee754-64 x)))))
+;; gambit's vector-copy! / string-copy! have the R7RS shape already
 (define (sa-vector-copy-range! to at from start end)
   (vector-copy! to at from start end))
+(define (sa-string-copy-range! to at from start end)
+  (string-copy! to at from start end))
+(define (sa-bytevector-copy-range! to at from start end)
+  (bytevector-copy! to at from start end))
+(define (sa-vector-copy v) (subvector v 0 (vector-length v)))
+(define (sa-subvector v start end) (subvector v start end))
+(define sa-vector-append vector-append)

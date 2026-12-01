@@ -54,6 +54,9 @@ runall() { JOLT_PWD="$APP" JOLT_QUIET=1 "$JOLT" "$@" 2>/dev/null; }
 # JOLT_DEBUG-only, and a note that fires where its advice cannot be taken is as
 # much a defect as a missing one.
 rundebug() { JOLT_PWD="$APP" JOLT_QUIET=1 JOLT_DEBUG=1 "$JOLT" "$@" 2>&1; }
+# stdout+stderr with the runtime's warnings on: they are opt-in (#1292), and
+# runfull above runs without them.
+runwarn() { JOLT_PWD="$APP" JOLT_QUIET=1 JOLT_WARNINGS=1 "$JOLT" "$@" 2>&1; }
 
 # baseline: project deps only
 check "project dep resolves (liba)" "liba A" "$(run run -m appver)"
@@ -351,6 +354,24 @@ check "the dot form of a static autoloads too" "fixture-zone:UTC" "$(run -A:time
 # the imported simple name did not. malli's transform.cljc builds one that way.
 check "constructing a library class autoloads" "fixture-builder" "$(run -A:time run -m appzonector)"
 
+# A dependency's claim on a class the runtime now provides — the shape every
+# project pinned to an older release of a library meets after the runtime
+# grows that class (java.util.zip, jolt#916) — is dropped with a warning that
+# names the library, not refused: the runtime's class answers, and the
+# library's other claims still autoload it. Refusing made a jolt upgrade fail
+# every such project at resolution with nothing the project could change.
+out="$(runwarn -A:prov3 run -m appprovstale)"
+check "a stale claim is dropped and the runtime's class answers" "crc:891568578 stale-skf:x"       "$(printf '%s\n' "$out" | tail -1)"
+case "$out" in
+  *"provstale.install claims java.util.zip.CRC32, which this jolt provides"*"upgrade"*)
+    check "the dropped claim is reported, naming the library" ok ok ;;
+  *) check "the dropped claim is reported, naming the library" "warning naming provstale.install and java.util.zip.CRC32" "$(printf '%s' "$out" | head -2)" ;;
+esac
+# ...and only when asked: by default the runtime writes nothing to the
+# program's stderr, and the program still runs the same.
+out="$(runfull -A:prov3 run -m appprovstale)"
+check "a stale claim says nothing without JOLT_WARNINGS" "crc:891568578 stale-skf:x" "$out"
+
 # Off the roots the reference reports that nothing provides the class — and
 # deliberately does NOT name a library (RFC 0014). Which library supplies
 # java.time is not the runtime's to say, and a caller may write the shim
@@ -392,7 +413,7 @@ check "a late squatting registration does not take the class over" \
       "$(runall -A:prov run -m appprovboth | tr '\n' ' ' | sed 's/ $//')"
 # The drop is reported: the library asked for something it did not get, and the
 # symptom would otherwise surface somewhere else entirely.
-out="$(runfull -A:prov run -m appprovboth)"
+out="$(runwarn -A:prov run -m appprovboth)"
 case "$out" in
   *"dropping a registration for java.security.Signature"*)
     check "the dropped registration is reported" ok ok ;;
@@ -419,6 +440,132 @@ check "a library registers over the base tier" \
 check "a provider that never loads releases what it held" \
       "squatter-mac:HmacSHA256 squatter-kpg:RSA" \
       "$(runall -A:prov run -m appprovgone | tr '\n' ' ' | sed 's/ $//')"
+
+# A library that comes in through jolt.deps/add-deps brings its :jolt/provides
+# along, the same as one in deps.edn (jolt#1600). From a directory with no
+# deps.edn, the class autoloads provclaim.install on first reference.
+mkdir -p "$tmp/addprov"
+cat > "$tmp/addprov/probe.clj" <<EOF
+((requiring-resolve 'jolt.deps/add-deps) '{:deps {local/provclaim {:local/root "$root/test/chez/deps-alias/provclaim"}}})
+(prn (try (java.security.Signature/getInstance "RSA") (catch Throwable e (ex-message e))))
+EOF
+check "add-deps installs the added library's :jolt/provides" '"claimer-sig:RSA"' \
+      "$(JOLT_PWD="$tmp/addprov" JOLT_QUIET=1 "$JOLT" "$tmp/addprov/probe.clj" 2>&1 | tail -1)"
+# Threads that reach a provided class while another thread is still autoloading
+# its provider wait for that load, as JVM threads wait for a class being
+# initialized. They used to see the claim already taken and the class not yet
+# registered, and all but the first got the message for a class nobody provides.
+# A class the provider declares and never registers still misses, on every thread.
+# The install namespace waits until all eight have started; how many of them
+# actually reach the class during the load does not change the answer.
+mkdir -p "$tmp/slowprov"
+cat > "$tmp/slowprov/probe.clj" <<EOF
+((requiring-resolve 'jolt.deps/add-deps) '{:deps {local/provslow {:local/root "$root/test/chez/deps-alias/provslow"}}})
+(def started (java.util.concurrent.CountDownLatch. 8))
+(let [fs (doall (for [_ (range 8)] (future (.countDown started) (try (provslow.Clock/now) (catch Throwable e :miss)))))
+      gs (doall (for [_ (range 4)] (future (try (provslow.Missing/now) (catch Throwable e (ex-message e))))))]
+  (prn (frequencies (map deref fs)))
+  (prn (distinct (map deref gs))))
+(shutdown-agents)
+EOF
+out="$(JOLT_PWD="$tmp/slowprov" JOLT_QUIET=1 "$JOLT" "$tmp/slowprov/probe.clj" 2>&1 | tail -2)"
+check "concurrent first use of a provided class waits for its provider" \
+      '{"slow-clock" 8} ("Unknown class provslow.Missing")' \
+      "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ $//')"
+# An install namespace that fails while several threads wait on its load runs
+# once: the threads that waited get the provider's failure, not a run of the
+# namespace each (the loader's rollback left it free to load again, and every
+# waiter loaded it).
+mkdir -p "$tmp/failprov"
+cat > "$tmp/failprov/probe.clj" <<EOF
+((requiring-resolve 'jolt.deps/add-deps) '{:deps {local/provfail {:local/root "$root/test/chez/deps-alias/provfail"}}})
+(def runs (atom 0))
+(def started (java.util.concurrent.CountDownLatch. 8))
+(let [fs (doall (for [_ (range 8)]
+                  (future (.countDown started)
+                          (try (provfail.Clock/now)
+                               (catch Throwable e
+                                 (let [m (ex-message e)]
+                                   (cond (re-find #"failed to load .*provfail.install broke" m) :failed
+                                         (re-find #"Syntax error macroexpanding at .provfail/install" m) :raised
+                                         :else m)))))))
+      rs (mapv deref fs)]
+  (prn @runs (into (sorted-map) (frequencies rs))))
+(shutdown-agents)
+EOF
+check "a provider failing while threads wait on its load runs once" \
+      '1 {:failed 7, :raised 1}' \
+      "$(JOLT_PWD="$tmp/failprov" JOLT_QUIET=1 "$JOLT" "$tmp/failprov/probe.clj" 2>&1 | tail -1)"
+# Work an install namespace starts waits for that namespace's load like any
+# other context, and gets the class when the load is done: provself's `bg`
+# future, provfib's `bg` fiber. Work the load then BLOCKS on (a top-level deref
+# or join) would wait for the load while the load waits for it, the JVM's
+# class-initialization deadlock: the loader follows the load through what it is
+# blocked on, and the work's wait raises at once. The load watchdog is off, so
+# a missed cycle hangs until `bounded` kills it and the check fails; each
+# provider is reached through a class miss and through a plain require.
+bounded() { # secs cmd... -- run cmd, killed after secs (a hang fails, it does not wedge the gate)
+  secs=$1; shift
+  "$@" & bpid=$!
+  ( sleep "$secs"; kill -9 "$bpid" ) >/dev/null 2>&1 & bwatch=$!
+  wait "$bpid"; bst=$?
+  kill "$bwatch" 2>/dev/null
+  return $bst
+}
+selfprov_probe() { # provider-dir require-form class ns waited-var join
+  cat <<EOF
+((requiring-resolve 'jolt.deps/add-deps) '{:deps {local/$1 {:local/root "$root/test/chez/deps-alias/$1"}}})
+(require '[jolt.fibers :as f])
+@(future 1)
+$2
+(prn ($3/now))
+(prn ($6 @(resolve '$4/bg)))
+(prn (boolean (re-find #"^Deadlocked load: .* is about to wait on the load of $4 \(held by .*\), and .* waits on $7" @(resolve '$4/$5))))
+(shutdown-agents)
+EOF
+}
+mkdir -p "$tmp/selfprov"
+for how in miss require; do
+  if [ "$how" = require ]; then req="(require 'provself.install)"; else req=""; fi
+  selfprov_probe provself "$req" provself.Clock provself.install from-future deref "a future" > "$tmp/selfprov/$how.clj"
+  out="$(JOLT_LOAD_WAIT_LIMIT_SECS=0 JOLT_PWD="$tmp/selfprov" JOLT_QUIET=1 bounded 120 "$JOLT" "$tmp/selfprov/$how.clj" 2>&1 | tail -3)"
+  check "an install namespace's futures wait for its load; a deref'd one raises ($how)" \
+        '"self-clock" "self-clock" true' \
+        "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ $//')"
+  if [ "$how" = require ]; then req="(require 'provfib.install)"; else req=""; fi
+  selfprov_probe provfib "$req" provfib.Tick provfib.install from-fiber f/join "a fiber it joins" > "$tmp/selfprov/fib-$how.clj"
+  out="$(JOLT_LOAD_WAIT_LIMIT_SECS=0 JOLT_PWD="$tmp/selfprov" JOLT_QUIET=1 bounded 120 "$JOLT" "$tmp/selfprov/fib-$how.clj" 2>&1 | tail -3)"
+  check "an install namespace's fibers wait for its load; a joined one raises ($how)" \
+        '"fib-tick" "fib-tick" true' \
+        "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ $//')"
+done
+# Adding a library the project already resolved must not claim its classes a
+# second time: once provclaim.install has registered Signature, a fresh claim
+# reads as one on a class "this jolt provides" and warns about a stale library.
+out="$(runwarn -A:prov -e "(jolt.deps/add-deps '{:deps {local/provclaim {:local/root \"../provclaim\"}}}) (prn (java.security.Signature/getInstance \"RSA\")) (jolt.deps/add-deps '{:deps {local/provclaim {:local/root \"../provclaim\"}}}) (prn :done)")"
+check "re-adding a resolved provider claims nothing twice" '"claimer-sig:RSA" :done' \
+      "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ $//')"
+# The runtime judges each class, so the same install namespace re-added under
+# another coordinate must not re-claim what it already registered either.
+out="$(runwarn -A:prov -e "(prn (java.security.Signature/getInstance \"RSA\")) (jolt.deps/add-deps '{:deps {other/provclaim {:local/root \"../provclaim\"}}}) (prn :done)")"
+check "re-adding a provider under another coordinate claims nothing twice" '"claimer-sig:RSA" :done' \
+      "$(printf '%s' "$out" | tr '\n' ' ' | sed 's/ $//')"
+# ...and the one-provider-per-class rule covers what add-deps brings in: a
+# library claiming a class the project's deps already provide is refused, naming
+# both claimants.
+mkdir -p "$tmp/provrival/src"
+printf '{:paths ["src"] :jolt/provides {provrival.install ["java.security.Signature"]}}\n' > "$tmp/provrival/deps.edn"
+out="$(runfull -A:prov -e "(try (jolt.deps/add-deps '{:deps {local/provrival {:local/root \"$tmp/provrival\"}}}) (catch Throwable e (println (ex-message e))))")"
+case "$out" in
+  *"both claim to provide the host class java.security.Signature"*"local/provclaim"*"local/provrival"*)
+    check "add-deps refuses a second provider for a class" ok ok ;;
+  *) check "add-deps refuses a second provider for a class" "a conflict naming both claimants" \
+           "$(printf '%s' "$out" | tail -2)" ;;
+esac
+# A refused add-deps changes nothing: the library's roots stay off the loader,
+# so its namespaces don't half-load with its classes unregistered.
+out="$(runfull -A:prov -e "(try (jolt.deps/add-deps '{:deps {local/provrival {:local/root \"$tmp/provrival\"}}}) (catch Throwable _)) (prn (boolean (some #(clojure.string/includes? % \"provrival\") (jolt.host/source-roots))))")"
+check "a refused add-deps adds no roots" false "$(printf '%s' "$out" | tail -1)"
 
 # A provider reached from ANOTHER provider's install namespace is still its own
 # (jolt#926). provnest declares javax.crypto.Cipher and requires provinner.install,
@@ -496,29 +643,45 @@ case "$out" in
     check "broken provider is not reported as missing" "no missing-provider wording" "$(printf '%s' "$out" | head -1)" ;;
   *) check "broken provider is not reported as missing" ok ok ;;
 esac
+# "See the earlier error" pointed at nothing when the first miss was caught
+# (tick reaches jolt.time through a require that a caller may catch), so the
+# second miss carries the original error itself.
+case "$out" in
+  *"undefined-helper-var"*) check "broken provider names its own load error" ok ok ;;
+  *) check "broken provider names its own load error" "message naming undefined-helper-var" "$(printf '%s' "$out" | head -1)" ;;
+esac
+# A provider that throws as it loads reaches the latch as the CompilerException
+# the throw arrives in, "Syntax error macroexpanding at (jolt/time.clj:7:1)." —
+# the form, not what went wrong. The root cause's class and message follow it,
+# and the period that would have ended up as ".)" is dropped.
+out="$(run -A:timethrows run -m appzonebroken)"
+case "$out" in
+  *"(jolt.time: Syntax error macroexpanding at (jolt/time.clj:7:1), caused by java.lang.RuntimeException: boom-rte). This is not a missing dependency.")
+    check "a provider that throws names the root cause" ok ok ;;
+  *) check "a provider that throws names the root cause" \
+       "message ending with the RuntimeException's class and message" "$(printf '%s' "$out" | head -1)" ;;
+esac
 
 # org.clojure/clojure is intrinsic here — jolt IS Clojure — but on the JVM that
 # artifact depends on spec.alpha and core.specs.alpha, so a project declaring only
 # Clojure is terminal, while directly declared spec.alpha and core.specs.alpha
 # remain ordinary Maven dependencies. This needs the network for the two small
 # artifacts, so it is skipped when they cannot be fetched rather than failing.
+# The whole output is matched, not its last line: a fetch failure is an error
+# report whose last line is a stack frame ("resolve-project"), so a skip pattern
+# looking at that line missed it and the row failed on a network blip.
 SPECPROJ="$root/test/chez/deps-alias/specproj"
-specout="$(JOLT_PWD="$SPECPROJ" JOLT_QUIET=1 \
-          JOLT_MAVEN_REPOSITORY="$tmp/spec-m2" \
-          "$JOLT" run -m specapp 2>&1)"
-specstatus=$?
-out="$(printf '%s\n' "$specout" | tail -1)"
-case "$specstatus:$out" in
-  "0:spec: true false") check "explicit spec.alpha dependency loads" ok ok ;;
+full="$(JOLT_PWD="$SPECPROJ" JOLT_QUIET=1 \
+      JOLT_MAVEN_REPOSITORY="$tmp/spec-m2" \
+      "$JOLT" run -m specapp 2>&1)"
+out="$(printf '%s\n' "$full" | tail -1)"
+case "$out" in
+  "spec: true false") check "explicit spec.alpha dependency loads" ok ok ;;
   *)
-    case "$specout" in
-      *"could not be fetched:"*|*"lookup failed:"*)
-        if [ "$specstatus" -ne 0 ]; then
-          echo "  SKIP: spec.alpha transitivity (spec artifacts not fetchable offline)" >&2
-        else
-          check "explicit spec.alpha dependency loads" "0:spec: true false" "$specstatus:$out"
-        fi ;;
-      *) check "explicit spec.alpha dependency loads" "0:spec: true false" "$specstatus:$out" ;;
+    case "$full" in
+      *"could not be resolved"*|*"Could not locate"*|*"could not"*|*"no such"*)
+        echo "  SKIP: spec.alpha transitivity (spec artifacts not fetchable offline)" >&2 ;;
+      *) check "explicit spec.alpha dependency loads" "spec: true false" "$(printf '%s' "$full" | head -3)" ;;
     esac ;;
 esac
 
@@ -566,8 +729,13 @@ replcheck ":main-opts [\"-r\"] starts a REPL" "user=> 42" "$(repl '(+ 40 2)' -M:
 replcheck "-M:alias -r starts a REPL over the alias" "libc C" \
           "$(repl "(require 'appc) (appc/-main)" -M:dev --repl)"
 # an option jolt's clojure.main does not take says what it does take
-replcheck "unsupported :main-opts names the accepted forms" "accepted: -m NS, -e EXPR, -r, or a script FILE" \
+replcheck "unsupported :main-opts names the accepted forms" "accepted: init options -i PATH and -e EXPR, then -m NS, -r, or a script FILE" \
           "$(runfull -M:bad)"
+# clojure.main's init options: -i and -e run in order before the main option
+check "-M -i FILE -e EXPR runs the init then the expression" "init-ran 42" \
+      "$(run -M -i init.clj -e "(println 'init-ran user/init-x)")"
+check "-M -e EXPR -m NS runs the expression, then -main" "pre main1" \
+      "$(run -M -e '(print "pre ")' -m appmain)"
 
 # A data_readers entry whose namespace fails to load is a WARNING (the project
 # still loads), and the warning has to be actionable: which namespace, why,
@@ -575,7 +743,7 @@ replcheck "unsupported :main-opts names the accepted forms" "accepted: -m NS, -e
 # failed load was at must not stick: it used to blame every later, unrelated
 # error on that file ("at .../clj_time/core.clj:254:1" under a CLI arg error).
 RB="$root/test/chez/deps-alias/rdrbroken"
-runrb() { JOLT_PWD="$RB" JOLT_QUIET=1 "$JOLT" "$@" 2>&1; }
+runrb() { JOLT_PWD="$RB" JOLT_QUIET=1 JOLT_WARNINGS=1 "$JOLT" "$@" 2>&1; }
 after_report() { printf '%s\n' "$1" | sed -n '/^Unhandled exception/,$p'; }
 warning_block() { printf '%s\n' "$1" | sed '/^Unhandled exception/,$d'; }
 out="$(runrb -X:x)"
@@ -584,6 +752,11 @@ replcheck "data-reader load warning names the namespace and cause" \
 replcheck "data-reader load warning says where it failed" "rb/rdr.clj:3:" "$(warning_block "$out")"
 replcheck "data-reader load warning names the tags it takes down" "#rb/up" "$out"
 replcheck "the CLI's own error still reports after the warning" "No function to execute" "$out"
+# without JOLT_WARNINGS (#1292) the CLI's error is all there is
+out_quiet="$(JOLT_PWD="$RB" JOLT_QUIET=1 "$JOLT" -X:x 2>&1)"
+check "data-reader load warning is opt-in" "0" \
+      "$(printf '%s\n' "$out_quiet" | grep -c 'data-reader namespace')"
+replcheck "the CLI's error reports without the warning" "No function to execute" "$out_quiet"
 check "a caught data-reader load leaves no stale 'at' location" "0" \
       "$(after_report "$out" | grep -cE '^  (at|--> )')"
 # same leak through a require caught in user code
@@ -653,8 +826,8 @@ cat > "$tmp/jarproj/src/japp.clj" <<'EOF'
 (ns japp (:require [jarlib.core :as j]))
 (defn -main [& _] (println "jar dep:" j/version))
 EOF
-check ":local/root jar extracts and loads" "jar dep: from-jar" \
-      "$(JOLT_PWD="$tmp/jarproj" JOLT_QUIET=1 JOLT_JARLIBS="$tmp/jarlibs" "$JOLT" run -m japp 2>&1 | tail -1)"
+check ":local/root jar loads in place" "jar dep: from-jar" \
+      "$(JOLT_PWD="$tmp/jarproj" JOLT_QUIET=1 "$JOLT" run -m japp 2>&1 | tail -1)"
 
 # :git/tag + short :git/sha — the tag resolves to its commit and the short sha
 # is verified as a prefix of it. Uses a local repo so the gate stays offline.
@@ -684,6 +857,18 @@ cat > "$tmp/gitproj/deps.edn" <<EOF
 EOF
 check ":git/tag + short sha resolves" "git dep: tagged" \
       "$(JOLT_PWD="$tmp/gitproj" JOLT_QUIET=1 JOLT_GITLIBS_DIR="$tmp/gitlibs" "$JOLT" run -m gapp 2>&1 | tail -1)"
+
+# git runs with an argument list, not a shell line: a URL is passed as written.
+# Each argument was wrapped in double quotes for sh, where $ and backticks still
+# expand, so this one cloned "$tmp/git" plus the runner's home directory.
+odd="$tmp/git\$HOME-\`echo x\`-repo"
+cp -R "$tmp/gitrepo" "$odd"
+mkdir -p "$tmp/gitproj2/src"
+cp "$tmp/gitproj/src/gapp.clj" "$tmp/gitproj2/src/"
+printf '{:paths ["src"]\n :deps {local/gitdep {:git/url "file://%s" :git/tag "v1.0" :git/sha "%s"}}}\n' \
+  "$odd" "$short" > "$tmp/gitproj2/deps.edn"
+check "a :git/url with \$ and a backtick is passed to git as written" "git dep: tagged" \
+      "$(JOLT_PWD="$tmp/gitproj2" JOLT_QUIET=1 JOLT_GITLIBS_DIR="$tmp/gitlibs2" "$JOLT" run -m gapp 2>&1 | tail -1)"
 
 # An annotated tag carries two shas: the tag object's own, and the commit it
 # peels to. `git ls-remote` prints the tag object for refs/tags/X, so that is

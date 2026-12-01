@@ -6,106 +6,20 @@
   (:require [jolt.deps :as deps]
             [jolt.aspects :as aspects]
             [clojure.edn :as edn]
-            [clojure.java.io :as io]
+            [jolt.deps.path :as dpath]
+            [jolt.main.natives :as natives]
             [clojure.string :as str]))
 
 (defn- project-dir [] (or (jolt.host/getenv "JOLT_PWD") "."))
 
 (defn- version [] (jolt.host/jolt-version))
 
-;; The key a :jolt/native spec's candidates are read under. These three
-;; spellings are the whole set — jolt.deps/native-platform-keys, which builds a
-;; spec's dedup identity, must list the same ones.
-(defn- current-platform []
-  (let [os (str/lower-case (or (System/getProperty "os.name") ""))]
-    (cond (str/includes? os "mac") :darwin
-          (str/includes? os "win") :windows
-          :else :linux)))
-
-;; Load a library's declared native shared objects (deps.edn :jolt/native) before
-;; its Clojure is required, so its foreign-fn bindings resolve. Each entry is a
-;; map: {:name "sqlite3" :darwin ["libsqlite3.0.dylib" ...] :linux ["libsqlite3.so.0" ...]}
-;; with optional :optional (missing is fine — a feature-gated dep) and :process
-;; (use the running process's symbols, e.g. libc sockets — no external file).
-;; A :jolt/native candidate that names a PATH — it has a separator — is relative
-;; to the project, not to the current directory. dlopen draws the same line:
-;; a name with no separator is searched for, a name with one is used as given.
-;; Without this, a project that keeps its shared library beside its sources
-;; ("native/libfoo.so", which is what a build task produces) loaded only when
-;; jolt happened to be run from the project root: `bin/jolt` exports JOLT_PWD and
-;; then cd's to its own tree, so the path resolved against the wrong directory
-;; and the library read as missing.
-(defn- native-candidate [base c]
-  (if (and base
-           (or (str/includes? c "/") (str/includes? c "\\"))
-           (not (str/starts-with? c "/"))
-           (not (re-find #"^[A-Za-z]:" c)))
-    (str base "/" c)
-    c))
-
-;; The base a spec's relative paths resolve against: the deps.edn that DECLARED
-;; it (jolt.deps attaches the root), falling back to the project for a spec that
-;; carries none — a stale cpcache entry, or a caller that built the map itself.
-;; Without this a dependency's "native/libfoo.so" resolved against the APP's
-;; directory, where it is not.
-(defn- native-root [spec base] (or (:jolt.deps/root spec) base))
-
-;; A BUILD-TIME path (a :static archive, a -L directory) relative to that root.
-;; Unlike native-candidate this prefixes a bare filename too: those paths are
-;; handed to the linker, which reads "libfoo.a" as a file in the current
-;; directory rather than a name to search for — dlopen's rule, which
-;; native-candidate implements, is the opposite and must not change.
-(defn- native-build-path [base p]
-  (if (and base
-           (not (str/blank? p))
-           (not (str/starts-with? p "/"))
-           (not (re-find #"^[A-Za-z]:" p)))
-    (str base "/" p)
-    p))
-
-;; strict? false lets a MISSING required library through with a warning instead of
-;; an error. A task is the one command that may be what PRODUCES the library it
-;; is declared alongside: a project whose native/ holds C sources and whose
-;; :jolt/native names the .so/.dylib built from them could not run its own build
-;; task, because applying the project loaded the natives first and the artifact
-;; was not there yet. Any task that actually needs the library still fails on
-;; use, and the warning names what was missing either way.
-(defn- load-natives!
-  ([natives] (load-natives! natives true))
-  ([natives strict?] (load-natives! natives strict? nil))
-  ([natives strict? base]
-  (when (seq natives)
-    (let [plat (current-platform)]
-      (doseq [spec natives]
-        (if (:process spec)
-          (jolt.ffi/load-library)
-          (let [c (get spec plat)
-                cands (mapv #(native-candidate (native-root spec base) %)
-                            (if (string? c) [c] (vec c)))
-                ;; Load the native RTLD_LOCAL and register its handle, so the
-                ;; spec's defcfns resolve from the handle (isolated from the
-                ;; process-global namespace) rather than depending on global
-                ;; foreign-entry search order. load-native returns #t on success
-                ;; (a handle, or Windows-global), #f when no candidate opens.
-                hit (some #(when (jolt.ffi/load-native %) %) cands)]
-            ;; A :static spec has no runtime shared object (it's linked into a
-            ;; built binary), so an interpreted `run`/`repl` has nothing to load —
-            ;; skip it rather than fail. Its foreign calls only resolve in a static
-            ;; build; document a dynamic candidate too to use it under `run`.
-            (when (and (nil? hit) (not (:optional spec)) (not (:static spec)))
-              (let [msg (str "required native library "
-                             (or (:name spec) (first cands) "?")
-                             " not found — tried " (pr-str cands) " for " (name plat))]
-                (if strict?
-                  (throw (ex-info msg {:native spec}))
-                  (binding [*out* *err*]
-                    (println (str "warning: " msg " (a task may build it)")))))))))))))
-
 ;; Install the :jolt/provides declarations a resolved project collected (RFC 0014).
 ;; An entry is [install-ns lib class ...]; lib is nil for the project's own.
+;; jolt.deps records them, so a later add-deps of the same library doesn't claim
+;; the classes a second time.
 (defn- register-class-providers! [provides]
-  (doseq [[install-ns lib & classes] provides]
-    (jolt.host/register-class-provider! install-ns lib (vec classes))))
+  (deps/install-class-providers! provides))
 
 ;; Install the project's :jolt/replaces declarations: namespaces jolt provides as
 ;; a host built-in that this project supplies itself. Like the providers above,
@@ -114,23 +28,29 @@
 (defn- register-ns-replacements! [replaces]
   (doseq [n replaces] (jolt.host/replace-builtin-ns! n)))
 
-;; Install project reader-conditional features before any source form is read.
+;; ...and the project's :jolt/features: reader-conditional keys to read on top of
+;; jolt's own. Earlier still than the two above — the first form READ consults
+;; the feature set, and reading precedes every class reference and every require.
 (defn- register-reader-features! [features]
   (when (seq features) (jolt.host/add-reader-features! features)))
 
-;; Apply only a resolved project's source roots. Introspection commands need
-;; provider namespaces to resolve, but must not load project native libraries or
-;; install replacement semantics or run constructors merely to describe a build.
-(defn- apply-project-roots! [{:keys [roots]}]
+;; Apply only a resolved project's source roots. Aspect introspection commands
+;; need provider namespaces to resolve, but must not load project native
+;; libraries, install replacement semantics, or run constructors merely to
+;; describe a build.
+(defn- apply-project-roots! [{:keys [roots immutable-roots]}]
+  (jolt.host/add-immutable-roots! immutable-roots)
   (jolt.host/set-source-roots! (vec (distinct (concat roots (jolt.host/source-roots))))))
 
-;; Runtime/build commands additionally register declared host-class providers
-;; and namespace replacements, then load the resolved native dependencies.
+;; Apply a resolved project's roots on top of the current (jolt-core) roots so app
+;; namespaces resolve while jolt.* stays loadable, then register its declared host
+;; class providers and load its native deps.
 (defn- apply-project!
   ([resolved] (apply-project! resolved true))
   ([{:keys [natives provides replaces features project-dir] :as resolved} strict?]
    (apply-project-roots! resolved)
-   ;; Reader features affect the first form read, before providers can matter.
+   ;; Before the providers: those matter at the first class REFERENCE, this one
+   ;; at the first form read, and reading comes first.
    (register-reader-features! features)
    ;; Providers go in BEFORE anything of the project compiles (RFC 0014): the
    ;; table has to be complete before the first class reference can miss, which
@@ -140,7 +60,7 @@
    (register-ns-replacements! replaces)
    ;; project-dir is absent from a cpcache entry written by an older jolt; JOLT_PWD
    ;; is where the user invoked us, which is the same directory in the common case.
-   (load-natives! natives strict? (or project-dir (jolt.host/getenv "JOLT_PWD")))))
+   (natives/load-project-natives! natives strict? (or project-dir (jolt.host/getenv "JOLT_PWD")))))
 
 ;; Aliases selected by a leading -A:… — bound around the re-dispatch so every
 ;; command that resolves the project (run/path/build/repl/nrepl/task, and a
@@ -212,6 +132,7 @@
                  [:config-files (:config-files env)]
                  [:config-user (:config-user env)]
                  [:config-project (:config-project env)]
+                 [:config-local (:config-local env)]
                  [:gitlibs-dir (:gitlibs-dir env)]
                  [:mvn-local-repo (:mvn-local-repo env)]
                  [:repro (:repro env)]
@@ -229,6 +150,7 @@
       (println (str "project_dir    = " (:project-dir env)))
       (println (str "user_deps      = " (or (:config-user env) "(skipped)")))
       (println (str "project_deps   = " (:config-project env)))
+      (println (str "local_deps     = " (or (:config-local env) "(skipped)")))
       (println (str "gitlibs_dir    = " (:gitlibs-dir env)))
       (println (str "mvn_local_repo = " (:mvn-local-repo env))))))
 
@@ -277,6 +199,23 @@
       (= "--" (first in))    (concat (seq acc) (rest in))
       :else                  (recur (next in) (conj acc (first in))))))
 
+(defn- with-entry-bindings
+  "Run F under clojure.main's entry bindings for the vars a source commonly
+  set!s — *warn-on-reflection*, *assert*, *unchecked-math*. clojure.main wraps
+  every entry — repl, -e, -m, -X/-T — in with-bindings, so user code running
+  AFTER the load (a -main, an exec fn, a task body, and anything it evaluates
+  at runtime, a jolt.loader source dep included) has a thread-local slot for a
+  top-level (set! *warn-on-reflection* true). jolt bound them for -e and for a
+  file load, but not around its own entries. Scoped, so a throw pops the frame
+  instead of leaving it standing for the rest of the thread. The -e evaluator
+  keeps the same frame in host/chez/dyn-binding.ss (jolt-with-ns-load-vars) and
+  the built binary's launcher takes it there too; all four agree on the set."
+  [f]
+  (binding [*warn-on-reflection* *warn-on-reflection*
+            *assert* *assert*
+            *unchecked-math* *unchecked-math*]
+    (f)))
+
 (defn- run-ns
   "Require ns-name and invoke its -main with the string app args. A leading
   standalone \"--\" in app-args is consumed as POSIX end-of-options, so this is
@@ -284,26 +223,31 @@
   `-m`, `-M`/`-A` aliases, and a :main-opts task all route through here."
   [ns-name app-args]
   (let [app-args (drop-end-of-options app-args)]
-    (push-thread-bindings {#'clojure.core/*command-line-args* (seq app-args)})
-    ;; The entry namespace not being on the roots usually means there is no
-    ;; project here at all -- jolt was started in a subdirectory, or somewhere
-    ;; else entirely -- and "could not locate app/core" hides that. Asked
-    ;; BEFORE the require, not caught around it: a catch re-raises a load error
-    ;; that propagates through the require from here, and the report then names
-    ;; run-ns instead of the form that failed.
-    (let [dir (project-dir)]
-      (when (and (not (.exists (java.io.File. (str dir "/deps.edn"))))
-                 (not (.exists (java.io.File. (str dir "/bb.edn"))))
-                 (nil? (jolt.host/ns-source ns-name)))
-        (let [here (.getCanonicalPath (java.io.File. dir))]
-          (throw (ex-info (str "No project found in " here " (no deps.edn or bb.edn), so "
-                               ns-name " was looked for on the built-in source roots only. "
-                               "Run from the project directory, or pass -Sdeps.")
-                          {:ns ns-name :dir here})))))
-    (require (symbol ns-name))
-    (if-let [mainv (ns-resolve (symbol ns-name) (symbol "-main"))]
-      (apply (deref mainv) app-args)
-      (throw (ex-info (str "namespace " ns-name " has no -main") {:ns ns-name})))))
+    ;; The require brackets the file it loads (loader.ss ldr-with-file-vars),
+    ;; but that frame pops with the load; the -main that follows is code
+    ;; running AFTER it, and needs its own entry frame (with-entry-bindings).
+    (binding [*command-line-args* (seq app-args)]
+      (with-entry-bindings
+        (fn []
+          ;; The entry namespace not being on the roots usually means there is no
+          ;; project here at all -- jolt was started in a subdirectory, or somewhere
+          ;; else entirely -- and "could not locate app/core" hides that. Asked
+          ;; BEFORE the require, not caught around it: a catch re-raises a load error
+          ;; that propagates through the require from here, and the report then names
+          ;; run-ns instead of the form that failed.
+          (let [dir (project-dir)]
+            (when (and (not (.exists (java.io.File. (str dir "/deps.edn"))))
+                       (not (.exists (java.io.File. (str dir "/bb.edn"))))
+                       (nil? (jolt.host/ns-source ns-name)))
+              (let [here (.getCanonicalPath (java.io.File. dir))]
+                (throw (ex-info (str "No project found in " here " (no deps.edn or bb.edn), so "
+                                     ns-name " was looked for on the built-in source roots only. "
+                                     "Run from the project directory, or pass -Sdeps.")
+                                {:ns ns-name :dir here})))))
+          (require (symbol ns-name))
+          (if-let [mainv (ns-resolve (symbol ns-name) (symbol "-main"))]
+            (apply (deref mainv) app-args)
+            (throw (ex-info (str "namespace " ns-name " has no -main") {:ns ns-name}))))))))
 
 ;; Evaluate a string of forms through the launcher's evaluator (cli-core.ss), the
 ;; same primitive a bare `jolt -e` runs — so the fast path and the project-aware
@@ -322,40 +266,96 @@
 ;; directory. This differs from the process directory for the development
 ;; launcher: bin/jolt cd's to its checkout and carries the caller's directory in
 ;; JOLT_PWD so its host Scheme files remain findable.
-(defn- file-arg [x]
+;; The platform is a parameter so the Windows rows are reachable from a POSIX
+;; host (test/chez/file-arg-test.clj); file-arg below binds it to this one.
+(defn- file-arg-for [kind windows? dir x]
   (cond
     (= "-" x) "/dev/stdin"
-    (str/starts-with? x "/") x
+    ;; Only a RELATIVE path belongs to the project directory. POSIX spells an
+    ;; absolute path one way; Windows has drive-absolute (C:/x, C:\x) and UNC
+    ;; (//server/share) as well, plus two rooted-but-not-absolute forms — /x,
+    ;; which the OS resolves against the current drive, and C:x, against that
+    ;; drive's own current directory — that this process cannot resolve any
+    ;; better than the OS can, so they are passed through as given.
+    ;; Matching a leading "/" alone sent `jolt C:/Users/x/hello.clj` down the
+    ;; :else branch, and open-input-file failed on "./C:/Users/x/hello.clj"
+    ;; however correct the path the user typed was (jolt-lang/jolt#992).
+    (not= :relative kind) x
     ;; a ./-prefixed argument is already project-relative: joining it as is
-    ;; reported the file as ././x.clj
-    (str/starts-with? x "./") (str (project-dir) "/" (subs x 2))
-    :else (str (project-dir) "/" x)))
+    ;; reported the file as ././x.clj. .\ is the same argument on Windows.
+    (or (str/starts-with? x "./")
+        (and windows? (str/starts-with? x ".\\"))) (file-arg-for kind windows? dir (subs x 2))
+    ;; with no project directory the path is already the one load-file resolves;
+    ;; a "./" put in front would stay in its name, as getAbsolutePath keeps one
+    (= dir ".") x
+    :else (str dir "/" x)))
+
+(defn- file-arg [x]
+  (file-arg-for (dpath/path-kind x) (= :windows (natives/current-platform)) (project-dir) x))
 
 ;; main-opts is a vector like ["-m" "app.core"] or ["-e" "(prn :hi)"] (optionally
 ;; with trailing args). The user-supplied extra args are appended, so an alias's
 ;; :main-opts and the command line combine exactly like the clj CLI, which
-;; prepends the alias's :main-opts to the argv.
-(declare repl-session run-script!)
+;; prepends the alias's :main-opts to the argv. `named?` goes to run-script!:
+;; false only for a task running beside others under `run --parallel`.
+(declare repl-session run-script! run-main-opt)
 
-(defn- apply-main-opts [main-opts extra-args]
-  (let [opts (concat main-opts extra-args)]
+(defn- apply-main-opts [main-opts extra-args named?]
+  ;; clojure.main's shape (main.clj `main`): any number of init options, in
+  ;; order, then at most one main option, whose trailing args are
+  ;; *command-line-args*. -i/--init loads a file (@path: a classpath resource),
+  ;; -e/--eval evaluates and prints each non-nil value; --report takes a target
+  ;; jolt does not use. The inits run after *command-line-args* is bound and
+  ;; before the main option acts, as initialize runs them.
+  (loop [opts (seq (concat main-opts extra-args)) inits []]
+    (let [o (first opts)]
+      (cond
+        (#{"-i" "--init"} o) (recur (nnext opts) (conj inits [:init (second opts)]))
+        (#{"-e" "--eval"} o) (recur (nnext opts) (conj inits [:eval (second opts)]))
+        (= "--report" o) (recur (nnext opts) inits)
+        :else (run-main-opt opts inits named?)))))
+
+;; One init option, as clojure.main's init-opt / eval-opt run it.
+(defn- run-init-opt [[kind arg] app-args]
+  (case kind
+    :eval (eval-expr-string arg app-args true)
+    :init (do (when (nil? arg)
+                (throw (ex-info "-i needs a path" {})))
+              (if (str/starts-with? arg "@")
+                (let [r (subs arg (if (str/starts-with? arg "@/") 2 1))
+                      url ((requiring-resolve 'clojure.java.io/resource) r)]
+                  (when-not url
+                    (throw (java.io.FileNotFoundException.
+                            (str "Could not locate " r " on classpath."))))
+                  (load-string (slurp url)))
+                (load-file (file-arg arg))))))
+
+(defn- run-inits [inits app-args]
+  (binding [*command-line-args* (seq (drop-end-of-options app-args))]
+    (doseq [i inits] (run-init-opt i app-args))))
+
+(defn- run-main-opt [opts inits named?]
+  (let [o (first opts)
+        args (rest opts)]
     (cond
-      (= "-m" (first opts)) (run-ns (second opts) (drop 2 opts))
-      (= "-e" (first opts)) (eval-expr-string (second opts) (drop 2 opts) true)
+      (#{"-m" "--main"} o)
+      (do (run-inits inits (rest args)) (run-ns (first args) (rest args)))
       ;; clojure.main -r / --repl: a REPL, the rest as *command-line-args*.
-      (#{"-r" "--repl"} (first opts))
-      (do (push-thread-bindings
-            {#'clojure.core/*command-line-args* (seq (drop-end-of-options (rest opts)))})
+      (#{"-r" "--repl"} o)
+      (do (run-inits inits args)
+          (push-thread-bindings
+            {#'clojure.core/*command-line-args* (seq (drop-end-of-options args))})
           (repl-session))
-      ;; clojure.main: a bare non-option first arg is a script path and the
-      ;; rest is *command-line-args* — `jolt -M file.clj a b`, or an alias
+      ;; no main option: the inits are the program
+      (nil? o) (run-inits inits nil)
+      ;; clojure.main: a bare non-option arg is a script path ("-" is stdin) and
+      ;; the rest is *command-line-args* -- `jolt -M file.clj a b`, or an alias
       ;; whose :main-opts name a script. Same load shape as `run FILE`.
-      (and (string? (first opts))
-           (seq (first opts))
-           (not (str/starts-with? (first opts) "-")))
-      (run-script! (first opts) (rest opts))
+      (and (string? o) (seq o)
+           (or (= "-" o) (not (str/starts-with? o "-"))))
+      (do (run-inits inits args) (run-script! o args named?))
       :else (throw (ex-info (str "unsupported :main-opts " (pr-str (vec opts))
-                                 " (accepted: -m NS, -e EXPR, -r, or a script FILE)")
+                                 " (accepted: init options -i PATH and -e EXPR, then -m NS, -r, or a script FILE)")
                             {:main-opts (vec opts)})))))
 
 (defn- parse-aliases [s]            ; "-M:a:b" / ":a:b" -> [:a :b]
@@ -369,10 +369,23 @@
 ;; the four cannot drift apart. The file may open with a `#!/usr/bin/env jolt`
 ;; line: the reader takes `#!` as a comment to end of line, the way Clojure's does,
 ;; so an executable script needs nothing else to be readable as a program.
-(defn- run-script! [path args]
+;;
+;; The jolt.file property holds the script's absolute path, as babashka.file does
+;; under bb, so a file can tell being run from being loaded by another script:
+;; (when (= *file* (System/getProperty "jolt.file")) (-main))
+;; Standard input has no path, so it leaves the property unset. So does a script
+;; a task's :main-opts name when the task is one of the :depends that `run
+;; --parallel` runs side by side (`named?` false): with one process-wide property
+;; each of them set, a script could read a sibling's path and skip its own entry
+;; point. A task that runs alone (the target, which starts once its :depends are
+;; done, or any task in a sequential run) sets it like any other script.
+(defn- run-script! [path args named?]
   (push-thread-bindings
     {#'clojure.core/*command-line-args* (seq (drop-end-of-options args))})
-  (load-file (file-arg path))
+  (let [f (file-arg path)]
+    (when (and named? (not= "-" path))
+      (System/setProperty "jolt.file" (.getAbsolutePath (java.io.File. f))))
+    (load-file f))
   nil)
 
 ;; Does a bare argv token name a file to run (rather than a deps.edn task)? A "-"
@@ -420,14 +433,14 @@
         (when (nil? path)
           (throw (ex-info (str (first more) " needs a FILE argument") {})))
         (apply-project! (resolve-current))
-        (run-script! path (drop 2 more)))
+        (run-script! path (drop 2 more) true))
 
       (and (seq more) (not (run-file-arg? (first more))))
       (run-task (first more) (rest more) parallel?)
 
       (seq more)
       (do (apply-project! (resolve-current))
-          (run-script! (first more) (rest more)))
+          (run-script! (first more) (rest more) true))
 
       :else (throw (ex-info "run needs -m NS, a FILE, or a task name" {})))))
 
@@ -444,7 +457,7 @@
     (with-project aliases resolved
       (fn []
         (if (or (seq main-opts) (seq more))
-          (apply-main-opts main-opts more)
+          (apply-main-opts main-opts more true)
           (repl-session))))))
 
 ;; -A:alias… — select the aliases, then run the remaining argv as a command with
@@ -501,13 +514,16 @@
   from the command line wins, else the aliases' :exec-fn; :exec-args merges
   under the command-line k v overrides."
   [argmap fsym-arg args]
-  (let [fsym (qualify-fn (or fsym-arg (:exec-fn argmap)) argmap)
-        _ (when-not fsym (throw (ex-info "No function to execute: supply ns/fn or an alias with :exec-fn" {})))
-        exec-args (parse-exec-args (:exec-args argmap) args)]
-    (require (symbol (namespace fsym)))
-    (if-let [v (resolve fsym)]
-      ((deref v) exec-args)
-      (throw (ex-info (str "Function not found: " fsym) {:fn fsym})))))
+  ;; -X/-T is an entry like -m: the exec fn is user code after the load.
+  (with-entry-bindings
+    (fn []
+      (let [fsym (qualify-fn (or fsym-arg (:exec-fn argmap)) argmap)
+            _ (when-not fsym (throw (ex-info "No function to execute: supply ns/fn or an alias with :exec-fn" {})))
+            exec-args (parse-exec-args (:exec-args argmap) args)]
+        (require (symbol (namespace fsym)))
+        (if-let [v (resolve fsym)]
+          ((deref v) exec-args)
+          (throw (ex-info (str "Function not found: " fsym) {:fn fsym})))))))
 
 ;; -X:alias… [ns/fn] [k v …] — resolve with the aliases, invoke :exec-fn (or
 ;; the given ns/fn) with :exec-args + overrides.
@@ -528,6 +544,29 @@
   (binding [*cli-tool?* true]
     (cmd-X arg more)))
 
+(defn- repl-literal-step
+  "One character inside a string or regex literal (STATE says which): a
+  backslash skips the character it escapes, a quote returns to code."
+  [i depth c state]
+  (cond
+    (= c \\) [(+ i 2) depth state]            ; escaped char
+    (= c \") [(inc i) depth :code]
+    :else    [(inc i) depth state]))
+
+(defn- repl-code-step
+  "One character of code in `s` at `i`: answers the next [i depth state]."
+  [s i depth c]
+  (cond
+    (= c \;)        [(inc i) depth :comment]
+    (= c \\)        [(+ i 2) depth :code]     ; char literal: \(
+    (= c \")        [(inc i) depth :string]
+    (= c \#)        (if (= (get s (inc i)) \")
+                      [(+ i 2) depth :regex]   ; consume the #" together
+                      [(inc i) depth :code])
+    (#{\( \[ \{} c) [(inc i) (inc depth) :code]
+    (#{\) \] \}} c) [(inc i) (dec depth) :code]
+    :else           [(inc i) depth :code]))
+
 (defn- repl-form-complete?
   "True when `s` has balanced ()/[]/{}, no open string/char/regex, and at most
   a trailing comment past the last form. Drives the REPL's read-until-complete
@@ -537,28 +576,13 @@
     (loop [i 0 depth 0 state :code]               ; state: :code :string :regex :comment
       (if (>= i n)
         (and (<= depth 0) (#{:code :comment} state))
-        (let [c (get s i)]
-          (case state
-            :code    (cond
-                       (= c \;)        (recur (inc i) depth :comment)
-                       (= c \\)        (recur (+ i 2) depth :code)     ; char literal: \(
-                       (= c \")        (recur (inc i) depth :string)
-                       (= c \#)        (if (= (get s (inc i)) \")
-                                         (recur (+ i 2) depth :regex)   ; consume the #" together
-                                         (recur (inc i) depth :code))
-                       (#{\( \[ \{} c) (recur (inc i) (inc depth) :code)
-                       (#{\) \] \}} c) (recur (inc i) (dec depth) :code)
-                       :else           (recur (inc i) depth :code))
-            :string  (cond
-                       (= c \\) (recur (+ i 2) depth :string)          ; escaped char
-                       (= c \") (recur (inc i) depth :code)
-                       :else    (recur (inc i) depth :string))
-            :regex   (cond
-                       (= c \\) (recur (+ i 2) depth :regex)
-                       (= c \") (recur (inc i) depth :code)
-                       :else    (recur (inc i) depth :regex))
-            :comment (recur (inc i) depth
-                            (if (#{\newline \return} c) :code :comment))))))))
+        (let [c (get s i)
+              [i depth state]
+              (case state
+                :code    (repl-code-step s i depth c)
+                (:string :regex) (repl-literal-step i depth c state)
+                :comment [(inc i) depth (if (#{\newline \return} c) :code :comment)])]
+          (recur i depth state))))))
 
 (defn- repl-read-form []
   ;; Read lines — printing a secondary prompt for continuations — until the
@@ -576,6 +600,31 @@
         :else       (let [nb (str buf "\n" line)]
                       (if (repl-form-complete? nb) nb (recur nb)))))))
 
+(defn- repl-entry-reader
+  "How the session reads an entry. A terminal gets jolt.line-editor (multi-line
+  editing with parinfer keeping the parens balanced, docs, history); anything
+  else, a pipe or a script or TERM=dumb, keeps repl-read-form, so input that is
+  not typed is read exactly as written. The editor ns loads only when used."
+  []
+  (or (when (jolt.host/term-open?)
+        (when-let [ed ((requiring-resolve 'jolt.line-editor/editor))]
+          (let [read-entry (requiring-resolve 'jolt.line-editor/read-entry)]
+            (fn [] (read-entry ed (str (ns-name *ns*) "=> "))))))
+      repl-read-form))
+
+(defn- repl-eval
+  "Evaluate an entry so that ^C interrupts it: while it runs, SIGINT trips token
+  instead of ending the process, stopping a computation and throwing a sleep or
+  a deref out with InterruptedException. Between entries ^C is the exit it
+  always was."
+  [form token]
+  (jolt.host/interrupt-on-sigint! token)
+  ;; eval-string, not load-string: load-string binds *ns* for its load, as
+  ;; Compiler.load does, and an entry's (ns foo) must switch the session. The
+  ;; session binds *ns* itself (repl-session), as clojure.main's REPL does.
+  (try (jolt.host/run-interruptible token (fn [] (jolt.host/eval-string form)))
+       (finally (jolt.host/interrupt-on-sigint! nil))))
+
 ;; `jolt repl`: resolve the project so deps (git libs) are on the roots and
 ;; native libs are loaded — same context a run gets, so (require '[some.lib])
 ;; works in the REPL — then the session. -M reaches the session directly, with
@@ -585,6 +634,70 @@
        (catch :default _ nil))
   (repl-session))
 
+(defn- repl-load-error
+  "The report for a load's CompilerException, or nil for any other throw. A
+  form that throws while a load runs it (a require, load-file, load-string)
+  leaves the load wrapped, as Compiler.load does: \"Syntax error macroexpanding
+  at (file:line:col).\", :clojure.error/phase :execution, the throw as its
+  cause. That message names neither the cause nor what went wrong, so the REPL
+  reports it as clojure.main's does: an execution error naming the cause's
+  class and the form's position, then the cause's message on its own line.
+  Like clojure.main/ex-str, a plain Exception or RuntimeException goes unnamed.
+  The position is the wrapper's own, path and column included, as the -e
+  report gives it, since no frame of jolt's names an eval fn the way the
+  JVM's does."
+  [e]
+  (let [d (ex-data e)
+        c (ex-cause e)]
+    (when (and c (= :execution (:clojure.error/phase d)))
+      (str "Execution error"
+           (let [n (.getSimpleName (class c))]
+             (when-not (#{"Exception" "RuntimeException"} n) (str " (" n ")")))
+           " at ("
+           ;; an eval's names no file, which clojure.main reads as REPL
+           (when-let [s (:clojure.error/source d)]
+             (str (if (#{"NO_SOURCE_FILE" "NO_SOURCE_PATH"} s) "REPL" s) ":"))
+           (:clojure.error/line d) ":" (:clojure.error/column d) ").\n"
+           (or (ex-message c) (pr-str c))))))
+
+(defn- repl-quit?
+  "Is the entry :repl/quit or :exit? Either ends the session — a reliable
+  gesture that works in any terminal, unlike ^D (some terminals/editors don't
+  deliver it as EOF)."
+  [form]
+  (#{:repl/quit :exit} (try (read-string form) (catch :default _ nil))))
+
+(defn- repl-print-value!
+  "Shift the result history (*1 *2 *3) and print V."
+  [v token]
+  (var-set #'clojure.core/*3 *2)
+  (var-set #'clojure.core/*2 *1)
+  (var-set #'clojure.core/*1 v)
+  ;; the body caught the interrupt and returned
+  (when (jolt.host/interrupted? token) (println))
+  (println (pr-str v)))
+
+(defn- repl-print-error!
+  "Set *e and report E, with the backtrace unless ^C interrupted the entry."
+  [e token]
+  (var-set #'clojure.core/*e e)
+  (let [interrupted? (jolt.host/interrupted? token)]
+    ;; off the line the terminal echoed ^C on
+    (when interrupted? (println))
+    (println "error:" (or (when interrupted? "Evaluation interrupted")
+                          (repl-load-error e)
+                          (ex-message e)
+                          (try ((resolve 'jolt.host/condition-message) e) (catch :default _ nil))
+                          (pr-str e)))
+    (when-let [bt (and (not interrupted?) (jolt.host/backtrace-string))]
+      (print bt))))
+
+(defn- repl-eval-entry! [form]
+  (let [token (jolt.host/make-interrupt)]
+    (try (repl-print-value! (repl-eval form token) token)
+         (catch :default e
+           (repl-print-error! e token)))))
+
 (defn- repl-session []
   ;; REPL-driven development: trace by default so an uncaught error in evaluated
   ;; code shows a tail-frame backtrace, no JOLT_TRACE needed (JOLT_TRACE=0 opts out).
@@ -592,30 +705,45 @@
   (println (str ";; jolt " (version) " repl — :repl/quit or ^D to exit"))
   ;; *repl* reads true inside the session, and the result/exception history
   ;; vars update per evaluation, like clojure.main's REPL.
+  ;; *ns* too, as clojure.main/with-bindings binds it: an entry's in-ns or ns
+  ;; form switches this binding, and the prompt and the next entry read it.
   (push-thread-bindings {#'clojure.core/*repl* true
+                         #'clojure.core/*ns* *ns*
                          #'clojure.core/*1 nil #'clojure.core/*2 nil
                          #'clojure.core/*3 nil #'clojure.core/*e nil})
-  (loop []
-    (let [form (repl-read-form)]
+  (loop [read-entry (repl-entry-reader)]
+    (let [form (read-entry)]
       (when form
-        ;; :repl/quit / :exit exit the loop — a reliable gesture that works in any
-        ;; terminal, unlike ^D (some terminals/editors don't deliver it as EOF).
-        (if (#{:repl/quit :exit} (try (read-string form) (catch :default _ nil)))
+        (cond
+          (repl-quit? form)
           nil
-          (do
-            (try (let [v (load-string form)]
-                   (var-set #'clojure.core/*3 *2)
-                   (var-set #'clojure.core/*2 *1)
-                   (var-set #'clojure.core/*1 v)
-                   (println (pr-str v)))
-                 (catch :default e
-                   (var-set #'clojure.core/*e e)
-                   (println "error:" (or (ex-message e)
-                                         (try ((resolve 'jolt.host/condition-message) e) (catch :default _ nil))
-                                         (pr-str e)))
-                   (when-let [bt (jolt.host/backtrace-string)]
-                     (print bt))))
-            (recur)))))))
+          ;; an entry the editor submitted blank, or abandoned with ^C
+          (str/blank? form)
+          (recur read-entry)
+          :else
+          (do (repl-eval-entry! form)
+              (recur read-entry)))))))
+
+;; A task that takes a command's name usually wants that command underneath: a
+;; `build` task that shells out to `jolt build -m app.main`. That inner call would
+;; land on the task again, forever. So while an :override-builtin task runs, its
+;; command and project are listed in JOLT_OVERRIDE_ACTIVE, which every child
+;; process inherits, and a jolt started with its own command and project on that
+;; list runs the built-in. Keyed by project as well as command, so a task that
+;; runs `jolt build` in another project still reaches that project's own task.
+;; `jolt run build` marks it too, since the task's body is the same either way.
+(def ^:private override-active-var "JOLT_OVERRIDE_ACTIVE")
+
+(defn- override-key [cmd]
+  (str cmd " " (.getCanonicalPath (java.io.File. (project-dir)))))
+
+(defn- override-active []
+  (when-let [v (jolt.host/getenv override-active-var)]
+    (remove str/blank? (str/split-lines v))))
+
+(defn- mark-override-active! [cmd]
+  (jolt.host/setenv! override-active-var
+                     (str/join "\n" (cons (override-key cmd) (override-active)))))
 
 ;; A bb.edn / deps.edn :tasks entry. The semantics live in jolt.tasks — required
 ;; here only when a task actually runs, so the CLI's startup closure (and the
@@ -632,27 +760,37 @@
     (when (nil? task)
       (throw (ex-info (str "unknown command or task: " name " (see 'jolt tasks')")
                       {:name name})))
-    ;; tolerant: see load-natives! — the task may be the build step for a
+    (when (and (map? task) (:override-builtin task))
+      (mark-override-active! name))
+    ;; tolerant: see natives/load-natives! — the task may be the build step for a
     ;; :jolt/native library that does not exist yet
     (apply-project! resolved false)
-    ((requiring-resolve 'jolt.tasks/run-task!)
-     {:tasks (:tasks resolved)
-      :name name
-      ;; :args verbatim — a :main-opts task hands them to run-ns, which is the
-      ;; one end-of-options point for every ns entry form and consumes the
-      ;; leading "--" itself. :app-args is the same list with it consumed, for
-      ;; the *command-line-args* a code body sees. Dropping it in both places
-      ;; would eat a second standalone "--" that is the program's own data.
-      :args (vec more)
-      :app-args (vec (drop-end-of-options more))
-      :parallel parallel?
-      :run-main-opts apply-main-opts})))
+    ;; babashka's exit rule, not clojure.main's: bb's future and agent threads are
+    ;; daemons, so a task ends without waiting on them (a Thread it starts, or a
+    ;; pool it never shuts down, still holds the process up, as there)
+    (jolt.host/agent-threads-daemon!)
+    ;; a task is an entry too (clojure.main -T): its body is user code running
+    ;; after the load, and :run-main-opts lands in run-ns' own entry frame.
+    (with-entry-bindings
+      (fn []
+        ((requiring-resolve 'jolt.tasks/run-task!)
+         {:tasks (:tasks resolved)
+          :name name
+          ;; the argv after the task name, verbatim. A code body sees it as
+          ;; *command-line-args* with every "--" kept, as babashka hands a task
+          ;; its argv (jolt#1603): jolt parses no options after the task name, so
+          ;; a "--" there is the task's to read. A :main-opts task hands the list
+          ;; to run-ns, the end-of-options point for every ns entry form, which
+          ;; consumes a leading "--" the way `bb -m` does.
+          :args (vec more)
+          :parallel parallel?
+          :run-main-opts apply-main-opts})))))
 
 ;; `jolt tasks` — the listing. Reads the :tasks maps alone: naming the tasks
 ;; needs no dependency expansion, and a project whose deps don't resolve should
 ;; still be able to say what it can run.
 (defn- cmd-tasks []
-  ((requiring-resolve 'jolt.tasks/list-tasks!) (deps/project-tasks (project-dir))))
+  ((requiring-resolve 'jolt.tasks/list-tasks!) (deps/project-tasks (project-dir) *cli-repro?*)))
 
 ;; `jolt completions <shell>` prints the function to source; `completions tasks`
 ;; prints the name/doc lines that function asks for when a project's config
@@ -665,8 +803,40 @@
       nil (throw (ex-info "completions needs a shell: zsh, bash, fish, or tasks" {}))
       "tasks" (run! println
                     ((requiring-resolve 'jolt.completions/task-lines)
-                     (deps/project-tasks (project-dir))))
+                     (deps/project-tasks (project-dir) *cli-repro?*)))
       (print ((requiring-resolve 'jolt.completions/snippet) what "jolt")))))
+
+;; `jolt org.babashka.cli/completions complete --shell zsh -- <task> <token>…`
+;; — babashka.cli's hidden completion callback, answered here for a task that
+;; parses (one with :exec-fn or :cmd). The generated snippets complete a task
+;; NAME from their own cache and call back only for a task those cached lines
+;; marked as one that parses, so a plain task still costs a completing shell no
+;; jolt start at all.
+;;
+;; Nothing on this path may report a failure: the stub discards stderr and reads
+;; stdout as the candidate list, so a project whose deps do not resolve has to
+;; come back as babashka.cli's file-completion marker rather than as an error —
+;; anything else both offers nothing and suppresses the shell's own fallback.
+(defn- cmd-cli-completions [more]
+  (let [[sub & opts] more
+        shell (or (second (drop-while #(not= "--shell" %) opts)) "zsh")
+        toks  (vec (rest (drop-while #(not= "--" %) opts)))]
+    (case sub
+      ;; the stub to install is jolt's own — it is the one that knows to call
+      ;; back here, and for which tasks
+      "snippet" (print ((requiring-resolve 'jolt.completions/snippet) shell "jolt"))
+      "complete"
+      (let [tasks (try (deps/project-tasks (project-dir) *cli-repro?*) (catch :default _ nil))
+            t     (and (seq toks) (get tasks (symbol (first toks))))]
+        ;; a handler lives on the project's paths, or on the task's own, so the
+        ;; project is applied before the tree is described — tolerantly (a task
+        ;; may be the build step for a :jolt/native library that is missing) and
+        ;; muted, since a resolution's own output is not a candidate
+        (when (map? t)
+          (try (with-out-str (apply-project! (resolve-for-task t) false))
+               (catch :default _ nil)))
+        ((requiring-resolve 'jolt.tasks/complete!) tasks toks shell))
+      (println "org.babashka.cli/file-completion"))))
 
 ;; A task that shares a built-in's name but does not claim it loses the name, and
 ;; the built-in then reports in its own terms: in a project whose deps.edn has a
@@ -685,10 +855,10 @@
 ;; a small file read rather than loading the task runner on every command.
 ;; A task that does not claim the name is warned about on the way past.
 (defn- builtin-overridden? [cmd]
-  (let [t (get (deps/project-tasks (project-dir)) (symbol cmd))]
+  (let [t (get (deps/project-tasks (project-dir) *cli-repro?*) (symbol cmd))]
     (cond
       (nil? t)                             false
-      (and (map? t) (:override-builtin t)) true
+      (and (map? t) (:override-builtin t)) (not (some #{(override-key cmd)} (override-active)))
       :else                                (do (warn-shadowed-task! cmd) false))))
 
  ;; build [-m NS | FILE] [-o OUT] [--opt | --dev] [--no-direct-link] — AOT-compile
@@ -706,296 +876,359 @@
  ;; stays var-routed automatically. --no-direct-link (or deps.edn :jolt/build
  ;; {:direct-link false}) opts back out to dynamic var routing; --dev stays dynamically
  ;; linked. --direct-link is kept as a now-redundant alias.
-;; The static-link description of a :jolt/native spec for this platform, or nil.
-;; :static may be flat ({:archive "…"} / {:lib "z" :libdir "…"}) or per-platform
-;; ({:darwin {…} :linux {…}}). Returns a vector build.ss reads and wraps in the
-;; platform's force-load flags: ["archive" abspath] or ["lib" name libdir].
-(defn- static-link-spec [spec plat base]
-  (when-let [s (:static spec)]
-    (let [p (get s plat)
-          s (if (map? p) p s)
-          ;; relative to the deps.edn that declared it, not to the build's cwd:
-          ;; a dependency ships its archive beside its own sources, and even the
-          ;; project's own "native/libfoo.a" only worked when the build happened
-          ;; to run from the project dir — which bin/jolt, which cd's to the jolt
-          ;; tree, never does (jolt-9a8).
-          root (native-root spec base)]
-      (cond
-        (:archive s) ["archive" (native-build-path root (:archive s))]
-        (:lib s)     ["lib" (:lib s) (if-let [d (:libdir s)]
-                                       (native-build-path root d)
-                                       "")]
-        :else        nil))))
 
-;; Encode a deps.edn :jolt/native spec for the build launcher, resolving the
-;; current platform's candidate list now (the binary runs on this OS). Each entry
-;; becomes a vector the launcher (build.ss) reads:
-;;   ["process"]            — the running binary's own symbols (libc)
-;;   ["static" form …]      — the lib's archive, cc-linked into the binary; its
-;;                            symbols load from the process (default when :static
-;;                            is present and --dynamic wasn't passed)
-;;   ["req"|"opt" cand…]    — load a shared object at runtime, trying each in turn
-;; dynamic? forces the runtime path for every lib (the --dynamic build flag).
-(defn- encode-natives [natives dynamic? base]
-  (let [plat (current-platform)]
-    (vec (for [spec natives]
-           (let [static (and (not dynamic?) (static-link-spec spec plat base))]
-             (cond
-               (:process spec) ["process"]
-               static          (into ["static"] static)
-               :else           (let [c (get spec plat)
-                                     cands (mapv #(native-candidate (native-root spec base) %)
-                                                 (if (string? c) [c] (vec c)))]
-                                 (into [(if (:optional spec) "opt" "req")] cands))))))))
+(defn- profile-use-files
+  "The files after each --profile-use in ARGS, up to the next flag."
+  [args]
+  (loop [a args, acc []]
+    (cond
+      (empty? a) acc
+      (= "--profile-use" (first a))
+      (let [[fs rest-a] (split-with #(not (str/starts-with? % "-")) (rest a))]
+        (recur rest-a (into acc fs)))
+      :else (recur (rest a) acc))))
+
+;; Flags of `jolt build` that consume the next argument, and the key its value
+;; lands under in parse-build-args' result. --boot's value is read from the flag
+;; args by build-boot-mode instead (it needs the alias rules there); it is
+;; consumed here so a bare `build --boot small` does not read `small` as the
+;; entry namespace.
+(def ^:private build-value-flags
+  {"-m" :entry
+   "-o" :out
+   ;; cross-compilation: --target <machine> [--target-pack <dir>]
+   "--target" :target
+   "--target-pack" :target-pack
+   "--boot" nil})
+
+(defn- parse-build-args
+  "The entry namespace, -o, --target, --target-pack and --include values from a
+  `jolt build` command line. Flags are recognized only before `--`; the first
+  other argument is the entry unless -m names one."
+  [args]
+  (loop [a args, opts {:includes []}, end-opts? false]
+    (let [cur (first a)]
+      (cond
+        (empty? a) opts
+        end-opts? (recur (rest a) (update opts :entry #(or % cur)) true)
+        (= "--" cur) (recur (rest a) opts true)
+        (contains? build-value-flags cur)
+        (recur (drop 2 a)
+               (if-let [k (get build-value-flags cur)] (assoc opts k (second a)) opts)
+               false)
+        ;; --profile-use takes every file after it, so a shell glob over several
+        ;; runs' dumps works (profile-use-files)
+        (= "--profile-use" cur)
+        (recur (drop-while #(not (str/starts-with? % "-")) (rest a)) opts false)
+        ;; --include takes a value too, and repeats; deps.edn
+        ;; :jolt/build {:include [ns …]} is read alongside it (build-include-names).
+        (= "--include" cur)
+        (let [v (second a)]
+          (when (or (nil? v) (str/starts-with? v "-"))
+            (throw (ex-info "--include needs a namespace name" {:include v})))
+          (recur (drop 2 a) (update opts :includes conj v) false))
+        (str/starts-with? cur "-") (recur (rest a) opts false)
+        :else (recur (rest a) (update opts :entry #(or % cur)) false)))))
+
+(defn- as-vector
+  "A deps.edn value that may be given as one item or a collection of them."
+  [v]
+  (cond (nil? v) [] (sequential? v) (vec v) :else [v]))
+
+(defn- build-mode [flag-args build]
+  (cond (some #{"--opt"} flag-args) "optimized"
+        (some #{"--dev"} flag-args) "dev"
+        (:opt build)                "optimized"
+        :else                       "release"))
+
+;; Output paths resolve against the project dir (JOLT_PWD), not the CLI's
+;; cwd — bin/jolt cd's to the jolt repo, so a bare relative path would land
+;; there. Default output is cargo-style under target/: --dev -> target/debug,
+;; release/--opt -> target/release, the binary named after the project dir
+;; (falling back to the entry's first segment). The <name>.build scratch dir
+;; the driver creates sits next to it, so it lands under the same target dir.
+;; An explicit -o is honored: absolute as-is, relative against the project.
+(defn- build-output-path [pdir entry mode out]
+  (let [;; the project dir's own name; "." (JOLT_PWD unset, the built binary
+        ;; started in the project) resolves to the directory it stands for
+        seg (.getName (java.io.File. pdir))
+        seg (if (or (str/blank? seg) (= "." seg))
+              (.getName (.getCanonicalFile (java.io.File. pdir)))
+              seg)
+        proj (if (str/blank? seg) (first (str/split entry #"\.")) seg)]
+    (cond
+      (nil? out) (str pdir "/target/" (if (= mode "dev") "debug" "release") "/" proj)
+      (natives/path-rooted? out) out
+      :else (str pdir "/" out))))
+
+;; How the boot image is encoded (jolt-lang/jolt#886), ordered from
+;; fastest-to-start to smallest-on-disk:
+;;   fast   vfasl + LZ4   the default
+;;   small  vfasl + gzip  ~a third smaller than a plain boot, and
+;;                        still faster to start than one
+;;   plain  no vfasl      the boot 0.8.4 produced
+;; --no-vfasl is the spelling #886 asked for and stays as an alias for
+;; `--boot plain`. Precedence, resolved here and nowhere else so there
+;; is one rule: CLI > deps.edn > environment > default, and WITHIN
+;; each of those the explicit --boot spelling beats the alias. The
+;; other order looks harmless and is not: a script that adds
+;; `--boot small` without dropping the `--no-vfasl` it already had is
+;; exactly the migration #886 is on, and it would silently keep the
+;; larger, slower `plain` boot it was trying to leave.
+;;
+;; A BLANK environment variable reads as unset, the way bin/jolt
+;; already treats JOLT_NO_DEVCACHE. CI exports an empty value for a
+;; matrix leg that did not fill one in, and that must neither fail the
+;; build (JOLT_BOOT= hit the validation below with an empty string)
+;; nor quietly change it (JOLT_NO_VFASL= forced plain).
+(defn- build-boot-mode [flag-args build]
+  (let [env (fn [k] (let [v (System/getenv k)]
+                      (when-not (str/blank? v) v)))
+        tail (drop-while #(not= "--boot" %) flag-args)
+        cli (when (seq tail)
+              (let [v (second tail)]
+                (when (or (nil? v) (str/starts-with? v "-"))
+                  (throw (ex-info "--boot needs a value: fast, small or plain" {})))
+                v))
+        v (or cli
+              (when (some #{"--no-vfasl"} flag-args) "plain")
+              (some-> (:boot build) name)
+              (when (:no-vfasl build) "plain")
+              (env "JOLT_BOOT")
+              (when (env "JOLT_NO_VFASL") "plain")
+              "fast")]
+    (when-not (#{"fast" "small" "plain"} v)
+      (throw (ex-info (str "--boot must be fast, small or plain (got " v ")")
+                      {:boot v})))
+    v))
+
+;; Namespaces to bake besides the require closure — deps.edn
+;; :jolt/build {:include […]}, unioned with --include NS: names the
+;; static scan cannot see, reached only by a runtime
+;; requiring-resolve (a plugin loader). Symbols or strings; the
+;; driver fails the build on a name with no source file, rather
+;; than silently baking nothing.
+(defn- build-include-names [cli-includes build]
+  (into [] (comp (map str) (remove str/blank?) (distinct))
+        (concat cli-includes (as-vector (:include build)))))
+
+;; Dependency-root files NOT to bake into the binary — deps.edn
+;; :jolt/build {:exclude-resources [glob …]}, matched against the
+;; name io/resource asks for: a file no jolt program reads (a
+;; ClojureScript externs `*.ext.js`) that a dependency ships anyway.
+;; The project's only, like :embed.
+(defn- build-exclude-resources [build]
+  (let [globs (as-vector (:exclude-resources build))]
+    (doseq [p globs]
+      (when-not (and (string? p) (not (str/blank? p)))
+        (throw (ex-info (str ":exclude-resources takes glob strings (got " (pr-str p) ")")
+                        {:exclude-resources p}))))
+    (vec (distinct globs))))
+
+;; --profile-gen builds a binary that writes Chez block counts as it
+;; exits; --profile-use FILE... builds with them (RFC 0015 part 2).
+;; Passed to the driver as "gen" or the files, resolved like -o.
+(defn- build-profile [flag-args pdir]
+  (let [gen? (boolean (some #{"--profile-gen"} flag-args))
+        use? (boolean (some #{"--profile-use"} flag-args))
+        files (mapv #(if (natives/path-rooted? %) % (str pdir "/" %))
+                    (profile-use-files flag-args))]
+    (cond
+      (and gen? (or (seq files) use?))
+      (throw (ex-info "--profile-gen and --profile-use are two builds: generate first, then use" {}))
+      gen? "gen"
+      use? (do (when (empty? files)
+                 (throw (ex-info "--profile-use needs the profile files a --profile-gen binary wrote" {})))
+               (doseq [f files]
+                 (when-not (.exists (java.io.File. f))
+                   (throw (ex-info (str "--profile-use: no profile file " f) {:file f}))))
+               files)
+      :else nil)))
+
+(defn- build-options
+  "Everything `jolt build` decides from its command line and deps.edn's
+  :jolt/build, validated before any native library is built."
+  [more {:keys [build] :as resolved}]
+  (let [opts (parse-build-args more)
+        entry (:entry opts)
+        ;; flags are only recognized before the end-of-options marker
+        flag-args (take-while #(not= "--" %) more)
+        mode (build-mode flag-args build)
+        pdir (project-dir)
+        _ (when (nil? entry)
+            (throw (ex-info "build needs an entry: -m NS" {})))
+        ;; cross-compilation (--target <machine>): the output binary is for a
+        ;; different Chez machine. Needs a prepared target pack (--target-pack
+        ;; DIR or $JOLT_TARGET_PACK) — see tools/cross-compile/README.md.
+        target (:target opts)
+        target-pack (or (:target-pack opts) (System/getenv "JOLT_TARGET_PACK"))]
+    {:entry entry
+     :out (build-output-path pdir entry mode (:out opts))
+     :mode mode
+     :pdir pdir
+     :target target
+     :target-pack target-pack
+     ;; :jolt/native libs with a :static archive are cc-linked into the
+     ;; binary by default; --dynamic (or deps.edn :jolt/build {:dynamic-natives
+     ;; true}) keeps the old behavior — load a shared object at runtime.
+     :dynamic-natives? (boolean (or (some #{"--dynamic"} flag-args) (:dynamic-natives build)))
+     ;; closed-world direct-linking is the release default: ON for release and
+     ;; optimized (the throughput lever), OFF for --dev. --no-direct-link (or
+     ;; deps.edn :jolt/build {:direct-link false}) opts back out; --direct-link
+     ;; is a now-redundant alias. ^:redef/^:dynamic defs always stay var-routed.
+     :direct-link? (and (not= mode "dev")
+                        (not (or (some #{"--no-direct-link"} flag-args)
+                                 (false? (:direct-link build)))))
+     ;; closed world (drop every def not reachable from -main, core included):
+     ;; --closed-world, or --tree-shake as it was first named, or deps.edn
+     ;; :jolt/build {:closed-world true} / {:tree-shake true}.
+     :tree-shake? (boolean (or (some #{"--closed-world" "--tree-shake"} flag-args)
+                               (:closed-world build) (:tree-shake build)))
+     :boot-mode (build-boot-mode flag-args build)
+     ;; defs the project and its deps vouch never resolve vars at runtime
+     ;; in the built binary (deps.edn :jolt/tree-shake {:allow-dynamic […]},
+     ;; unioned by resolve-project): the shake skips them in its bail scan
+     ;; instead of keeping everything. Every build reads it: the compiler
+     ;; verdict (dce-needs-compiler?) runs the same bail scan, so a vouched
+     ;; resolve no longer keeps the compiler resident. A vouched eval still
+     ;; bails: the compiler image is direct-linked against the whole core
+     ;; and cannot run over a shaken one (dce.ss dce-bail-scan).
+     :allow-dynamic (vec (:allow-dynamic resolved))
+     :include-names (build-include-names (:includes opts) build)
+     :exclude-resources (build-exclude-resources build)
+     ;; a shared library (callable from C/C++/Rust via jolt_library_init +
+     ;; jolt_lookup) instead of an executable: --library.
+     :library? (boolean (some #{"--library"} flag-args))
+     ;; --signable: an ordinary, same-machine executable build still
+     ;; produces a structurally complete (and therefore strictly
+     ;; signable) binary by cc-linking the boot in as a C array (against
+     ;; this jolt's own embedded kernel when it carries one), rather than
+     ;; appending the boot image past its embedded launcher stub. A
+     ;; self-contained jolt's default output has most of its bytes
+     ;; outside its own Mach-O/PE/ELF image, which a strict signature
+     ;; check (codesign --verify --strict on macOS) correctly refuses.
+     ;; No effect on --library (build-shared is always signable) or on
+     ;; a --target build (already forced onto this path).
+     :signable? (boolean (some #{"--signable"} flag-args))
+     ;; tail-frame tracing is baked into a built binary by default; --no-trace
+     ;; (or deps.edn :jolt/build {:trace false}, or JOLT_TRACE=0 in the build's
+     ;; environment) bakes an untraced one: no entry prologue, no site markers.
+     :trace? (not (or (some #{"--no-trace"} flag-args) (false? (:trace build))))
+     :profile (build-profile flag-args pdir)
+     ;; Build-selected instrumentation aspects (fork compiler line): the report
+     ;; path defaults beside the artifact's scratch dir, and the resolved
+     ;; selection travels to the build driver as its trailing option.
+     :aspect-config (let [out (build-output-path pdir entry mode (:out opts))
+                          p (:aspect-report build)
+                          aspect-report (cond
+                                          (nil? p) (str out ".build/aspects.edn")
+                                          (natives/path-rooted? p) p
+                                          :else (str pdir "/" p))]
+                      (aspects/resolve-build-config
+                        (:aspects build) aspect-report
+                        (:allow-control-aspects build)))}))
 
 (defn- project-path [path]
   (when path
-    (let [file (io/file path)]
-      (str (if (.isAbsolute file) file (io/file (project-dir) path))))))
+    (let [file (java.io.File. path)]
+      (str (if (.isAbsolute file) file (java.io.File. (project-dir) path))))))
+
+(def ^:private aspects-usage
+  (str "usage: jolt aspects plan | jolt aspects explain [REPORT] | "
+       "jolt aspects manifest [--check]"))
+
+(defn- aspects-manifest-path [aspect-authoring]
+  (let [configured (:manifest aspect-authoring)]
+    (when-not (string? configured)
+      (throw (ex-info "jolt aspects manifest needs :jolt/aspects :manifest path"
+                      {:jolt/aspects aspect-authoring})))
+    configured))
+
+(defn- render-aspects-manifest [aspect-authoring]
+  (let [temp-dir (java.nio.file.Files/createTempDirectory
+                  "jolt-aspects-"
+                  (into-array java.nio.file.attribute.FileAttribute []))]
+    (try
+      (binding [*compile-path* (str temp-dir)]
+        (aspects/render-manifest
+         (aspects/collect-manifest aspect-authoring compile)))
+      (finally
+        (jolt.host/delete-tree! (str temp-dir))))))
+
+(defn- cmd-aspects-manifest [check-arg extra]
+  (when (or (seq extra) (and check-arg (not= "--check" check-arg)))
+    (throw (ex-info "usage: jolt aspects manifest [--check]"
+                    {:args (vec (cons check-arg extra))})))
+  (let [{:keys [aspect-authoring] :as resolved} (resolve-current)
+        _ (apply-project-roots! resolved)
+        configured-path (aspects-manifest-path aspect-authoring)
+        file (java.io.File. (project-path configured-path))
+        rendered (render-aspects-manifest aspect-authoring)]
+    (if check-arg
+      (if (and (.isFile file) (= rendered (slurp file)))
+        (println (str "aspect manifest is current: " configured-path))
+        (throw (ex-info (str "generated aspect manifest is stale: " configured-path)
+                        {:manifest configured-path})))
+      (do
+        (when-some [parent (.getParentFile file)]
+          (.mkdirs parent))
+        (spit file rendered)
+        (println (str "wrote aspect manifest: " configured-path))))))
+
+(defn- aspects-plan [build]
+  (aspects/plan-data
+   (aspects/resolve-build-config
+    (:aspects build) (project-path (:aspect-report build))
+    (:allow-control-aspects build))))
+
+(defn- cmd-aspects-explain [build plan report-arg]
+  (let [explicit? (some? report-arg)
+        report-path (or (project-path report-arg) (project-path (:aspect-report build)))
+        report-file (when report-path (java.io.File. report-path))
+        _ (when (and explicit? (not (.isFile report-file)))
+            (throw (ex-info (str "aspect report not found: " report-arg)
+                            {:report report-arg})))
+        report (when (and report-file (.isFile report-file))
+                 (edn/read-string (slurp report-file)))
+        label (when report
+                (if explicit? report-arg
+                    (or (:aspect-report build) "configured build report")))]
+    (run! println (aspects/explain-lines plan report label))))
 
 (defn- cmd-aspects [more]
-  (let [[subcommand report-arg & extra] more]
-    (when (nil? subcommand)
-      (throw (ex-info
-              (str "usage: jolt aspects plan | jolt aspects explain [REPORT] | "
-                   "jolt aspects manifest [--check]")
-              {:args (vec more)})))
-    (if (= "manifest" subcommand)
+  (let [[subcommand report-arg & extra] more
+        usage! #(throw (ex-info aspects-usage {:args (vec more)}))]
+    (case subcommand
+      "manifest" (cmd-aspects-manifest report-arg extra)
+      ("plan" "explain")
       (do
-        (when (or (seq extra)
-                  (and report-arg (not= "--check" report-arg)))
-          (throw (ex-info "usage: jolt aspects manifest [--check]"
-                          {:args (vec more)})))
-        (let [{:keys [aspect-authoring] :as resolved}
-              (resolve-current)
-              _ (apply-project-roots! resolved)
-              configured-path (:manifest aspect-authoring)
-              _ (when-not (string? configured-path)
-                  (throw (ex-info
-                          "jolt aspects manifest needs :jolt/aspects :manifest path"
-                          {:jolt/aspects aspect-authoring})))
-              path (project-path configured-path)
-              file (io/file path)
-              temp-dir (java.nio.file.Files/createTempDirectory
-                        "jolt-aspects-"
-                        (into-array java.nio.file.attribute.FileAttribute []))]
-          (try
-            (let [rendered
-                  (binding [*compile-path* (str temp-dir)]
-                    (aspects/render-manifest
-                     (aspects/collect-manifest aspect-authoring compile)))]
-              (if (= "--check" report-arg)
-                (if (and (.isFile file) (= rendered (slurp file)))
-                  (println (str "aspect manifest is current: " configured-path))
-                  (throw (ex-info (str "generated aspect manifest is stale: "
-                                       configured-path)
-                                  {:manifest configured-path})))
-                (do
-                  (when-some [parent (.getParentFile file)]
-                    (.mkdirs parent))
-                  (spit file rendered)
-                  (println (str "wrote aspect manifest: " configured-path)))))
-            (finally
-              (jolt.host/delete-tree! (str temp-dir))))))
-      (do
-        (when (or (seq extra)
-                  (and (= "plan" subcommand) report-arg)
-                  (not (contains? #{"plan" "explain"} subcommand)))
-          (throw (ex-info
-                  (str "usage: jolt aspects plan | jolt aspects explain [REPORT] | "
-                       "jolt aspects manifest [--check]")
-                  {:args (vec more)})))
+        (when (or (seq extra) (and (= "plan" subcommand) report-arg))
+          (usage!))
         (let [{:keys [build] :as resolved} (resolve-current)
               _ (apply-project-roots! resolved)
-              configured-report (project-path (:aspect-report build))
-              config (aspects/resolve-build-config
-                      (:aspects build) configured-report
-                      (:allow-control-aspects build))
-              plan (aspects/plan-data config)]
-          (case subcommand
-            "plan" (prn plan)
-            "explain"
-            (let [explicit? (some? report-arg)
-                  report-path (or (project-path report-arg) configured-report)
-                  report-file (some-> report-path io/file)
-                  _ (when (and explicit? (not (.isFile report-file)))
-                      (throw (ex-info (str "aspect report not found: " report-arg)
-                                      {:report report-arg})))
-                  report (when (and report-file (.isFile report-file))
-                           (edn/read-string (slurp report-file)))
-                  label (when report
-                          (if explicit? report-arg
-                              (or (:aspect-report build)
-                                  "configured build report")))]
-              (run! println
-                    (aspects/explain-lines plan report label)))))))))
-
-;; Say which :jolt/native libraries the built binary will still dlopen. A
-;; `jolt build` is otherwise self-contained — the Clojure, the runtime and every
-;; :static archive are IN the file — so a lib that stayed dynamic is the one
-;; reason the binary is not the single dependency-free artifact a static build
-;; is taken to be, and nothing said so (jolt-9a8). Silence here read as "there is
-;; nothing left to ship", which was wrong exactly when it mattered.
-;;
-;; Not a warning: a system lib the OS resolves by soname (libc, libcrypto) is the
-;; normal case and there is nothing to fix. It names what the binary needs so the
-;; person shipping it knows, and points at the key that would link it in.
-(defn- report-runtime-natives! [encoded natives dynamic?]
-  (let [dyn (->> (map vector encoded natives)
-                 (filter (fn [[e _]] (#{"req" "opt"} (first e))))
-                 vec)]
-    (when (seq dyn)
-      (binding [*out* *err*]
-        (println (str "jolt build: " (count dyn) " :jolt/native "
-                      (if (= 1 (count dyn)) "library is" "libraries are")
-                      " loaded at runtime — the binary needs "
-                      (if (= 1 (count dyn)) "it" "them")
-                      " on the host"
-                      (if dynamic?
-                        " (--dynamic was passed):"
-                        "; declare :static {:archive \"…\"} to link one in:")))
-        (doseq [[e spec] dyn]
-          (println (str "  " (or (:name spec) "?")
-                        (when (= "opt" (first e)) " (optional)")
-                        " — " (str/join ", " (rest e)))))))))
+              plan (aspects-plan build)]
+          (if (= "plan" subcommand)
+            (prn plan)
+            (cmd-aspects-explain build plan report-arg))))
+      (usage!))))
 
 (defn- cmd-build [more]
-  (let [{:keys [project-paths embed-dirs build] :as resolved}
-        (resolve-current)]
+  (let [{:keys [project-paths embed-dirs] :as resolved} (resolve-current)]
     (apply-project! resolved)
-    (let [opts (loop [a more, entry nil, out nil, target nil, tpack nil, end-opts? false]
-                 (let [cur (first a)]
-                   (cond
-                     (empty? a)                              {:entry entry :out out :target target :target-pack tpack}
-                     (and (not end-opts?) (= "--" cur))      (recur (rest a) entry out target tpack true)
-                     (and (not end-opts?) (= "-m" cur))      (recur (drop 2 a) (second a) out target tpack false)
-                     (and (not end-opts?) (= "-o" cur))      (recur (drop 2 a) entry (second a) target tpack false)
-                     ;; cross-compilation: --target <machine> [--target-pack <dir>]
-                     (and (not end-opts?) (= "--target" cur))      (recur (drop 2 a) entry out (second a) tpack false)
-                     (and (not end-opts?) (= "--target-pack" cur)) (recur (drop 2 a) entry out target (second a) false)
-                     ;; --boot takes a value; skip both so a bare `build --boot small`
-                     ;; does not read `small` as the entry namespace.
-                     (and (not end-opts?) (= "--boot" cur))        (recur (drop 2 a) entry out target tpack false)
-                     (and (not end-opts?) (str/starts-with? cur "-")) (recur (rest a) entry out target tpack false)
-                     :else                                   (recur (rest a) (or entry cur) out target tpack end-opts?))))
-          entry (:entry opts)
-          ;; flags are only recognized before the end-of-options marker
-          flag-args (take-while #(not= "--" %) more)
-          mode  (cond (some #{"--opt"} flag-args) "optimized"
-                      (some #{"--dev"} flag-args) "dev"
-                      (:opt build)                "optimized"
-                      :else                       "release")]
-      (when (nil? entry)
-        (throw (ex-info "build needs an entry: -m NS" {})))
-      ;; Output paths resolve against the project dir (JOLT_PWD), not the CLI's
-      ;; cwd — bin/jolt cd's to the jolt repo, so a bare relative path would land
-      ;; there. Default output is cargo-style under target/: --dev -> target/debug,
-      ;; release/--opt -> target/release, the binary named after the project dir
-      ;; (falling back to the entry's first segment). The <name>.build scratch dir
-      ;; the driver creates sits next to it, so it lands under the same target dir.
-      ;; An explicit -o is honored: absolute as-is, relative against the project.
-      (let [pdir (project-dir)
-            ;; the project dir's own name; "." (JOLT_PWD unset, the built binary
-            ;; started in the project) resolves to the directory it stands for
-            proj (let [seg (last (str/split pdir #"/"))
-                       seg (if (or (str/blank? seg) (= "." seg))
-                             (.getName (.getCanonicalFile (java.io.File. pdir)))
-                             seg)]
-                   (if (str/blank? seg) (first (str/split entry #"\.")) seg))
-            out (let [o (:out opts)]
-                  (cond
-                    (nil? o) (str pdir "/target/" (if (= mode "dev") "debug" "release") "/" proj)
-                    (str/starts-with? o "/") o
-                    :else (str pdir "/" o)))
-            ;; :jolt/native libs with a :static archive are cc-linked into the
-            ;; binary by default; --dynamic (or deps.edn :jolt/build {:dynamic-natives
-            ;; true}) keeps the old behavior — load a shared object at runtime.
-            dynamic-natives? (boolean (or (some #{"--dynamic"} flag-args) (:dynamic-natives build)))
-            natives (encode-natives (:natives resolved) dynamic-natives?
-                                    (or (:project-dir resolved) pdir))
-            _ (report-runtime-natives! natives (:natives resolved) dynamic-natives?)
-            ;; closed-world direct-linking is the release default: ON for release and
-            ;; optimized (the throughput lever), OFF for --dev. --no-direct-link (or
-            ;; deps.edn :jolt/build {:direct-link false}) opts back out; --direct-link
-            ;; is a now-redundant alias. ^:redef/^:dynamic defs always stay var-routed.
-            no-dl?       (or (some #{"--no-direct-link"} flag-args) (false? (:direct-link build)))
-            direct-link? (and (not (= mode "dev")) (not no-dl?))
-            ;; closed world (drop every def not reachable from -main, core included):
-            ;; --closed-world, or --tree-shake as it was first named, or deps.edn
-            ;; :jolt/build {:closed-world true} / {:tree-shake true}.
-            tree-shake? (boolean (or (some #{"--closed-world" "--tree-shake"} flag-args)
-                                     (:closed-world build) (:tree-shake build)))
-            ;; how the boot image is encoded (jolt-lang/jolt#886), ordered from
-            ;; fastest-to-start to smallest-on-disk:
-            ;;   fast   vfasl + LZ4   the default
-            ;;   small  vfasl + gzip  ~a third smaller than a plain boot, and
-            ;;                        still faster to start than one
-            ;;   plain  no vfasl      the boot 0.8.4 produced
-            ;; --no-vfasl is the spelling #886 asked for and stays as an alias for
-            ;; `--boot plain`. Precedence, resolved here and nowhere else so there
-            ;; is one rule: CLI > deps.edn > environment > default, and WITHIN
-            ;; each of those the explicit --boot spelling beats the alias. The
-            ;; other order looks harmless and is not: a script that adds
-            ;; `--boot small` without dropping the `--no-vfasl` it already had is
-            ;; exactly the migration #886 is on, and it would silently keep the
-            ;; larger, slower `plain` boot it was trying to leave.
-            ;;
-            ;; A BLANK environment variable reads as unset, the way bin/jolt
-            ;; already treats JOLT_NO_DEVCACHE. CI exports an empty value for a
-            ;; matrix leg that did not fill one in, and that must neither fail the
-            ;; build (JOLT_BOOT= hit the validation below with an empty string)
-            ;; nor quietly change it (JOLT_NO_VFASL= forced plain).
-            boot-mode (let [env (fn [k] (let [v (System/getenv k)]
-                                          (when-not (str/blank? v) v)))
-                            tail (drop-while #(not= "--boot" %) flag-args)
-                            cli (when (seq tail)
-                                  (let [v (second tail)]
-                                    (when (or (nil? v) (str/starts-with? v "-"))
-                                      (throw (ex-info "--boot needs a value: fast, small or plain" {})))
-                                    v))
-                            v (or cli
-                                  (when (some #{"--no-vfasl"} flag-args) "plain")
-                                  (some-> (:boot build) name)
-                                  (when (:no-vfasl build) "plain")
-                                  (env "JOLT_BOOT")
-                                  (when (env "JOLT_NO_VFASL") "plain")
-                                  "fast")]
-                        (when-not (#{"fast" "small" "plain"} v)
-                          (throw (ex-info (str "--boot must be fast, small or plain (got " v ")")
-                                          {:boot v})))
-                        v)
-            ;; defs the project and its deps vouch never resolve vars at runtime
-            ;; in the built binary (deps.edn :jolt/tree-shake {:allow-dynamic […]},
-            ;; unioned by resolve-project): the shake skips them in its bail scan
-            ;; instead of keeping everything. Every build reads it: the compiler
-            ;; verdict (dce-needs-compiler?) runs the same bail scan, so a vouched
-            ;; resolve no longer keeps the compiler resident. A vouched eval still
-            ;; bails: the compiler image is direct-linked against the whole core
-            ;; and cannot run over a shaken one (dce.ss dce-bail-scan).
-            allow-dynamic (vec (:allow-dynamic resolved))
-            ;; a shared library (callable from C/C++/Rust via jolt_library_init +
-            ;; jolt_lookup) instead of an executable: --library.
-            library? (some #{"--library"} flag-args)
-            ;; cross-compilation (--target <machine>): the output binary is for a
-            ;; different Chez machine. Needs a prepared target pack (--target-pack
-            ;; DIR or $JOLT_TARGET_PACK) — see tools/cross-compile/README.md.
-            target (:target opts)
-            target-pack (or (:target-pack opts) (System/getenv "JOLT_TARGET_PACK"))
-            aspect-report (let [p (:aspect-report build)]
-                            (cond
-                              (nil? p) (str out ".build/aspects.edn")
-                              (str/starts-with? p "/") p
-                              :else (str pdir "/" p)))
-            aspect-config (aspects/resolve-build-config
-                            (:aspects build) aspect-report
-                            (:allow-control-aspects build))]
-        (when (and target (nil? target-pack))
-          (throw (ex-info "--target needs a target pack: --target-pack DIR (or $JOLT_TARGET_PACK)" {:target target})))
-        ;; embed-dirs (absolute) are walked + baked into the binary by the driver;
-        ;; project-paths (relative) become runtime io/resource roots (ship-alongside).
+    (let [{:keys [entry out mode target target-pack boot-mode allow-dynamic
+                  include-names exclude-resources profile direct-link? tree-shake?
+                  library? signable? aspect-config]
+           :as opts} (build-options more resolved)]
+      (when (and target (nil? target-pack))
+        (throw (ex-info "--target needs a target pack: --target-pack DIR (or $JOLT_TARGET_PACK)"
+                        {:target target})))
+      ;; embed-dirs (absolute) are walked + baked into the binary by the driver;
+      ;; project-paths (relative) become runtime io/resource roots (ship-alongside).
+      (when-not (:trace? opts) (jolt.host/set-trace-off!))
+      (let [natives (natives/build-natives resolved opts)]
         (if library?
-          (jolt.host/build-library entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic aspect-config)
-          (jolt.host/build-binary entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic aspect-config))))))
+          (jolt.host/build-library entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic nil include-names exclude-resources profile aspect-config)
+          (jolt.host/build-binary entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic signable? include-names exclude-resources profile aspect-config))))))
 
 (defn- nrepl [more]
   ;; resolve the project (deps on the roots, native libs loaded), then start the
@@ -1004,7 +1237,21 @@
   ;; built-in handler — sessions / interruptible-eval / completion etc.
   (let [resolved (resolve-current)]
     (apply-project! resolved)
-    (let [raw-port (first (filter #(not (str/starts-with? % "-")) more))
+    ;; --no-port-file / --port-file PATH become start's :port-file (nil writes
+    ;; none), for a tool that picks the port itself and has no use for a
+    ;; .nrepl-port that another client would take as the project's server. The
+    ;; PATH is consumed here so it isn't read as the port.
+    (let [[raw-port opts] (loop [as more raw nil opts {}]
+                            (if-let [a (first as)]
+                              (cond
+                                (= a "--no-port-file") (recur (rest as) raw (assoc opts :port-file nil))
+                                (= a "--port-file")
+                                (if-let [p (second as)]
+                                  (recur (nnext as) raw (assoc opts :port-file p))
+                                  (throw (ex-info "--port-file needs a path" {})))
+                                (str/starts-with? a "-") (recur (rest as) raw opts)
+                                :else (recur (rest as) (or raw a) opts))
+                              [raw opts]))
           parsed (some-> raw-port parse-long)
           default (parse-long (or (jolt.host/getenv "JOLT_NREPL_PORT") "7888"))
           port (or parsed default)]
@@ -1029,15 +1276,86 @@
       ;; (park-until-interrupt keeps SIGINT blocked while that watcher is running,
       ;; and only unblocks it for its own ^C handler when nothing armed one.)
       (jolt.host/block-sigint)
-      (let [stop ((resolve 'jolt.nrepl/start) port (:nrepl-middleware resolved))]
+      (let [stop ((resolve 'jolt.nrepl/start) port (:nrepl-middleware resolved) opts)]
         ;; register stop so ^C (handled by park-until-interrupt) closes the socket
-        ;; and drops .nrepl-port on the way out.
+        ;; and drops the port file it wrote on the way out.
         (jolt.host/add-shutdown-hook stop)
         ;; park here until ^C (handled by park-until-interrupt's keyboard-interrupt-
         ;; handler, which runs the shutdown hooks and exits). The accept loop
         ;; inherited SIGINT-blocked above, so ^C is delivered to this thread.
         (jolt.host/park-until-interrupt)
         (when stop (stop))))))
+
+(def ^:private command-docs
+  "The commands section of `jolt help`, in order: [command lines]. A row whose
+  command is nil is not a command of its own (a bare FILE, a task). `jolt CMD
+  --help` prints CMD's rows."
+  [["repl"
+    ["  repl                   start a REPL"]]
+   ["nrepl-server"
+    ["  nrepl-server [port]    start an nREPL server (default 7888) for editors"
+     "    [--no-port-file | --port-file PATH]"
+     "                         write no .nrepl-port, or write the port to PATH"]]
+   ["run"
+    ["  run -m NS [args]       resolve deps.edn, load NS, call its -main"
+     "  run FILE [args]        load a Clojure file"]]
+   [nil
+    ["  FILE [args]            the same, with `run` left out — so a file whose"
+     "                         first line is `#!/usr/bin/env jolt` runs as an"
+     "                         executable script, with or without an extension"]]
+   ["build"
+    ["  build -m NS [-o OUT] [--opt|--dev] [--direct-link] [--closed-world] [--dynamic]"
+     "              [--boot fast|small|plain] [--library] [--signable] [--no-trace]"
+     "              [--include NS] [--target MACHINE --target-pack DIR]"
+     "                         compile a standalone binary, or with --library a"
+     "                         shared object an embedder dlopens and calls through"
+     "                         jolt_library_init + jolt_lookup; --target"
+     "                         cross-compiles either one for another Chez machine"
+     "                         (see tools/cross-compile). A self-contained jolt's"
+     "                         default executable output has most of its bytes"
+     "                         outside its own Mach-O/PE/ELF image, which a strict"
+     "                         signature check (codesign --verify --strict on"
+     "                         macOS) refuses; --signable produces a structurally"
+     "                         complete binary instead, at the cost of needing a"
+     "                         C compiler to link it"
+     "                         (no effect on --library, always structurally"
+     "                         complete, or on a --target build, already forced"
+     "                         onto this same path)"
+     "                         --include NS bakes a namespace the require scan"
+     "                         cannot see (one reached only by a runtime"
+     "                         requiring-resolve); repeatable, and"
+     "                         :jolt/build {:include [ns …]} does the same"
+     "              [--profile-gen | --profile-use FILE…]"
+     "                         --profile-gen builds a binary that writes its"
+     "                         block counts to NAME-PID.jpd (or"
+     "                         $JOLT_PROFILE_DATA) as it exits; --profile-use"
+     "                         builds the same sources with those counts, and"
+     "                         fails naming any unit whose code has changed"]]
+   ["aspects"
+    ["  aspects plan           resolve and print selected manifests and consumers"
+     "  aspects explain [FILE] explain selection and optional observed build report"
+     "  aspects manifest       compile cooperative annotations into EDN"
+     "  aspects manifest --check  fail when the generated manifest is stale"]]
+   ["path"
+    ["  path                   print the resolved source roots"]]
+   ["tasks"
+    ["  tasks                  list the project's bb.edn/deps.edn :tasks"]]
+   ["completions"
+    ["  completions SHELL      print a completion function to source, for"
+     "                         zsh, bash or fish; `completions tasks` prints"
+     "                         the name/doc lines that function asks for"]]
+   [nil
+    ["  <task> [args]          run a task (`run <task>` and `run --parallel"
+     "                         <task>` do the same)"]]])
+
+(def ^:private builtin-commands
+  "The commands jolt dispatches itself, which a task may take over only with
+  :override-builtin, and which answer -h/--help with their own usage."
+  #{"run" "repl" "nrepl-server" "path" "build" "aspects" "tasks" "completions"})
+
+(defn- command-usage [cmd]
+  (println "usage:")
+  (doseq [[k ls] command-docs :when (= k cmd), l ls] (println l)))
 
 (defn- usage []
   (println (str "jolt " (version)))
@@ -1046,31 +1364,7 @@
   (println "With no command, starts a REPL.")
   (println)
   (println "commands:")
-  (println "  repl                   start a REPL")
-  (println "  nrepl-server [port]    start an nREPL server (default 7888) for editors")
-  (println "  run -m NS [args]       resolve deps.edn, load NS, call its -main")
-  (println "  run FILE [args]        load a Clojure file")
-  (println "  FILE [args]            the same, with `run` left out — so a file whose")
-  (println "                         first line is `#!/usr/bin/env jolt` runs as an")
-  (println "                         executable script, with or without an extension")
-  (println "  build -m NS [-o OUT] [--opt|--dev] [--direct-link] [--closed-world] [--dynamic]")
-  (println "              [--boot fast|small|plain] [--library] [--target MACHINE --target-pack DIR]")
-  (println "                         compile a standalone binary, or with --library a")
-  (println "                         shared object an embedder dlopens and calls through")
-  (println "                         jolt_library_init + jolt_lookup; --target")
-  (println "                         cross-compiles either one for another Chez machine")
-  (println "                         (see tools/cross-compile)")
-  (println "  aspects plan           resolve and print selected manifests and consumers")
-  (println "  aspects explain [FILE] explain selection and optional observed build report")
-  (println "  aspects manifest       compile cooperative annotations into EDN")
-  (println "  aspects manifest --check  fail when the generated manifest is stale")
-  (println "  path                   print the resolved source roots")
-  (println "  tasks                  list the project's bb.edn/deps.edn :tasks")
-  (println "  completions SHELL      print a completion function to source, for")
-  (println "                         zsh, bash or fish; `completions tasks` prints")
-  (println "                         the name/doc lines that function asks for")
-  (println "  <task> [args]          run a task (`run <task>` and `run --parallel")
-  (println "                         <task>` do the same)")
+  (doseq [[_ ls] command-docs, l ls] (println l))
   (println "  help, --help, -h       print this message")
   (println "  version, --version, -V print the jolt version")
   (println)
@@ -1087,6 +1381,8 @@
   (println "  -X:alias [ns/fn] [k v …]  invoke :exec-fn (or ns/fn) with :exec-args")
   (println "  -T:alias [ns/fn] [k v …]  like -X, with the project paths/deps replaced")
   (println "  -Sdeps '<edn>' …       merge an extra deps.edn map, run the rest")
+  (println "  --no-trace …           first option only: compile without tail-frame")
+  (println "                         tracing (as JOLT_TRACE=0 does), run the rest")
   (println)
   (println "The report options answer something about the project and run nothing.")
   (println "Each takes the aliases around it, so -A:test -Spath and -Spath -M:test")
@@ -1127,6 +1423,93 @@
   {"-Spath" :path, "-Stree" :tree, "-Sgraph" :graph, "-Soutdated" :outdated,
    "-Strace" :trace-file, "-Sdescribe" :describe, "-P" :prepare})
 
+;; The -S/-J options that change how the REST of the command line runs: each
+;; binds its setting and re-dispatches what follows it.
+(def ^:private context-options #{"-Srepro" "-Scp" "-Sverbose" "-Sforce" "-Sthreads"})
+
+(defn- run-with-context-option [cmd more]
+  (case cmd
+    ;; -Srepro — resolve from the project deps.edn alone, ignoring the user
+    ;; one, so a build is reproducible on a machine with a different
+    ;; ~/.clojure/deps.edn. (JOLT_NO_USER_DEPS does the same by environment.)
+    "-Srepro"
+    (binding [*cli-repro?* true] (apply -main more))
+
+    ;; -Scp CP — run against these source roots and expand no dependencies.
+    ;; The deps.edn chain is still read (aliases, :main-opts, :tasks), so a
+    ;; recorded classpath can drive a run offline: -Scp "$(jolt -Spath)".
+    "-Scp"
+    (let [[cp & rest-args] more]
+      (when (nil? cp) (throw (ex-info "-Scp needs a classpath argument" {})))
+      (binding [*cli-cp* (vec (remove str/blank? (str/split cp #":")))]
+        (apply -main rest-args)))
+
+    ;; -Sverbose — say where the resolution reads from and fetches into, then
+    ;; run it with the progress lines on (the JOLT_DEBUG stream, for one run).
+    "-Sverbose"
+    (binding [deps/*verbose* true]
+      (print-verbose-env)
+      (apply -main more))
+
+    ;; Accepted and ignored, so tooling that always passes them still works:
+    ;; jolt computes its roots on every run (there is no classpath cache to
+    ;; force or bypass), fetches serially, and has no JVM to pass options to.
+    "-Sforce"   (apply -main more)
+    "-Sthreads" (apply -main (rest more))))
+
+;; `build` and the aspect compiler's introspection command beside it.
+(def ^:private build-commands {"build" cmd-build "aspects" cmd-aspects})
+
+(defn- run-command
+  "Runs CMD: a built-in command, a main option, a file, or else a task."
+  [cmd more]
+  (case cmd
+    "run"          (cmd-run more)
+    "repl"         (repl)
+    "nrepl-server" (nrepl more)
+    "path"         (cmd-path)
+    "tasks"        (cmd-tasks)
+    "completions"  (cmd-completions more)
+    ("build" "aspects") ((build-commands cmd) more)
+    ;; -Sdeps '<edn>' — an extra deps.edn map merged last into the chain,
+    ;; bound around the re-dispatch of the remaining argv.
+    "-Sdeps"
+    (let [[edn-str & rest-args] more]
+      (when (nil? edn-str) (throw (ex-info "-Sdeps needs an edn map argument" {})))
+      (binding [*cli-extra-edn* (clojure.core/read-string edn-str)]
+        (apply -main rest-args)))
+    ;; -e EXPR [args] / - [args] — evaluate with the project resolved. The
+    ;; launcher (cli-core.ss) short-circuits these when the project dir has no
+    ;; deps.edn (nothing to resolve, and it skips loading jolt.main); a project,
+    ;; or a leading -Sdeps/-A, lands here instead so the expression sees the
+    ;; project's paths, deps, and native libs. Both paths evaluate through the
+    ;; same jolt.host/run-expr-string.
+    "-e"
+    (do (apply-project! (resolve-current))
+        (eval-expr-string (first more) (rest more) true))
+    "-"
+    (do (apply-project! (resolve-current))
+        (eval-expr-string "-" more false))
+    "-m"           (cmd-run (cons "-m" more))
+    ("-f" "--file") (cmd-run (cons cmd more))
+    (cond
+      (str/starts-with? cmd "-M") (cmd-M cmd more)
+      (str/starts-with? cmd "-A") (cmd-A cmd more)
+      (str/starts-with? cmd "-X") (cmd-X cmd more)
+      (str/starts-with? cmd "-T") (cmd-T cmd more)
+      ;; An -S option jolt doesn't have. Falling through would report it as an
+      ;; unknown task, which reads like a typo in the deps.edn rather than an
+      ;; option this CLI doesn't carry.
+      (str/starts-with? cmd "-S")
+      (throw (ex-info (str "unsupported option: " cmd " (jolt has -Sdeps, -Scp, -Spath,"
+                           " -Stree, -Strace, -Sdescribe, -Srepro, -Sverbose,"
+                           " -Sforce, -Sthreads)")
+                      {:option cmd}))
+      ;; a bare FILE (or "-" for stdin) runs it, `run` optional — like bb; a
+      ;; non-file token falls through to a bb.edn/deps.edn :tasks lookup.
+      (run-file-arg? cmd) (cmd-run (cons cmd more))
+      :else (run-task cmd more false))))
+
 (defn -main [& args]
   (let [[cmd & more] args]
     (cond
@@ -1145,88 +1528,29 @@
       ;; bare `jolt` starts a REPL, like bb/clj
       (nil? cmd)                         (repl)
 
-      ;; -Srepro — resolve from the project deps.edn alone, ignoring the user
-      ;; one, so a build is reproducible on a machine with a different
-      ;; ~/.clojure/deps.edn. (JOLT_NO_USER_DEPS does the same by environment.)
-      (= cmd "-Srepro")
-      (binding [*cli-repro?* true] (apply -main more))
-
-      ;; -Scp CP — run against these source roots and expand no dependencies.
-      ;; The deps.edn chain is still read (aliases, :main-opts, :tasks), so a
-      ;; recorded classpath can drive a run offline: -Scp "$(jolt -Spath)".
-      (= cmd "-Scp")
-      (let [[cp & rest-args] more]
-        (when (nil? cp) (throw (ex-info "-Scp needs a classpath argument" {})))
-        (binding [*cli-cp* (vec (remove str/blank? (str/split cp #":")))]
-          (apply -main rest-args)))
-
-      ;; -Sverbose — say where the resolution reads from and fetches into, then
-      ;; run it with the progress lines on (the JOLT_DEBUG stream, for one run).
-      (= cmd "-Sverbose")
-      (binding [deps/*verbose* true]
-        (print-verbose-env)
-        (apply -main more))
-
-      ;; Accepted and ignored, so tooling that always passes them still works:
-      ;; jolt computes its roots on every run (there is no classpath cache to
-      ;; force or bypass), fetches serially, and has no JVM to pass options to.
-      (= cmd "-Sforce")                  (apply -main more)
-      (= cmd "-Sthreads")                (apply -main (rest more))
+      (context-options cmd)              (run-with-context-option cmd more)
       (str/starts-with? cmd "-J")        (apply -main more)
 
       (#{"help" "--help" "-h"} cmd)      (usage)
       (#{"version" "--version" "-V"} cmd) (println (str "jolt " (version)))
 
+      ;; the hidden completion callback, before the :override-builtin check: it
+      ;; is not a name a project can take, and a shell must not be able to lose
+      ;; it to a task
+      (= cmd "org.babashka.cli/completions") (cmd-cli-completions more)
+
       ;; A task may take a built-in command's name, but only by asking to
       ;; (babashka's :override-builtin). Checked here, after the two commands
       ;; that read no project at all, so it costs nothing a command doesn't
       ;; already pay: everything below resolves the project anyway.
-      (and (#{"run" "repl" "nrepl-server" "path" "build" "aspects" "tasks" "completions"} cmd)
-           (builtin-overridden? cmd))
+      (and (builtin-commands cmd) (builtin-overridden? cmd))
       (run-task cmd more false)
 
-      (= cmd "run")                      (cmd-run more)
-      (= cmd "repl")                     (repl)
-      (= cmd "nrepl-server")             (nrepl more)
-      (= cmd "path")                     (cmd-path)
-      (= cmd "tasks")                    (cmd-tasks)
-      (= cmd "aspects")                  (cmd-aspects more)
-      (= cmd "completions")              (cmd-completions more)
-      ;; -Sdeps '<edn>' — an extra deps.edn map merged last into the chain,
-      ;; bound around the re-dispatch of the remaining argv.
-      (= cmd "-Sdeps")
-      (let [[edn-str & rest-args] more]
-        (when (nil? edn-str) (throw (ex-info "-Sdeps needs an edn map argument" {})))
-        (binding [*cli-extra-edn* (clojure.core/read-string edn-str)]
-          (apply -main rest-args)))
-      ;; -e EXPR [args] / - [args] — evaluate with the project resolved. The
-      ;; launcher (cli-core.ss) short-circuits these when the project dir has no
-      ;; deps.edn (nothing to resolve, and it skips loading jolt.main); a project,
-      ;; or a leading -Sdeps/-A, lands here instead so the expression sees the
-      ;; project's paths, deps, and native libs. Both paths evaluate through the
-      ;; same jolt.host/run-expr-string.
-      (= cmd "-e")
-      (do (apply-project! (resolve-current))
-          (eval-expr-string (first more) (rest more) true))
-      (= cmd "-")
-      (do (apply-project! (resolve-current))
-          (eval-expr-string "-" more false))
-      (str/starts-with? cmd "-M")        (cmd-M cmd more)
-      (str/starts-with? cmd "-A")        (cmd-A cmd more)
-      (str/starts-with? cmd "-X")        (cmd-X cmd more)
-      (str/starts-with? cmd "-T")        (cmd-T cmd more)
-      (= cmd "-m")                       (cmd-run (cons "-m" more))
-      (#{"-f" "--file"} cmd)             (cmd-run (cons cmd more))
-      (= cmd "build")                    (cmd-build more)
-      ;; An -S option jolt doesn't have. Falling through would report it as an
-      ;; unknown task, which reads like a typo in the deps.edn rather than an
-      ;; option this CLI doesn't carry.
-      (str/starts-with? cmd "-S")
-      (throw (ex-info (str "unsupported option: " cmd " (jolt has -Sdeps, -Scp, -Spath,"
-                           " -Stree, -Strace, -Sdescribe, -Srepro, -Sverbose,"
-                           " -Sforce, -Sthreads)")
-                      {:option cmd}))
-      ;; a bare FILE (or "-" for stdin) runs it, `run` optional — like bb; a
-      ;; non-file token falls through to a bb.edn/deps.edn :tasks lookup.
-      (run-file-arg? cmd)                (cmd-run (cons cmd more))
-      :else                              (run-task cmd more false))))
+      ;; CMD -h / --help: that command's usage, before it resolves a project or
+      ;; reads its arguments -- each command parses its own, and none of them
+      ;; knew the flag (nrepl-server dropped every "-" argument and started a
+      ;; server, repl started a REPL, build asked for an entry; #1152)
+      (and (builtin-commands cmd) (#{"-h" "--help"} (first more)))
+      (command-usage cmd)
+
+      :else                              (run-command cmd more))))

@@ -156,7 +156,7 @@
 (ok "bare :& — three-argument open, one-int tail, SAME binding"
     (jolt-truthy?
       (ev (string-append
-            "(let [p \"/tmp/jolt-bare-varargs-gate\" fd (c-open p "
+            "(let [p \"" (host-temp-dir) "/jolt-bare-varargs-gate\" fd (c-open p "
             (if (eq? (sa-os-family) 'linux) "65" "513")   ; O_CREAT|O_WRONLY
             " 420)] (c-close fd) (c-unlink p) (>= fd 0))"))))
 ;; Every carrier, through snprintf: 64-bit integers (integers, pointers,
@@ -279,9 +279,15 @@
       (string-cb (emitted-for "(jolt.ffi/__ccallable identity [:string] :string)")))
   (ok "a foreign-fn without :string emits no string conversion"
       (and (not (contains-str? scalar-fn "jolt-ffi-string->c"))
+           (not (contains-str? scalar-fn "jolt-ffi-string-arg"))
+           (not (contains-str? scalar-fn "keep-live"))
            (not (contains-str? scalar-fn "jolt-ffi-c->string"))))
+  ;; A :string argument goes out as an immobile u8* copy the call keeps live,
+  ;; never as Chez's movable `string` type.
   (ok "a foreign-fn with :string converts out on the arg and in on the result"
-      (and (contains-str? string-fn "jolt-ffi-string->c")
+      (and (contains-str? string-fn "jolt-ffi-string-arg")
+           (contains-str? string-fn "(u8*)")
+           (contains-str? string-fn "keep-live")
            (contains-str? string-fn "jolt-ffi-c->string")))
   (ok "a callable without :string emits no wrapper lambda"
       (and (not (contains-str? scalar-cb "jolt-ffi-string->c"))
@@ -291,6 +297,127 @@
   (ok "a callable with :string converts in on the arg and out on the result"
       (and (contains-str? string-cb "jolt-ffi-c->string")
            (contains-str? string-cb "jolt-ffi-string->c"))))
+
+;; --- Android / Termux: the prefix the OS loader does not search ---------------
+;; On Android the process is launched by /system/bin/linker64, whose search path
+;; never includes the Termux prefix, so a bare soname either misses (the
+;; versioned name lives only in $PREFIX/lib) or binds Android's own library of
+;; that name -- /system/lib64/libssl.so is BoringSSL, which has no SSL_ctrl. The
+;; runtime gives a bare name a second try under $PREFIX/lib there, AFTER the OS
+;; search, so a name that legitimately resolves in /system/lib64 is untouched.
+;;
+;; Detection is by environment, which is how Termux identifies itself, so this
+;; gate can stand in for an Android process on any host. Kept last in the file:
+;; Chez has putenv but no unsetenv, so the stand-in environment is cleared by
+;; setting PREFIX back to empty rather than removing it.
+;; On a REAL Android/Termux host the fallback is already armed from the
+;; process's own environment, so the off-Android half of this pair can only be
+;; asserted where that environment does not say Android (the same rule ffi.ss
+;; uses). The stand-in below sets the variables explicitly and runs everywhere.
+(unless (ffi-termux-lib-dir)
+  (ok "off Android there is no prefix to fall back to" (not (ffi-termux-lib-dir)))
+  (ok "and a bare name is tried exactly once"
+      (equal? '("libssl.so") (ffi-native-candidates "libssl.so"))))
+
+(putenv "PREFIX" "/data/data/com.termux/files/usr")
+(putenv "TERMUX_VERSION" "0.119.0-beta.3")
+
+(ok "the Termux prefix is detected from the environment"
+    (equal? "/data/data/com.termux/files/usr/lib" (ffi-termux-lib-dir)))
+;; the ORDER is the fix: the OS search first, the prefix as a fallback.
+(ok "a bare soname falls back to $PREFIX/lib, after the OS search"
+    (equal? '("libssl.so.3" "/data/data/com.termux/files/usr/lib/libssl.so.3")
+            (ffi-native-candidates "libssl.so.3")))
+(ok "a path with a directory in it is opened as given"
+    (equal? '("/usr/lib/libssl.so.3") (ffi-native-candidates "/usr/lib/libssl.so.3")))
+(ok "so is a relative one"
+    (equal? '("./libssl.so.3") (ffi-native-candidates "./libssl.so.3")))
+;; load-system-library globs the search directories for versioned sonames; the
+;; prefix has to be one of them, or libz.so.1 in Termux is invisible to it.
+(ok "the prefix joins the directory search too"
+    (and (member "/data/data/com.termux/files/usr/lib" (ffi-so-search-dirs)) #t))
+
+(putenv "PREFIX" "")
+(ok "clearing PREFIX ends the fallback"
+    (and (not (ffi-termux-lib-dir))
+         (equal? '("libssl.so") (ffi-native-candidates "libssl.so"))))
+
+;; --- Windows: the soversion is in the FILENAME -------------------------------
+;; The Unix half of load-system-library globs for libz.so.* because a distro may
+;; ship libz.so.1 and no libz.so. Windows has the same gap spelled differently:
+;; OpenSSL's own builds — Git for Windows', which jolt's docs tell a Windows user
+;; to install — are libcrypto-3-x64.dll, so neither "crypto.dll" nor
+;; "libcrypto.dll" names a file that exists, however completely the DLL is on
+;; the loader's search path. That empty search is what left a :jolt/native spec
+;; reporting "not found" about a library sitting beside jolt.exe (#989).
+;;
+;; The matcher is what keeps the glob honest, so it is pinned here rather than
+;; inferred from a directory listing this host does not have.
+(ok "a version-suffixed DLL is matched" (ffi-dll-variant? "libcrypto-3-x64.dll" "crypto"))
+(ok "and the 1.1 spelling too"          (ffi-dll-variant? "libcrypto-1_1-x64.dll" "crypto"))
+(ok "the un-prefixed form matches"      (ffi-dll-variant? "crypto-3-x64.dll" "crypto"))
+(ok "case is not significant"           (ffi-dll-variant? "LIBCRYPTO-3-X64.DLL" "crypto"))
+;; the conventional names are tried first and are not repeated by the glob
+(ok "the bare conventional name is not re-listed" (not (ffi-dll-variant? "libcrypto.dll" "crypto")))
+;; a longer name that merely starts the same way is a different library
+(ok "a longer name is a different library" (not (ffi-dll-variant? "libcryptohelper.dll" "crypto")))
+(ok "another library's file does not match" (not (ffi-dll-variant? "libssl-3-x64.dll" "crypto")))
+(ok "a non-DLL does not match"          (not (ffi-dll-variant? "libcrypto-3-x64.so" "crypto")))
+;; zlib1.dll is NOT a versioned spelling of "z" — no separator after the name —
+;; so libz stays a library that has to declare its Windows candidate itself.
+(ok "zlib1.dll is not derived from \"z\"" (not (ffi-dll-variant? "zlib1.dll" "z")))
+
+;; The candidate list is what load-natives! falls back to for a spec that
+;; declares nothing for the running platform, so its SHAPE is part of the
+;; contract: the conventional spellings first, in the loader's own order.
+(ok "the conventional names lead on this host"
+    (let ((cs (ffi-system-library-candidates "z")))
+      (case (sa-os-family)
+        ((macos)   (equal? (list "libz.dylib" "z.dylib") cs))
+        ((windows) (and (string=? "z.dll" (car cs)) (string=? "libz.dll" (cadr cs))))
+        (else      (string=? "libz.so" (car cs))))))
+;; and load-system-library is that same list, so the two can never drift
+(ok "load-system-library opens one of them"
+    (guard (e (#t #f))
+      (let ((lib (ffi-load-system-library "c")))
+        (and lib #t))))
+
+;; ffi-calloc zeroes the block in place. It used to build a zeroed bytevector the
+;; block's size and copy that over, so every large allocation also churned the
+;; heap by its own size.
+(define (block-bytes p n)
+  (let loop ((i (- n 1)) (out '()))
+    (if (< i 0) out (loop (- i 1) (cons (foreign-ref 'unsigned-8 p i) out)))))
+(let* ((n 32) (p (foreign-alloc n)))
+  (do ((i 0 (+ i 1))) ((= i n)) (foreign-set! 'unsigned-8 p i 255))
+  (sa-foreign-zero! (+ p 8) 16)
+  (ok "sa-foreign-zero! clears exactly the range"
+      (equal? (block-bytes p n)
+              (append (make-list 8 255) (make-list 16 0) (make-list 8 255))))
+  (sa-foreign-zero! p 0)
+  (ok "sa-foreign-zero! of nothing touches nothing"
+      (= 255 (foreign-ref 'unsigned-8 p 0)))
+  (foreign-free p))
+(for-each
+  (lambda (n)
+    ;; dirty a block and free it first, so the allocator's reuse can't pass for
+    ;; a zeroed block
+    (let ((dirty (foreign-alloc n)))
+      (do ((i 0 (+ i 1))) ((= i n)) (foreign-set! 'unsigned-8 dirty i 255))
+      (foreign-free dirty))
+    (let ((p (ffi-calloc n)))
+      (ok (format "ffi-calloc ~a answers zeroed memory" n)
+          (for-all zero? (block-bytes p n)))
+      (ffi-free p)))
+  '(1 15 16 4096 65536))
+(let ((quiet (collect-request-handler)))
+  (collect-request-handler void)
+  (let ((before (bytes-allocated)))
+    (do ((i 0 (+ i 1))) ((= i 32)) (ffi-free (ffi-calloc 1048576)))
+    (let ((grew (- (bytes-allocated) before)))
+      (collect-request-handler quiet)
+      (ok (format "ffi-calloc puts no block-sized garbage on the heap (grew ~a)" grew)
+          (< grew 1048576)))))
 
 (printf "~a/~a passed~n" (- total fails) total)
 (exit (if (zero? fails) 0 1))

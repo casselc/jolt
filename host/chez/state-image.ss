@@ -36,10 +36,65 @@
 ;; slot vector, where formats 6 and older carried a trie root plus an order
 ;; list (chez-pmap-v4). Those restore through image-legacy-pmap? below.
 ;;
-;; This build still READS versions 2 to 6: everything they can contain
+;; Version 8: a collection carries its metadata in a slot of its own record
+;; (chez-pvec-v4, chez-pmap-v6, chez-pset-v3, chez-cseq-v7, jolt-lazyseq-v3,
+;; empty-list-v3), so it travels inside the record; the meta sidecar carries
+;; only what still lives in the side table (records, reifies, fns, sorted
+;; collections). Formats 7 and older carry every collection's meta in the
+;; sidecar and the collections as the slotless records; those restore through
+;; image-legacy-coll? / image-legacy-pmap? below, and the sidecar entry is
+;; carried onto the rebuilt record like any substitution.
+;;
+;; Version 9: a throwable is jolt-ex-info-record-v2, which carries where it was
+;; constructed (its capture, rt.ss). The capture does not travel -- a continuation
+;; cannot be written, and another process's frames would name nothing -- so a
+;; throwable is written as a copy without it. Formats 8 and older carry the v1
+;; layout, which restores through image-legacy-ex-info? below.
+;;
+;; Version 17: a throwable is jolt-ex-info-record-v3, whose cause is mutable
+;; (Throwable.initCause); formats 16 and older carry v2 (or v1), which restore
+;; through image-legacy-ex-info? as well, the first five fields being the same.
+;;
+;; Version 10 (also): an async channel is async-chan-v4, which counts the
+;; threads waiting on it; async-chan-v3 restores through image-legacy-coll?.
+;;
+;; Version 10: a seq cell is chez-cseq-v8 (head tail kind meta), with the chunk
+;; fields on a chez-cseqv-v1 subtype, and a lazy seq node is jolt-lazyseq-v4
+;; (thunk val lock meta); formats 9 and older carry chez-cseq-v7 (head tail
+;; forced? kind cvec ci crest lock meta) and jolt-lazyseq-v3 (thunk val realized?
+;; error? lock meta), which restore through image-legacy-coll? below.
+;;
+;; Version 11: a condition inside a value is a jolt-cv (locks.ss), which keeps its
+;; own waiters, and is written as an image-sync 'condition that restores as a
+;; fresh jolt-cv. A raw Chez condition, which no value should hold, is written as
+;; 'raw-condition. Formats 10 and older wrote every condition as 'condition, and
+;; every one of those sat where a jolt-cv sits now (a promise, a future, an agent,
+;; a channel, a host queue or latch), so they restore as jolt-cvs too.
+;;
+;; This build still READS versions 2 to 11: everything they can contain
 ;; (including raw jolt-ref-v1 records) restores here via the legacy arms.
-(define jolt-image-format-version 7)
-(define jolt-image-read-versions '(2 3 4 5 6 7))
+;; Version 12: a host collection shim travels as an image-hosted record (its
+;; codec's kind and plain data, host-static.ss register-image-codec!) and an
+;; enum constant as its class and name; formats 11 and older carry neither.
+;; Version 15: a defrecord/deftype instance carries its metadata in a slot of
+;; its own (chez-jrec-v6 and its children), so it travels inside the record and
+;; the sidecar no longer holds records. Formats 14 and older carry chez-jrec-v5
+;; (no meta slot), which restores through image-legacy-jrec? with its meta from
+;; the sidecar, like any slotless legacy kind.
+;; Version 16: a hash-mode map's trie is chez-hnode-v2 (an entry bitmap and a
+;; branch bitmap; entries as key/value slot pairs, branches after them) where v1
+;; held a (key . value) pair per slot under one bitmap. Formats 15 and older
+;; carry v1 tries, which restore through image-legacy-pmap? below. A rekeyed
+;; map now names its mode ('hash-map / 'array-map where 15 wrote 'map).
+(define jolt-image-format-version 17)
+(define jolt-image-read-versions '(2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17))
+
+;; A map the walk rebuilds, from (key . value) entries in iteration order, in the
+;; mode the original had: a literal's rules would turn a small hash map into an
+;; array map, changing its class and its order.
+(define (image-map-in-mode array? entries)
+  (let ((kvs (apply append (map (lambda (e) (list (car e) (cdr e))) entries))))
+    (if array? (jolt-array-map-build kvs) (jolt-hash-map-build kvs))))
 
 ;; --- classification -----------------------------------------------------------
 ;; An eq hashtable is the ONE hashtable kind Chez can fasl; eqv/equal/string-hash
@@ -66,12 +121,22 @@
       (and (hashtable? x) (not (image-eq-hashtable? x)))
       (port? x)
       (thread? x)
+      ;; An open zlib stream (java/zlib.ss): a record around a malloc'd z_stream
+      ;; that only this process's zlib knows. Chez would fasl the record and the
+      ;; copy would carry the address verbatim, and the first inflate through it
+      ;; in another process writes through memory zlib never allocated there.
+      ;; A closed one holds address 0 and travels as the closed stream it is.
+      (and (zstream? x) (zstream-open? x))
       ;; A var-rooted multimethod or reify: code, like a named fn, and written the
       ;; same way -- as the var's name through the fn-ref descriptor. code-value?
       ;; is a two-predicate check and runs before the table lookup, so this costs
       ;; a walked value nothing it did not already pay (jolt-2cny).
       (jns? x)
-      (and (code-value? x) (proc-name-of x) #t)))
+      (and (code-value? x) (proc-name-of x) #t)
+      ;; An enum constant (java/enums.ss) is ONE object per name: a fasl copy is
+      ;; a value no table knows, equal to nothing. It travels as its class and
+      ;; name, like a keyword.
+      (enum-constant? x)))
 
 ;; A record's fields for image purposes: its own AND every parent's, root first —
 ;; the order record-constructor takes them in. record-type-field-names reports only
@@ -110,10 +175,36 @@
 ;; A jrec's descriptor is its TYPE, not its value: every instance of the type
 ;; shares one, and it rides raw in the fasl (which is why its layout is frozen —
 ;; see make-jrdesc). Walking it would copy it per instance, giving each restored
-;; record its own descriptor, and would drag the descriptor's internal eq
-;; hashtable through the transform. The record's own fields and its extension map
+;; record its own descriptor, and would drag the descriptor's dispatch vector
+;; through the transform. The record's own fields and its extension map
 ;; are the value, and those are walked.
 (define (image-opaque-field? v) (jrdesc? v))
+;; The descriptor's ptable is the one part of it that is NOT type data: it is a
+;; per-process dispatch vector of impl procedures, indexed by per-process
+;; interned protocol-method ids (protocols.ss intern-pm-key), filled the moment the type implements a protocol
+;; (inline in defrecord/deftype, or by extend-protocol/extend-type). Riding raw
+;; in the fasl it carried those procedures with it, so a record whose type
+;; implemented any protocol refused at a bare #<procedure> the walk never saw
+;; (scan, which does not look inside the descriptor, called it clean). The cache
+;; could not have been used after a restore anyway — its slots are the ids the
+;; writing process issued, in its own order — and a #f ptable is the supported "use the string registry"
+;; state (the one a redefinition leaves on a stale descriptor). So the write side
+;; substitutes a ptable-less copy, one per descriptor so the instances still
+;; share it, and the read side relinks to the live descriptor for the tag when
+;; the type is defined with the same fields, restoring the fast path and every
+;; descriptor-identity property (field masking, jrdesc-ifc-of) along with it.
+(define (image-desc-for-write d memo)
+  (if (not (jrdesc-ptable d))
+      d
+      (or (hashtable-ref memo d #f)
+          (let ((c (make-jrdesc-rec (jrdesc-tag d) (jrdesc-fkeys d) (jrdesc-index d) #f)))
+            (hashtable-set! memo d c)
+            c))))
+(define (image-desc-for-restore d)
+  (let ((live (hashtable-ref chez-tag-desc (jrdesc-tag d) #f)))
+    (if (and live (not (eq? live d)) (equal? (jrdesc-fkeys live) (jrdesc-fkeys d)))
+        live
+        d)))
 
 ;; --- path-tracking walker ------------------------------------------------------
 ;; fasl-write's externals-pred sees objects but not where they live, and an
@@ -270,6 +361,7 @@
       ;; would be a SECOND `user` that merely = the live one, where find-ns is
       ;; identity-stable and a var round-trips to the identical var (jolt-ji1h)
       ((jns? x) (list 'ns (jns-name x)))
+      ((enum-constant? x) (list 'enum (enum-info-fqn (car (enum-of x))) (enum-name x)))
       ;; A named fn travels as its var's name. So does any other CODE value some
       ;; var roots -- a multimethod, a reify -- which is not a procedure but is
       ;; equally something the restoring build already has (rt.ss code-value?).
@@ -291,6 +383,13 @@
     ;; back through the intern table, so the restored keyword IS the live one
     ((kw) (keyword (cadr d) (caddr d)))
     ((ns) (intern-ns! (cadr d)))
+    ((enum)
+     (let ((info (enum-class-info (cadr d))))
+       (if info
+           (enum-value-of info (caddr d))
+           (jolt-throw (jolt-ex-info (string-append "image: no enum " (cadr d)
+                                                    " in this build to restore " (caddr d))
+                                     empty-pmap)))))
     ((fn-ref)
      (let ((c (var-cell-lookup (cadr d) (caddr d))))
        (if (and c (not (jolt-var-unbound? (var-cell-root c))))
@@ -320,8 +419,14 @@
 ;; one part of the file that cannot carry either.
 (define-record-type image-handled (fields payload) (nongenerative image-handled-v1))
 
+;; A host value written through its codec (host-static.ss register-image-codec!):
+;; the codec's KIND and the #(header items) it dumped, walked as plain data.
+;; data is set after the record is memoized, so a value inside its own items
+;; refers back to this record and restores as the one value.
+(define-record-type image-hosted (fields kind (mutable data)) (nongenerative image-hosted-v1))
+
 ;; An anonymous closure a state image can rebuild from source (write side here;
-;; R3 reconstructs). name is the unique jfn$<ns>$<def>$<n> the backend bound
+;; R3 reconstructs). name is the unique jfn$<ns>/<def>$<n> the backend bound
 ;; the literal under — what Chez's inspector reports for the live closure;
 ;; form/ns/free-names come from the load-time registration (fn-form-registry.ss);
 ;; free-values are the LIVE captured values recovered by name through the
@@ -344,6 +449,14 @@
 (define-record-type image-sorted
   (fields kind cmp-fn entries)
   (nongenerative image-sorted-v1))
+
+;; A fn given metadata (natives-meta.ss fn-meta-wrap): a host closure over the
+;; original, which has no name or source of its own to write. It travels as the
+;; original, walked like any fn (fn-ref, source record, or refusal), and restore
+;; wraps that again; its metadata rides in the side table like any fn's.
+(define-record-type image-fnmeta
+  (fields target)
+  (nongenerative image-fnmeta-v1))
 
 ;; A hash container whose KEY subtree reaches a procedure. Its trie placement
 ;; is computed from procedure identity hasheqs, which are per-process
@@ -377,8 +490,8 @@
 ;; something actually waits, and then it is "mutex-acquire: failed: Invalid
 ;; argument" from whichever thread reached it first, with no path and no name.
 ;;
-;; kind is 'mutex or 'condition; restore mints a fresh live one. Substituting at
-;; the WALK rather than through a walker arm per bearing type makes it total:
+;; kind is 'mutex, 'condition (a jolt-cv) or 'raw-condition; restore mints a
+;; fresh live one. Substituting at the WALK rather than through a walker arm per bearing type makes it total:
 ;; jolt-promise, jolt-future, jolt-agent, the per-node lock on a lazy cell and on
 ;; a seq, async channels, the tap queue and the fibers queues all carry one, and
 ;; a record added later carries it correctly without anyone reading this file.
@@ -399,8 +512,8 @@
   (and (record? x)
        (record-rtd x)
        (eq? (record-type-uid (record-rtd x)) 'jolt-ref-v1)))
-;; A jrec from an image written before the hasheq slot (format <= 4): the
-;; family's nongenerative tags bumped, so the fasl materializes the OLD rtds and
+;; A jrec from an image written before the hasheq slot (format <= 4) or the meta
+;; slot (formats 5..14): the family's nongenerative tags bumped, so the fasl materializes the OLD rtds and
 ;; the instances answer #f to the current jrec?. Detected by uid prefix — every
 ;; family generation is chez-jrec… (chez-jrdesc… differs at the 8th char, and
 ;; the descriptor type is unchanged anyway) — and rebuilt into the current
@@ -414,36 +527,143 @@
                      (string=? (substring n 0 9) "chez-jrec")))))))
 (define (legacy-ref-val x)
   ((record-accessor (record-rtd x) 0) x))
-;; A map from an image written before the flat array-mode representation
-;; (format <= 6): chez-pmap-v4's layout is (root cnt order hasheq all-kw), where
-;; root is a trie in BOTH modes and `order`, for an array-mode map, the
-;; (key . value) pairs in reverse insertion order (#f in hash mode). The tag
-;; bumped, so the fasl materializes the old rtd and its instances answer #f to
-;; pmap?. Detected by uid prefix like a legacy jrec and rebuilt through the
-;; old rtd's accessors: an array-mode map's pairs become its slot vector, a
-;; hash-mode root is kept as is — hnode/hcoll are unchanged, so it IS a
-;; current trie.
-(define (image-legacy-pmap? x)
-  (and (record? x) (not (pmap? x))
-       (let ((uid (record-type-uid (record-rtd x))))
-         (and (symbol? uid)
-              (let ((n (symbol->string uid)))
-                (and (fx>=? (string-length n) 9)
-                     (string=? (substring n 0 9) "chez-pmap")))))))
-(define (legacy-pmap->pmap x)
+;; A throwable from a format <= 16 image: the v1 layout (class-name message cause
+;; data error-offset, format <= 8) or v2 (the same and a capture). Their uids
+;; are retired, so the fasl materializes the old rtd and the instance answers #f
+;; to jolt-ex-info-record?.
+(define (image-legacy-ex-info? x)
+  (and (record? x)
+       (record-rtd x)
+       (memq (record-type-uid (record-rtd x)) '(jolt-ex-info-record-v1 jolt-ex-info-record-v2))
+       #t))
+;; A map from an image written before the meta slot (format <= 7). Two
+;; generations: chez-pmap-v5 (root cnt hasheq) is the current layout minus the
+;; slot; chez-pmap-v4 (root cnt order hasheq all-kw, format <= 6) has a trie
+;; root in BOTH modes and `order`, for an array-mode map, the (key . value)
+;; pairs in reverse insertion order (#f in hash mode). The tags bumped, so the
+;; fasl materializes the old rtd and its instances answer #f to pmap?. Detected
+;; by uid prefix like a legacy jrec and rebuilt through the old rtd's
+;; accessors: a v4 array-mode map's pairs become its slot vector, a hash-mode
+;; root is that generation's trie (converted as below).
+;; Meta starts nil: the sidecar entry, walked with the body, lands on the
+;; rebuilt map through image-reattach-meta! after the walk.
+;; A third case since format 16: a current map whose hash-mode root is a
+;; chez-hnode-v1 trie, (key . value) pair per slot, re-laid out as the current
+;; hnode (collections.ss hnode-v1->hnode). Any legacy map generation can carry
+;; one, so every arm converts its root.
+;; A chez-hnode-v1 trie (an image written before format 16) as a current one:
+;; each v1 slot was a (key . value) pair, an hnode-v1 or an hcoll, under one
+;; bitmap. The v1 rtd is the one the fasl materialized, so its fields are read
+;; through its own accessors. hcoll's layout did not change. Here, not in
+;; collections.ss: only an image restore meets one, and gambit (which shares
+;; collections.ss) has no record reflection to read it with.
+(define (hnode-v1? x)
+  (and (record? x) (not (hnode? x))
+       (eq? (record-type-uid (record-rtd x)) 'chez-hnode-v1)))
+(define (hnode-v1->hnode x)
   (let* ((rtd (record-rtd x))
-         (root ((record-accessor rtd 0) x))
-         (cnt ((record-accessor rtd 1) x))
-         (ord ((record-accessor rtd 2) x)))
-    (if (or (pair? ord) (null? ord))
-        (let* ((ps (reverse ord)) (n (length ps)) (arr (make-vector (fx* 2 n))))
-          (let loop ((ps ps) (i 0))
-            (unless (null? ps)
-              (vector-set! arr i (caar ps))
-              (vector-set! arr (fx+ i 1) (cdar ps))
-              (loop (cdr ps) (fx+ i 2))))
-          (make-pmap arr n))
-        (make-pmap root cnt))))
+         (bm ((record-accessor rtd 0) x))
+         (src ((record-accessor rtd 1) x)))
+    (let loop ((bits bm) (j 0) (dm 0) (nm 0) (entries '()) (branches '()))
+      (if (hamt=? 0 bits)
+          (make-hnode dm nm (list->vector (append (reverse entries) branches)))
+          (let ((low (hamt-low-bit bits)) (c (vector-ref src j)) (rest (hamt-and bits (hamt-sub bits 1))))
+            (cond ((hnode-v1? c) (loop rest (fx+ j 1) dm (hamt-ior nm low) entries (cons (hnode-v1->hnode c) branches)))
+                  ((hcoll? c) (loop rest (fx+ j 1) dm (hamt-ior nm low) entries (cons c branches)))
+                  (else (loop rest (fx+ j 1) (hamt-ior dm low) nm (cons (cdr c) (cons (car c) entries)) branches))))))))
+(define (image-legacy-pmap? x)
+  (and (record? x)
+       (if (pmap? x)
+           (hnode-v1? (pmap-root x))
+           (let ((uid (record-type-uid (record-rtd x))))
+             (and (symbol? uid)
+                  (let ((n (symbol->string uid)))
+                    (and (fx>=? (string-length n) 9)
+                         (string=? (substring n 0 9) "chez-pmap"))))))))
+;;
+;; A v1 trie can also hold a bucket with a key of ANOTHER hash in it: the v1
+;; insert appended such a key to the bucket on its slot rather than nesting the
+;; bucket (collections.ss nest-bucket). Lookups still find it, but a later
+;; insert compares the bucket's hash and would file an equal key a second time.
+;; So a map converted from a v1 trie is rebuilt from its entries once the walk
+;; has restored them (walk-pmap / walk-pset consult this table); a rebuild
+;; before the walk would hash keys that may themselves still be legacy records.
+(define image-legacy-rehash (make-weak-eq-hashtable))
+(define (legacy-root->root r) (if (hnode-v1? r) (hnode-v1->hnode r) r))
+(define (legacy-pmap->pmap x)
+  (let ((m (legacy-pmap->pmap* x)))
+    ;; a v4 array map carried a v1 trie beside its order list, but comes back
+    ;; as slots: only a map still in hash mode is rebuilt
+    (when (and (hnode-v1? ((record-accessor (record-rtd x) 0) x)) (hnode? (pmap-root m)))
+      (hashtable-set! image-legacy-rehash m #t))
+    m))
+(define (legacy-pmap->pmap* x)
+  (let* ((rtd (record-rtd x))
+         (root (legacy-root->root ((record-accessor rtd 0) x)))
+         (cnt ((record-accessor rtd 1) x)))
+    (cond
+      ;; a current record: only the root changes, its meta slot rides along
+      ((pmap? x) (%mk-pmap root cnt 0 (pmap-meta x)))
+      ((eq? (record-type-uid rtd) 'chez-pmap-v5) (make-pmap root cnt))
+      (else
+        (let ((ord ((record-accessor rtd 2) x)))
+          (if (or (pair? ord) (null? ord))
+              (let* ((ps (reverse ord)) (n (length ps)) (arr (make-vector (fx* 2 n))))
+                (let loop ((ps ps) (i 0))
+                  (unless (null? ps)
+                    (vector-set! arr i (caar ps))
+                    (vector-set! arr (fx+ i 1) (cdar ps))
+                    (loop (cdr ps) (fx+ i 2))))
+                (make-pmap arr n))
+              (make-pmap root cnt)))))))
+;; The other collections from an image written before the meta slot (format
+;; <= 7): chez-pvec-v3 (cnt shift root tail ent hasheq), chez-pset-v2 (m
+;; hasheq), chez-cseq-v6 (head tail forced? kind cvec ci crest lock),
+;; jolt-lazyseq-v2 (thunk val realized? error? lock) and empty-list-v2 (_).
+;; Each is the current layout minus the slot, so the rebuild is the current
+;; constructor over the old rtd's accessors, meta nil (the sidecar entry lands
+;; through image-reattach-meta! after the walk, as for a legacy pmap). A cell's
+;; or node's lock slot is
+;; started idle (#f) rather than copied: it held a mutex only during a force,
+;; and no force is in progress in an image. The retired uids must never name a
+;; record with a different layout, or these images stop reading.
+(define (image-legacy-coll? x)
+  (and (record? x)
+       (memq (record-type-uid (record-rtd x))
+             '(chez-pvec-v3 chez-pset-v2 chez-cseq-v6 chez-cseq-v7 jolt-lazyseq-v2 jolt-lazyseq-v3 empty-list-v2
+               async-chan-v3 async-buffer-v1))
+       #t))
+(define (legacy-cell head tail kind cvec ci crest meta)
+  (if cvec
+      (make-cseqv head tail kind meta cvec ci crest)
+      (make-cseq head tail kind meta)))
+(define (legacy-lazyseq word val error? meta)
+  (make-jolt-lazyseq (if word word (if error? (make-lazyseq-fail val) val)) jolt-nil #f meta))
+(define (legacy-coll->coll x)
+  (let* ((rtd (record-rtd x))
+         (f (lambda (i) ((record-accessor rtd i) x))))
+    (case (record-type-uid rtd)
+      ((chez-pvec-v3) (mk-pvec (f 0) (f 1) (f 2) (f 3) (f 4)))
+      ;; the backing map may itself be a legacy pmap
+      ((chez-pset-v2) (make-pset (let ((m (f 0))) (if (image-legacy-pmap? m) (legacy-pmap->pmap m) m))))
+      ;; head tail forced? kind cvec ci crest [lock [meta]]: the chunk fields make
+      ;; it the vector-backed subtype, and a v7 cell's meta is its own
+      ((chez-cseq-v6) (legacy-cell (f 0) (f 1) (f 3) (f 4) (f 5) (f 6) jolt-nil))
+      ((chez-cseq-v7) (legacy-cell (f 0) (f 1) (f 3) (f 4) (f 5) (f 6) (f 8)))
+      ;; thunk val realized? error? lock [meta]: a node written by the two-field
+      ;; protocol holds its answer in val (or its failure, error? set) with #f for
+      ;; a word; later ones hold it in the word
+      ((jolt-lazyseq-v2) (legacy-lazyseq (f 0) (f 1) (f 3) jolt-nil))
+      ((jolt-lazyseq-v3) (legacy-lazyseq (f 0) (f 1) (f 3) (f 5)))
+      ((empty-list-v2) (fresh-empty-list))
+      ;; mu cv items cap kind closed? xrf takew exh alt-takers alt-putters, with
+      ;; no waiter count: nothing waits in an image, so it starts at 0 (and
+      ;; takew with it). mu and cv are image-sync placeholders the record walk
+      ;; replaces with live ones.
+      ;; A v1 buffer stored only its capacity and kind.
+      ((async-buffer-v1) (make-async-buffer (f 0) (f 1)))
+      ((async-chan-v3) (make-async-chan (f 0) (f 1) (f 2) (f 3) (f 4) (f 5) (f 6) 0 (f 8) (f 9) (f 10) 0))
+      (else (error 'legacy-coll->coll "not a legacy collection record" x)))))
 
 ;; A resource the dump could not write (port, thread, non-eq hashtable,
 ;; unregistered closure) that stub mode substitutes in place of a refusal. id
@@ -533,6 +753,13 @@
   ;; a Chez thread object exposes no identity of its own (get-thread-id names
   ;; the CALLING thread) — the kind string is the honest detail
   (lambda (x) (jolt-hash-map)))
+;; an open zlib stream stubs with its direction (the Inflater or Deflater that
+;; held it names itself through its own class)
+(jolt-image-register-stub-describer!
+  (lambda (x) (zstream? x))
+  (lambda (x)
+    (jolt-hash-map (jolt-keyword "direction")
+                   (jolt-keyword (if (zstream-inflate? x) "inflate" "deflate")))))
 
 ;; backend_scheme.clj's munge-name, exposed so the write side munges registered
 ;; free names with EXACTLY the mapping the emitter used. Deref'd at dump time,
@@ -544,16 +771,29 @@
 (define (image-munge s) (jolt-invoke1 (var-deref "jolt.host" "munge-name") s))
 
 
-;; Carry the meta side-table entry from a rebuilt object's original (the weak
-;; table in natives-meta.ss), so image-collect-meta keys the SUBSTITUTED
-;; objects — the ones fasl-write actually sees.
+;; Carry an original's metadata onto the object rebuilt in its place: into the
+;; meta slot when NEW is a collection that has one (NEW is fresh — the walker
+;; just built it — which is the one case the slot may be written, natives-meta.ss
+;; coll-meta-set!), else the side table, so image-collect-meta keys the
+;; SUBSTITUTED objects — the ones fasl-write actually sees. A dump-side seam:
+;; ORIG is a live object whose meta is in its slot or the side table. On the
+;; restore side the legacy arms carry nothing here — an old image's meta rides
+;; in the sidecar, walked with the body, and image-reattach-meta! installs it on
+;; whatever came out of the walk.
 (define (image-meta-copy! orig new)
   (when (not (eq? orig new))
     (let ((m (call/cc (lambda (k)
               (with-exception-handler (lambda (e) (k jolt-nil))
                 (lambda () (jolt-meta orig)))))))
-      (unless (jolt-nil? m)
-        (meta-table-set! new m)))))
+      (image-carry-meta! new m))))
+;; The same installation for a meta the walk has already been over (the three
+;; container walkers walk the slot like any field): NEW is fresh, M is jolt-nil
+;; or the walked map.
+(define (image-carry-meta! new m)
+  (unless (jolt-nil? m)
+    (cond ((coll-meta new) (coll-meta-set! new m))
+          ((jrec? new) (jrec-meta-set! new m))
+          (else (meta-table-set! new m)))))
 
 ;; A procedure's substitution decision, shared by both modes so scan and dump
 ;; cannot disagree. Returns the registration (name . (form ns free-names)) for
@@ -564,9 +804,9 @@
   (guard (e (#t #f))
     (let* ((info (sa-procedure-info x))
            (nm (and info (car info))))
-      ;; No prefix test: an anonymous literal is bound under jfn$..., a NAMED one
-      ;; under <name>$jf<n>, and the registry lookup is the real question either
-      ;; way -- a name nothing registered simply misses.
+      ;; No prefix test: a literal is bound under jfn$<ns>/<def>$<n>, a NAMED
+      ;; one with /<name> appended, and the registry lookup is the real question
+      ;; either way -- a name nothing registered simply misses.
       (and (string? nm)
            (let ((reg (image-fn-form-lookup nm)))
              (and reg (cons nm reg)))))))
@@ -688,7 +928,7 @@
                                         (if (fx=? i n)
                                             (reverse acc)
                                             (loop (fx+ i 1) (cons (list 'jolt-fnsrc-probe i) acc)))))
-                                (slots (sa-procedure-free-values (apply mk sent))))
+                                (slots (image-flat-free-values (apply mk sent))))
                            (if (not slots)
                                'none
                                (let ((perm (map (lambda (s)
@@ -701,13 +941,30 @@
             (image-fn-form-layout-set! reg v)
             v)))))
 
+;; A closure's captures in position order, with a ^:once fn's box of captures
+;; (backend emit-fn: a vector tagged jolt-once-tag) expanded in place into the
+;; values it holds, so the maker's probe and the live closure read the same way.
+(define (image-flat-free-values x)
+  (let ((slots (sa-procedure-free-values x)))
+    (and slots
+         (let loop ((l slots) (acc '()))
+           (cond
+             ((null? l) (reverse acc))
+             ((and (vector? (car l)) (fx>? (vector-length (car l)) 0)
+                   (eq? (vector-ref (car l) 0) jolt-once-tag))
+              ;; an emptied slot (rt.ss jolt-once-ref) reads as nil
+              (loop (cdr l) (append (reverse (map (lambda (v) (if (eq? v #!bwp) jolt-nil v))
+                                                  (cdr (vector->list (car l)))))
+                                    acc)))
+             (else (loop (cdr l) (cons (car l) acc))))))))
+
 (define (image-recover-free-values x reg frees lives walk path)
   (call/cc
     (lambda (refuse)
       (define (refuse-on-fail thunk)
         (guard (e (#t (refuse 'image-no))) (thunk)))
       (let* ((layout (and reg (let ((l (image-fnsrc-layout reg))) (and (pair? l) l))))
-             (slots  (and layout (sa-procedure-free-values x)))
+             (slots  (and layout (image-flat-free-values x)))
              (info (refuse-on-fail (lambda () (sa-procedure-info x))))
              ;; No inspector information at all is fatal only when there is no
              ;; layout to read positions through.
@@ -915,24 +1172,59 @@
                          (touched proc-touched))
                     (set! proc-touched (or saved touched))
                     (values r touched)))))
+             ;; The read side asks its question of what the walk RETURNS: a
+             ;; live value of the current layouts, where the raw input can be an
+             ;; image record or a legacy layout the eq arms were never meant to
+             ;; see. An image written before #1313 filed a StringBuilder or a
+             ;; reify under the one constant every such record hashed to; the
+             ;; flag makes its container rebuild here.
              (walk
+              (lambda (x path)
+                (if restore?
+                    (let ((r (begin
+                               (let ((why (image-read-refusal x)))
+                                 (when why
+                                   (jolt-throw
+                                     (jolt-ex-info
+                                       (string-append "image: cannot read a " (jolt-class-name x) " at "
+                                                      (image-path->string path) ": " why)
+                                       empty-pmap))))
+                               (walk-body x path))))
+                      (when (jolt-identity-hashed? r) (set! proc-touched #t))
+                      r)
+                    (walk-body x path))))
+             (walk-body
               (lambda (x path)
                 ;; procedures AND plain deftypes hash by per-process identity
                 ;; (hasheq.ss jolt-identity-hasheq), so either under a key means
                 ;; the container's placement cannot travel. A deftype with a
                 ;; declared hashCode rekeys too — over-approximate, harmless.
+                ;; So does any other record with identity equality (an atom, a
+                ;; reify, ...: hasheq.ss jolt-identity-hashed?). On the read
+                ;; side walk asks it of the result instead (above).
                 (when (or (procedure? x)
-                          (and (jrec? x) (not (jrec-record? x))))
+                          (and (jrec? x) (not (jrec-record? x)))
+                          (and (not restore?) (jolt-identity-hashed? x)))
                   (set! proc-touched #t))
                 (cond
                   ;; scalar leaves can never hold a procedure
                   ((or (null? x) (boolean? x) (number? x) (char? x)
                        (symbol? x) (string? x) (bytevector? x))
                    (if rebuild? x #t))
+                  ;; nil is a singleton record, so the fasl read materializes a
+                  ;; SECOND jolt-nil-t: it answers nil? (a type check) but fails
+                  ;; eq?, so = against anything built in this process, and every
+                  ;; identical?, said false. Map any instance back to THE nil.
+                  ;; The write side passes the canonical one through unchanged.
+                  ((jolt-nil? x) (if rebuild? jolt-nil #t))
                   ((hashtable-ref memo x #f) =>
                    (lambda (m) (if rebuild? m #t)))
                   (else
                    (cond
+                     ;; an enum constant stays in place and is written by name
+                     ;; (image-encode-external); restored, it is the live one
+                     ((enum-constant? x)
+                      (if rebuild? (begin (hashtable-set! memo x x) x) #t))
                      ;; R3 read side: image-owned records rebuild first, before
                      ;; user handlers could claim them. A stored fn source record
                      ;; becomes a live closure; a stored handler payload is handed
@@ -949,15 +1241,25 @@
                      ;; record from a format-2 image re-mints through the
                      ;; legacy arm (same construction, val read via its own rtd)
                      ((and restore? (image-sync? x))
-                      (if (eq? (image-sync-kind x) 'condition) (make-condition) (make-mutex)))
+                      (case (image-sync-kind x)
+                        ((condition) (jolt-make-cv))
+                        ((raw-condition) (make-condition))
+                        (else (make-mutex))))
                      ((and restore? (image-ref? x))
                       (walk-ref-restore (image-ref-val x) x path))
                      ((and restore? (image-legacy-ref? x))
                       (walk-ref-restore (legacy-ref-val x) x path))
                      ((and restore? (image-legacy-jrec? x))
                       (walk-legacy-jrec x path))
-                     ;; a pre-format-7 map, or a set over one, re-minted into
-                     ;; the current representation and then walked like any map
+                     ((and restore? (image-legacy-ex-info? x))
+                      (let ((f (lambda (i) ((record-accessor (record-rtd x) i) x))))
+                        (walk-ex-info-fields x (f 0) (f 1) (f 2) (f 3) (f 4) path)))
+                     ;; a pre-format-8 collection re-minted into the current
+                     ;; record (meta slot) and then walked like any collection;
+                     ;; a pre-format-7 map, or a set over one, likewise through
+                     ;; its own two-generation arm
+                     ((and restore? (image-legacy-coll? x))
+                      (walk-legacy-coll x path))
                      ((and restore? (image-legacy-pmap? x))
                       (walk-legacy-pmap x path))
                      ((and restore? (pset? x) (image-legacy-pmap? (pset-m x)))
@@ -986,6 +1288,41 @@
                               (hashtable-set! memo x r)
                               r)
                             (begin (hashtable-set! memo x #t) #t))))
+                     ;; then a host value's codec, or its refusal by name
+                     ((and restore? (image-hosted? x))
+                      (walk-hosted-restore x path))
+                     ((and (not restore?) (image-codec-for x)) =>
+                      (lambda (c) (walk-hosted x c path)))
+                     ((and (not restore?) (image-refusal-for x)) =>
+                      (lambda (why)
+                        (cond
+                          (stubbing?
+                           (let ((st (make-stub x path why)))
+                             (hashtable-set! memo x st) st))
+                          (rebuild?
+                           (jolt-throw
+                             (jolt-ex-info
+                               (string-append "image: cannot write a " (jolt-class-name x) " at "
+                                              (image-path->string path) ": " why)
+                               empty-pmap)))
+                          (else (hashtable-set! memo x #t)
+                                (report! x path (image-report-disposition mode))))))
+                     ;; a fn given metadata writes as its original, rewrapped on
+                     ;; restore (image-fnmeta above)
+                     ((and restore? (image-fnmeta? x))
+                      (let ((w (fn-meta-wrap (walk (image-fnmeta-target x) (cons "fn" path)))))
+                        (hashtable-set! memo x w)
+                        (image-meta-copy! x w)
+                        w))
+                     ((and (not restore?) (fn-meta-wrapper? x))
+                      (if rebuild?
+                          (let ((r (make-image-fnmeta (walk (fn-meta-target x) (cons "fn" path)))))
+                            (hashtable-set! memo x r)
+                            (image-meta-copy! x r)
+                            r)
+                          (begin (hashtable-set! memo x #t)
+                                 (walk (fn-meta-target x) (cons "fn" path))
+                                 #t)))
                      ;; a named fn stays in place: the fn-ref external restores
                      ;; it as the live fn (cheaper than source, no form needed).
                      ;; On the READ side a procedure IS an already-restored
@@ -1062,6 +1399,13 @@
                              ((var-cell? x) (walk-var-cell x path))
                              ((jolt-atom? x) (walk-atom x path))
                              ((jolt-ref? x) (walk-ref x path))
+                             ((jolt-ex-info-record? x)
+                              (walk-ex-info-fields
+                                x (jolt-ex-info-record-class-name x)
+                                (jolt-ex-info-record-message x)
+                                (jolt-ex-info-record-cause x)
+                                (jolt-ex-info-record-data x)
+                                (jolt-ex-info-record-error-offset x) path))
                              ((pair? x) (walk-pair x path))
                              ((vector? x) (walk-vector x path))
                              ((and (hashtable? x) (hashtable-mutable? x))
@@ -1243,13 +1587,38 @@
                              ((and (not (procedure? x)) (proc-name-of x))
                               (hashtable-set! memo x x)
                               x)
+                             ;; A regex is its source. The engine in its
+                             ;; irx-cell is built on first match (regex.ss)
+                             ;; and holds procedures, so a pattern that had
+                             ;; been USED refused to write while the same
+                             ;; pattern unused travelled. Write the source
+                             ;; alone; the restored pattern recompiles on
+                             ;; its next match.
+                             ((regex-t? x)
+                              (cond ((not (regex-t-irx-cell x))
+                                     (hashtable-set! memo x x)
+                                     (if rebuild? x #t))
+                                    (rebuild?
+                                     (let ((nx (make-regex-t (regex-t-source x) #f)))
+                                       (hashtable-set! memo x nx)
+                                       nx))
+                                    (else (hashtable-set! memo x #t) #t)))
                              ((mutex? x)
                               (cond (restore? (make-mutex))
                                     (rebuild? (make-image-sync 'mutex))
                                     (else #t)))
-                             ((thread-condition? x)
-                              (cond (restore? (make-condition))
+                             ;; before the record arm: a jolt-cv is a record,
+                             ;; but what it holds is a live primitive and the
+                             ;; fibers parked on it, neither of which travels
+                             ((jolt-cv? x)
+                              (cond (restore? (jolt-make-cv))
                                     (rebuild? (make-image-sync 'condition))
+                                    (else #t)))
+                             ;; a raw condition read back from an image is one an
+                             ;; older writer fasl'd in place of a jolt-cv's
+                             ((thread-condition? x)
+                              (cond (restore? (jolt-make-cv))
+                                    (rebuild? (make-image-sync 'raw-condition))
                                     (else #t)))
                              ((and (record? x) (record-rtd x))
                               (walk-record x path))
@@ -1267,25 +1636,32 @@
                               (set! dirty (or dirty (not (eq? wk k)) (not (eq? wv v))))
                               acc)))
                         #f)
-                      (if (hashtable-ref memo x #f)
-                          (hashtable-ref memo x #f)
-                          (if rekey
-                              ;; a key's hash depends on a per-process fn id —
-                              ;; substitute the entries record; restore rebuilds
-                              (let ((r (make-image-rekey 'map
-                                         (list->vector (reverse entries)))))
-                                (hashtable-set! memo x r)
-                                (image-meta-copy! x r)
-                                r)
-                          (if dirty
-                              (let ((nx (apply jolt-hash-map
-                                               (apply append
-                                                      (map (lambda (e) (list (car e) (cdr e)))
-                                                           (reverse entries))))))
-                                (hashtable-set! memo x nx)
-                                (image-meta-copy! x nx)
-                                nx)
-                              (begin (hashtable-set! memo x x) x)))))
+                      ;; entries AND the meta slot, on both paths: the slot is a
+                      ;; field of the record (natives-meta.ss), so fasl-write sees
+                      ;; it and the walk has to reach it — the parity rule of the
+                      ;; var cell below. A rebuilt map takes the WALKED meta.
+                      (let* ((m (pmap-meta x))
+                             (wm (if (eq? m jolt-nil) m (walk m (cons "<meta>" path)))))
+                        (if (hashtable-ref memo x #f)
+                            (hashtable-ref memo x #f)
+                            (if (and rekey (not restore?))
+                                ;; a key's hash depends on a per-process fn id —
+                                ;; substitute the entries record; restore rebuilds
+                                (let ((r (make-image-rekey (if (pmap-array? x) 'array-map 'hash-map)
+                                           (list->vector (reverse entries)))))
+                                  (hashtable-set! memo x r)
+                                  (image-carry-meta! r wm)
+                                  r)
+                            ;; on the read side a rekey verdict means the
+                            ;; placement is stale: rebuild in this process
+                            (if (or dirty rekey (not (eq? wm m))
+                                    (hashtable-contains? image-legacy-rehash x))
+                                (let ((nx (coll-unshared
+                                            (image-map-in-mode (pmap-array? x) (reverse entries)))))
+                                  (hashtable-set! memo x nx)
+                                  (image-carry-meta! nx wm)
+                                  nx)
+                                (begin (hashtable-set! memo x x) x))))))
                     (begin
                       (hashtable-set! memo x #t)
                       (pmap-fold-fwd x
@@ -1294,6 +1670,8 @@
                           (walk v (cons (image-describe-obj k) path))
                           acc)
                         #f)
+                      (let ((m (pmap-meta x)))
+                        (unless (eq? m jolt-nil) (walk m (cons "<meta>" path))))
                       #t))))
              (walk-pset
               (lambda (x path)
@@ -1315,29 +1693,34 @@
                               (set! dirty (or dirty (not (eq? w e)) (not (eq? wv v))))
                               acc)))
                         #f)
-                      (if (hashtable-ref memo x #f)
-                          (hashtable-ref memo x #f)
-                          (if rekey
-                              (let ((r (make-image-rekey 'set
-                                         (list->vector (reverse pairs)))))
-                                (hashtable-set! memo x r)
-                                (image-meta-copy! x r)
-                                r)
-                          (if dirty
-                              (let ((nx (pset-from-pairs (reverse pairs))))
-                                (hashtable-set! memo x nx)
-                                (image-meta-copy! x nx)
-                                nx)
-                              (begin (hashtable-set! memo x x) x)))))
+                      ;; the meta slot walks with the pairs (see walk-pmap)
+                      (let* ((m (pset-meta x))
+                             (wm (if (eq? m jolt-nil) m (walk m (cons "<meta>" path)))))
+                        (if (hashtable-ref memo x #f)
+                            (hashtable-ref memo x #f)
+                            (if (and rekey (not restore?))
+                                (let ((r (make-image-rekey 'set (list->vector pairs))))
+                                  (hashtable-set! memo x r)
+                                  (image-carry-meta! r wm)
+                                  r)
+                            (if (or dirty rekey (not (eq? wm m))
+                                    (hashtable-contains? image-legacy-rehash (pset-m x)))
+                                (let ((nx (coll-unshared (pset-from-pairs pairs))))
+                                  (hashtable-set! memo x nx)
+                                  (image-carry-meta! nx wm)
+                                  nx)
+                                (begin (hashtable-set! memo x x) x))))))
                     (begin
                       (hashtable-set! memo x #t)
                       ;; the split lookup value is its own object, with its own
-                      ;; metadata for image-collect-meta to pick up
+                      ;; metadata slot
                       (pset-fold-pairs x (lambda (e v acc)
                                            (walk e (cons (image-describe-obj e) path))
                                            (unless (eq? v e) (walk v (cons (image-describe-obj v) path)))
                                            acc)
                                        #f)
+                      (let ((m (pset-meta x)))
+                        (unless (eq? m jolt-nil) (walk m (cons "<meta>" path))))
                       #t))))
              (walk-sorted
               (lambda (x path)
@@ -1403,19 +1786,24 @@
                                 (set! items (cons w items))
                                 (set! dirty (or dirty (not (eq? v w))))
                                 (loop (fx+ i 1)))
-                              (or (hashtable-ref memo x #f)
-                                  (if dirty
-                                      (let ((nx (apply jolt-vector (reverse items))))
-                                        (hashtable-set! memo x nx)
-                                        (image-meta-copy! x nx)
-                                        nx)
-                                      (begin (hashtable-set! memo x x) x))))))
+                              ;; the meta slot walks with the items (see walk-pmap)
+                              (let* ((m (pvec-meta x))
+                                     (wm (if (eq? m jolt-nil) m (walk m (cons "<meta>" path)))))
+                                (or (hashtable-ref memo x #f)
+                                    (if (or dirty (not (eq? wm m)))
+                                        (let ((nx (coll-unshared (apply jolt-vector (reverse items)))))
+                                          (hashtable-set! memo x nx)
+                                          (image-carry-meta! nx wm)
+                                          nx)
+                                        (begin (hashtable-set! memo x x) x)))))))
                       (begin
                         (hashtable-set! memo x #t)
                         (let loop ((i 0))
                           (when (fx<? i n)
                             (walk (pvec-nth-d x i jolt-nil) (cons (number->string i) path))
                             (loop (fx+ i 1))))
+                        (let ((m (pvec-meta x)))
+                          (unless (eq? m jolt-nil) (walk m (cons "<meta>" path))))
                         #t)))))
              ;; root AND meta, on both paths. meta is a FIELD of the cell (rt.ss), so
              ;; fasl-write sees it and the walk has to reach it — same parity rule as
@@ -1452,7 +1840,7 @@
              (walk-atom
               (lambda (x path)
                 (if rebuild?
-                    (let ((nx (make-jolt-atom jolt-nil '() jolt-nil (make-mutex))))
+                    (let ((nx (make-jolt-atom jolt-nil '() jolt-nil #f)))
                       (hashtable-set! memo x nx)
                       (image-meta-copy! x nx)
                       (jolt-atom-val-set! nx (walk (jolt-atom-val x) (cons "@" path)))
@@ -1486,6 +1874,27 @@
                     (begin
                       (hashtable-set! memo x #t)
                       (walk (jolt-ref-val x) (cons "ref" path))
+                      #t))))
+;; a throwable, written and read as its fields and never its capture (a
+             ;; continuation cannot be written; rt.ss). The cause and data are
+             ;; values like any other and are walked. A placeholder is memoized
+             ;; before them so a throwable whose own data reaches it back ends the
+             ;; walk; the fields are immutable, so that one reference lands on
+             ;; the placeholder, without its cause and data.
+             (walk-ex-info-fields
+              (lambda (x class-name message cause data error-offset path)
+                (if rebuild?
+                    (let ((nx (make-jolt-ex-info-record class-name message jolt-nil jolt-nil error-offset)))
+                      (hashtable-set! memo x nx)
+                      (let ((c (walk cause (cons "cause" path)))
+                            (d (walk data (cons "data" path))))
+                        (let ((out (make-jolt-ex-info-record class-name message c d error-offset)))
+                          (hashtable-set! memo x out)
+                          out)))
+                    (begin
+                      (hashtable-set! memo x #t)
+                      (walk cause (cons "cause" path))
+                      (walk data (cons "data" path))
                       #t))))
              ;; read side: re-mint a live ref from a descriptor's (or a legacy
              ;; raw record's) val — the caller passes the val read the right
@@ -1575,10 +1984,12 @@
              ;; refs, image records, everything not special-cased above. The
              ;; rebuild applies record-constructor to the SAME list, which is why
              ;; the parent's fields have to be in it and in front.
-             ;; a pre-slot jrec (image-legacy-jrec?, format <= 4) rebuilds into
-             ;; the CURRENT family: fields read via its own rtd's accessors come
-             ;; back (desc ext fields...) root-first, the descriptor type is
-             ;; unchanged, and the ctor protocols start hasheq unset. The spill
+             ;; an older-layout jrec (image-legacy-jrec?: format <= 4 had no
+             ;; hasheq slot, formats 5..14 no meta slot) rebuilds into the
+             ;; CURRENT family: fields read via its own rtd's accessors come
+             ;; back (desc ext fields...) root-first once the hasheq cache is
+             ;; skipped, the descriptor type is unchanged, and the ctor protocols
+             ;; start hasheq unset and meta nil (the sidecar's lands after). The spill
              ;; type is told apart by its rtd name — field counts collide with a
              ;; one-field child.
              (walk-legacy-jrec
@@ -1586,29 +1997,51 @@
                 (or (hashtable-ref memo x #f)
                     (let* ((fs (image-record-fields (record-rtd x)))
                            (n (vector-length fs))
+                           ;; the slots that are not the record's VALUE: a
+                           ;; format 5..14 jrec (chez-jrec-v5) has the hasheq
+                           ;; cache after ext, and the current layout's meta is
+                           ;; taken from the sidecar
                            (vals (let loop ((i 0) (acc '()))
                                    (if (fx=? i n) (reverse acc)
                                        (let ((f (vector-ref fs i)))
                                          (loop (fx+ i 1)
-                                               (cons (walk (image-record-field-ref f x)
-                                                           (cons (symbol->string (car f)) path))
-                                                     acc)))))))
+                                               (if (memq (car f) '(hasheq meta))
+                                                   acc
+                                                   (cons (walk (image-record-field-ref f x)
+                                                               (cons (symbol->string (car f)) path))
+                                                         acc))))))))
                       (let* ((desc (car vals)) (ext (cadr vals)) (fvals (cddr vals))
                              (nx (if (eq? (record-type-name (record-rtd x)) 'jrec*)
                                      (make-jrec desc (car fvals) ext)
                                      (apply (vector-ref jrec-ctor-vec (length fvals))
-                                            desc ext 0 fvals))))
+                                            desc ext 0 jolt-nil fvals))))
                         (hashtable-set! memo x nx)
-                        (image-meta-copy! x nx)
                         nx)))))
+             ;; The legacy arms do not carry meta: a legacy record's meta is in
+             ;; the image's sidecar, which jolt-image-read walks with the body
+             ;; and re-attaches afterwards keyed by the rebuilt objects.
              (walk-legacy-pmap
               (lambda (x path)
                 (or (hashtable-ref memo x #f)
                     (let ((nx (if (pset? x)
-                                  (walk-pset (make-pset (legacy-pmap->pmap (pset-m x))) path)
+                                  ;; a set reaching here is a current record
+                                  ;; (pset-v3 arrived with pmap-v6), so its meta
+                                  ;; slot carries over
+                                  (walk-pset (%mk-pset (legacy-pmap->pmap (pset-m x)) 0 (pset-meta x)) path)
                                   (walk-pmap (legacy-pmap->pmap x) path))))
                       (hashtable-set! memo x nx)
-                      (image-meta-copy! x nx)
+                      nx))))
+             ;; a slotless pvec/pset/cell/node/() from a pre-format-8 image:
+             ;; re-minted, then walked as the current kind (a cell or node
+             ;; through the generic record walk, whose rebuild keeps the slot)
+             (walk-legacy-coll
+              (lambda (x path)
+                (or (hashtable-ref memo x #f)
+                    (let* ((c (legacy-coll->coll x))
+                           (nx (cond ((pvec? c) (walk-pvec c path))
+                                     ((pset? c) (walk-pset c path))
+                                     (else (walk-record c path)))))
+                      (hashtable-set! memo x nx)
                       nx))))
              (walk-record
               (lambda (x path)
@@ -1621,8 +2054,11 @@
                           (if (fx<? i n)
                               (let* ((f (vector-ref fs i))
                                      (v (image-record-field-ref f x))
-                                     (w (if (image-opaque-field? v) v
-                                            (walk v (cons (symbol->string (car f)) path)))))
+                                     (w (cond
+                                          ((not (image-opaque-field? v))
+                                           (walk v (cons (symbol->string (car f)) path)))
+                                          (restore? (image-desc-for-restore v))
+                                          (else (image-desc-for-write v memo)))))
                                 (vector-set! vals i w)
                                 (set! dirty (or dirty (not (eq? v w))))
                                 (loop (fx+ i 1)))
@@ -1723,14 +2159,46 @@
                                                    wk
                                                    (walk (cdr e) (cons "<val>" path)))))
                                       (loop (fx+ i 1) (cons (cons wk wv) acc)))))))
-                  (let ((coll (if (eq? (image-rekey-kind x) 'map)
-                                  (apply jolt-hash-map
-                                         (apply append
-                                                (map (lambda (e) (list (car e) (cdr e))) pairs)))
-                                  (pset-from-pairs pairs))))
+                  (let ((coll (case (image-rekey-kind x)
+                                ;; format 16 names the map's mode; a format 15
+                                ;; 'map did not, and builds as a literal would
+                                ((hash-map) (image-map-in-mode #f pairs))
+                                ((array-map) (image-map-in-mode #t pairs))
+                                ((map) (apply jolt-hash-map
+                                              (apply append (map (lambda (e) (list (car e) (cdr e))) pairs))))
+                                (else (pset-from-pairs pairs)))))
                     (hashtable-set! memo x coll)
                     (image-meta-copy! x coll)
                     coll))))
+             ;; a host value through its codec: the record is memoized first,
+             ;; then the dumped data walks, so an item that is the value itself
+             ;; comes back as this record (write) or the new value (restore)
+             (walk-hosted
+              (lambda (x c path)
+                (let ((data ((image-codec-dump c) x))
+                      (p (cons (jolt-class-name x) path)))
+                  (if rebuild?
+                      (let ((r (make-image-hosted (image-codec-kind c) #f)))
+                        (hashtable-set! memo x r)
+                        (image-hosted-data-set! r (walk data p))
+                        r)
+                      (begin (hashtable-set! memo x #t) (walk data p) #t)))))
+             (walk-hosted-restore
+              (lambda (x path)
+                (let ((c (hashtable-ref image-codec-by-kind (image-hosted-kind x) #f))
+                      (data (image-hosted-data x)))
+                  (unless c
+                    (jolt-throw (jolt-ex-info (string-append "image: no codec for "
+                                                             (image-hosted-kind x)
+                                                             " in this build to restore it")
+                                              empty-pmap)))
+                  ;; the codec's kind is its class: one whose host shim loads on
+                  ;; first reference (lazy-shims.ss) loads before it is rebuilt
+                  (lazy-shims-class! (image-hosted-kind x))
+                  (let ((v ((image-codec-make c) (walk (vector-ref data 0) (cons "header" path)))))
+                    (hashtable-set! memo x v)
+                    ((image-codec-fill! c) v (walk (vector-ref data 1) (cons "items" path)))
+                    v))))
              (walk-handled-restore
               (lambda (x path)
                 (let ((tp (walk (image-handled-payload x) (cons "payload" path))))
@@ -1779,7 +2247,9 @@
   (unless (member (vector-ref h 1) jolt-image-read-versions)
     (jolt-throw (jolt-ex-info
                   (string-append "image: " path " has format version "
-                                 (jolt-str-one (vector-ref h 1)) ", this build reads versions 2 to 7")
+                                 (jolt-str-one (vector-ref h 1)) ", this build reads versions "
+                                 (number->string (apply min jolt-image-read-versions)) " to "
+                                 (number->string (apply max jolt-image-read-versions)))
                   empty-pmap)))
   ;; The fasl version moves with Chez, and a mismatch otherwise surfaces as an
   ;; opaque fasl-read error, so name it here instead.
@@ -1812,13 +2282,21 @@
                   (else (loop (fx+ i 1) acc seen))))))))
 
 ;; --- write / read --------------------------------------------------------------
-;; Metadata lives in a weak side table keyed by object identity (natives-meta.ss),
-;; so it cannot ride on the object itself. It rides in the SAME fasl stream
-;; instead: fasl preserves sharing within one stream, so the objects in this
-;; alist come back eq? to the ones in the graph and the meta can be re-attached.
+;; A collection's metadata rides in its record's meta slot, walked and written
+;; with the record. What still lives in the weak side table keyed by object
+;; identity (natives-meta.ss: records, reifies, fns, sorted collections) cannot
+;; ride on the object, so it rides in the SAME fasl stream instead: fasl
+;; preserves sharing within one stream, so the objects in this alist come back
+;; eq? to the ones in the graph and the meta can be re-attached.
+;; Answers (meta-pairs . types): types is every defrecord / deftype the graph
+;; holds an instance of, as #(tag record?), which the reader registers when its
+;; process never ran the form (image-register-types!).
 (define (image-collect-meta v)
-  (let ((acc '()))
+  (let ((acc '()) (types '()) (seen (make-hashtable string-hash string=?)))
     (image-walk v (lambda (x path)
+                    (when (and (jrec? x) (not (hashtable-ref seen (jrec-tag x) #f)))
+                      (hashtable-set! seen (jrec-tag x) #t)
+                      (set! types (cons (vector (jrec-tag x) (and (jrec-record? x) #t)) types)))
                     ;; Same write-side walk, second job: drop cached hasheqs so
                     ;; no cache lands in the fasl. A content-derived hash would
                     ;; be stable across processes, but a collection holding a
@@ -1838,15 +2316,26 @@
                           ;; record's structural hash can embed one through a fn
                           ;; or deftype field. Same rule as the collections.
                           ((jrec? x) (jrec-hasheq-set! x 0)))
-                    (unless (var-cell? x)
+                    ;; a record's meta rides in its slot (format 15)
+                    (unless (or (var-cell? x) (coll-meta x) (jrec? x))
                       (let ((m (call/cc (lambda (k)
                                  (with-exception-handler (lambda (e) (k jolt-nil))
                                    (lambda () (jolt-meta x)))))))
                         (unless (jolt-nil? m) (set! acc (cons (cons x m) acc)))))))
-    acc))
+    (cons acc types)))
 
+;; Runs on the restored graph, after the restore walk has been over the pairs
+;; together with the body (jolt-image-read), so each pair keys the object that
+;; stands in the restored graph — a pre-format-8 image's slotless legacy record
+;; rebuilt into the current kind, a rekey record rebuilt into its map — and its
+;; meta is the restored map. Nothing else holds these objects yet, which is
+;; what lets a collection's slot be written here.
 (define (image-reattach-meta! pairs)
-  (for-each (lambda (p) (meta-table-set! (car p) (cdr p))) pairs))
+  (for-each (lambda (p)
+              (cond ((coll-meta (car p)) (coll-meta-set! (car p) (cdr p)))
+                    ((jrec? (car p)) (jrec-meta-set! (car p) (cdr p)))
+                    (else (meta-table-set! (car p) (cdr p)))))
+            pairs))
 
 (define jolt-image-write!
   (case-lambda
@@ -1876,7 +2365,7 @@
     ;; cannot be written ahead of the body.
     (let ((body (call-with-bytevector-output-port
                   (lambda (p)
-                    (sa-fasl-write (vector v* (image-collect-meta v*)) p
+                    (sa-fasl-write (let ((mt (image-collect-meta v*))) (vector v* (car mt) (cdr mt))) p
                       (lambda (x)
                         (and (image-external? x)
                              (begin
@@ -1923,6 +2412,30 @@
                        (apply jolt-vector (map image-stub-info stubs)))
         jolt-nil)))
 
+;; Format 14 changes no framing: it is the format in which an ArrayDeque travels
+;; as its ring buffer #(elements head tail #f) rather than the list layout
+;; #(backing count head), and an ArrayList / LinkedList carries its modCount as a
+;; fourth slot. Both older layouts still read (java/array-deque.ss converts an
+;; old deque on first use; host-static-classes.ss reads a 3-slot list as count
+;; 0); a jolt that knows only 13 refuses a 14 rather than misread a deque. An
+;; old deque holding nil, which the list layout allowed and the ring cannot
+;; hold, is refused on read (image-read-refusal, from array-deque.ss).
+;;
+;; Format 13 names the defrecord and deftype types an image holds instances of.
+;; An instance travels with its descriptor, but whether its type was a record —
+;; what record?, map?, keys and printing ask — lives in tables defrecord and
+;; deftype fill when they run, and a process that restores the image without
+;; having loaded the code never ran them. A type this process does not know is
+;; registered here as what it was; one it does know is left alone.
+(define (image-register-types! types)
+  (for-each
+    (lambda (t)
+      (let ((tag (vector-ref t 0)) (record? (vector-ref t 1)))
+        (unless (hashtable-ref chez-deftype-tag-set tag #f)
+          (jolt-with-mutex rec-tbl-mu (hashtable-set! chez-deftype-tag-set tag #t))
+          (when (null? (jch-direct-supers tag)) (jch-set-supers! tag '("clojure.lang.IType")))
+          (when record? (register-record-tag! tag)))))
+    types))
 (define (jolt-image-read path)
   (unless (file-exists? path)
     (jolt-throw (jolt-ex-info (string-append "image: no such file: " path) empty-pmap)))
@@ -1933,14 +2446,17 @@
            (exts (list->vector (map image-decode-external descs)))
            (b (sa-fasl-read port 'load exts)))
       (close-port port)
-      (unless (and (vector? b) (fx=? (vector-length b) 2))
+      ;; #(value meta) to format 12, #(value meta types) from 13
+      (unless (and (vector? b) (or (fx=? (vector-length b) 2) (fx=? (vector-length b) 3)))
         (jolt-throw (jolt-ex-info (string-append "image: malformed body in " path) empty-pmap)))
-      (image-reattach-meta! (vector-ref b 1))
+      (when (fx=? (vector-length b) 3) (image-register-types! (vector-ref b 2)))
       ;; R3: rebuild what the write side substituted — fn source records become
-      ;; live closures, handler payloads go back through their restore fns.
-      ;; Runs after meta re-attachment so container rebuilds carry meta forward.
-      (let-values (((g stubs) (image-graph-process (vector-ref b 0) 'restore #f)))
-        g))))
+      ;; live closures, handler payloads go back through their restore fns. The
+      ;; meta sidecar rides through the same walk (one memo, so a pair's object
+      ;; is the one standing in the body) and is re-attached to what came out.
+      (let-values (((g stubs) (image-graph-process (vector (vector-ref b 0) (vector-ref b 1)) 'restore #f)))
+        (image-reattach-meta! (vector-ref g 1))
+        (vector-ref g 0)))))
 
 ;; --- whole-world image ----------------------------------------------------------
 ;; The Smalltalk/Common Lisp shape: don't ask which variable to save, save the
@@ -2022,14 +2538,61 @@
      (let ((strict? (and (not (jolt-nil? opts))
                          (eq? (jolt-get opts (jolt-keyword "unwritable") jolt-nil)
                               (jolt-keyword "fail")))))
-       (jolt-image-write! path (vector 'jolt-world (image-world-vars ns-list))
-                          (if strict?
-                              jolt-nil
-                              (jolt-hash-map (jolt-keyword "unwritable")
-                                             (jolt-keyword "stub"))))))))
+       (let* ((pairs (image-world-vars ns-list))
+              (rep (jolt-image-write! path (vector 'jolt-world pairs)
+                                      (if strict?
+                                          jolt-nil
+                                          (jolt-hash-map (jolt-keyword "unwritable")
+                                                         (jolt-keyword "stub"))))))
+         ;; each stub names the var it sits in, as jolt.image/stubs does
+         (if strict?
+             rep
+             (jolt-assoc rep (jolt-keyword "stubbed")
+                         (image-world-name-vars (jolt-get rep (jolt-keyword "stubbed") jolt-nil)
+                                                pairs))))))))
+
+;; The var a world path starts in. A world is (vector 'jolt-world pairs), pairs
+;; the ("ns/name" . root) list image-world-vars built, so every path into it
+;; opens "1", then one "cdr" per pair it passes over, then "car" into the pair
+;; the object sits under. That pair's name, or #f for a path of another shape.
+;; PAIRS is that list as a vector. An object two vars share is reached through
+;; the first of them, and this is the var its path runs through.
+(define (image-world-path-var pairs path)
+  (let ((n (string-length path)))
+    ;; the index past step S and its " -> " when S is the step at i, else #f
+    (define (past i s)
+      (let ((e (fx+ i (string-length s))))
+        (and (fx<=? (fx+ e 4) n)
+             (let same ((k 0))
+               (or (fx=? k (string-length s))
+                   (and (char=? (string-ref path (fx+ i k)) (string-ref s k))
+                        (same (fx+ k 1)))))
+             (char=? (string-ref path e) #\space)
+             (char=? (string-ref path (fx+ e 1)) #\-)
+             (char=? (string-ref path (fx+ e 2)) #\>)
+             (char=? (string-ref path (fx+ e 3)) #\space)
+             (fx+ e 4))))
+    (let ((i (past 0 "1")))
+      (and i
+           (let loop ((i i) (k 0))
+             (cond ((past i "cdr") => (lambda (j) (loop j (fx+ k 1))))
+                   ((and (past i "car") (fx<? k (vector-length pairs)))
+                    (car (vector-ref pairs k)))
+                   (else #f)))))))
+
+;; findings (a jolt vector of maps with :path) with :var added from each path
+(define (image-world-name-vars findings pairs)
+  (let ((pv (list->vector pairs)))
+    (let loop ((i (fx- (jolt-count findings) 1)) (acc '()))
+      (if (fx<? i 0)
+          (apply jolt-vector acc)
+          (let* ((m (jolt-nth findings i))
+                 (v (image-world-path-var pv (jolt-get m (jolt-keyword "path") jolt-nil))))
+            (loop (fx- i 1) (cons (if v (jolt-assoc m (jolt-keyword "var") v) m) acc)))))))
 
 (define (jolt-image-scan-world ns-list)
-  (jolt-image-scan (vector 'jolt-world (image-world-vars ns-list))))
+  (let ((pairs (image-world-vars ns-list)))
+    (image-world-name-vars (jolt-image-scan (vector 'jolt-world pairs)) pairs)))
 
 (define (jolt-image-restore-world! path)
   (hashtable-clear! image-restore-stub-tbl)
@@ -2039,7 +2602,7 @@
                     (string-append "image: " path
                                    " is a value image, not a world image — read it with read-image")
                     empty-pmap)))
-    (let ((n 0))
+    (let ((n 0) (pv (list->vector (vector-ref w 1))))
       (for-each
         (lambda (p)
           (let* ((k (car p))
@@ -2055,10 +2618,16 @@
               ;; the read transform; the root binds as-is. Unresolved stubs left
               ;; in the root are recorded with their owning var so
               ;; jolt.image/stubs can list them and resolve-stub! can reach them.
+              ;; The var is the one the stub's :path runs through, as
+              ;; dump-world! named it: a stub two vars share, or one this walk
+              ;; meets only in the second because the first holds it in a
+              ;; rebuilt closure, still names the first.
               (image-walk v (lambda (o pth)
                               (when (image-stub? o)
                                 (hashtable-set! image-restore-stub-tbl
-                                                (image-stub-id o) (cons o k)))))
+                                                (image-stub-id o)
+                                                (cons o (or (image-world-path-var pv (image-stub-path o))
+                                                            k))))))
               (var-root-set! cell v)
               (var-cell-defined?-set! cell #t)
               (set! n (fx+ n 1)))))

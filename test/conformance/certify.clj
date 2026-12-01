@@ -18,6 +18,10 @@
 ;;                     jolt auto-imports, a lib off the classpath) — informational
 ;;   :expected-error   the :expected SOURCE does not evaluate on the JVM (CORPUS BUG:
 ;;                     :expected is evaluated, so an unquoted seq asserts nothing)
+;;   :actual-error     the :actual SOURCE spells a special form as a clojure.core var
+;;                     (clojure.core/try), which the JVM cannot compile — the row
+;;                     reads as vocabulary the JVM lacks and would sit uncertified
+;;                     for good (CORPUS BUG)
 ;;   :read-error       :actual or :expected won't even read on the JVM reader
 ;;
 ;; Run from the repo root:
@@ -90,9 +94,11 @@
 ;; compile before any of it runs — a property of that wrapper, not of the case.
 ;; jolt unrolls a top-level do the same way. Reader conditionals are allowed (a few
 ;; corpus rows carry #?(:clj ...)); a read failure is tagged so the caller can tell
-;; it from an eval failure.
+;; it from an eval failure. The reader is a LineNumberingPushbackReader, as a
+;; REPL's and Compiler.load's are, so a case's list forms carry :line/:column
+;; exactly as they do in a file or at a REPL (a plain PushbackReader stamps none).
 (defn eval-program [src]
-  (let [r (java.io.PushbackReader. (java.io.StringReader. src))
+  (let [r (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. src))
         opts {:read-cond :allow :eof ::eof}]
     (loop [v nil]
       (let [form (try (read opts r)
@@ -207,6 +213,21 @@
     (if (= r ::timeout)
       (do (future-cancel f) [:timeout nil])
       r)))
+
+;; A special form spelled as a clojure.core var — (clojure.core/try …),
+;; (clojure.core/catch …) — is "No such var" on the JVM, which reads exactly like
+;; a jolt-only core fn and filed the row as uncertifiable: two .-field rows sat
+;; there, never judged, until a review noticed. jolt resolves the spelling, so
+;; nothing on its side objects; only this side can. The name, when the message
+;; is that and the name is one of the compiler's specials.
+(defn qualified-special-form [m]
+  (when-let [nm (second (re-find #"No such var: clojure\.core/([^\s,]+)" (or m "")))]
+    (when (special-symbol? (symbol nm)) nm)))
+(defn actual-error-detail [^Throwable t]
+  (some (fn [^Throwable c]
+          (when-let [nm (qualified-special-form (.getMessage c))]
+            (format "clojure.core/%s is a special form on the JVM, not a var — write %s" nm nm)))
+        (causes t)))
 
 ;; Did the JVM fail because it lacks the VOCABULARY rather than because it disagrees
 ;; about behavior? A jolt-only core fn, a class jolt auto-imports and the JVM does
@@ -327,10 +348,12 @@
       ;; actual threw on the JVM: either the JVM lacks the vocabulary (no opinion) or
       ;; it ran the row and rejected it while jolt answers a value (a divergence).
       (= (first a) :throw)
-      (if-let [why (uncertifiable-reason (second a))]
-        {:bucket :uncertifiable :reason why :detail (ex-summary (second a))}
-        {:bucket :jvm-raises
-         :detail (str "jolt-expected=" (pr-str expected) " JVM raised " (ex-summary (second a)))})
+      (if-let [d (actual-error-detail (second a))]
+        {:bucket :actual-error :detail d}
+        (if-let [why (uncertifiable-reason (second a))]
+          {:bucket :uncertifiable :reason why :detail (ex-summary (second a))}
+          {:bucket :jvm-raises
+           :detail (str "jolt-expected=" (pr-str expected) " JVM raised " (ex-summary (second a)))}))
 
       :else
       (let [e (eval-safe expected)]
@@ -394,6 +417,8 @@
       :read-error [:reader/jolt]
       :timeout [:perf/unbounded]
       :uncertifiable [(uncertifiable-feature actual)]
+      ;; a corpus bug fails the gate; it is a feature of no runtime
+      (:expected-error :actual-error) []
       [:host/jvm-interop])))
 
 ;; The classifier IS the gate's judgment, so it carries a fixture: one row per
@@ -410,6 +435,7 @@
    {:bucket :uncertifiable    :expected "2"       :actual "(try 1 (catch :default e 2))"}
    {:bucket :uncertifiable    :expected "1"       :actual "(do (require '[no.such.lib]) 1)"}
    {:bucket :expected-error   :expected "(1 2)"   :actual "(list 1 2)"}
+   {:bucket :actual-error     :expected "2"       :actual "(clojure.core/try (/ 1 0) (catch ArithmeticException e 2))"}
    {:bucket :read-error       :expected "1"       :actual "(1 ]"}
    {:bucket :timeout          :expected "nil"     :actual "(Thread/sleep 60000)"}])
 
@@ -434,37 +460,73 @@
     (format "  self-test FAIL: args %s — expected corpus %s, got %s"
             (pr-str args) (pr-str want) (pr-str got))))
 
+(declare oracle-jdk-mismatch)
+;; [oracle-feature pinned refuses?]: the pin is exact, in both directions.
+(def oracle-jdk-test-cases
+  [[21 21 false]
+   [26 21 true]
+   [20 21 true]
+   [21 nil true]])
+
+(defn oracle-jdk-self-test []
+  (for [[feature pinned want] oracle-jdk-test-cases
+        :let [got (boolean (oracle-jdk-mismatch feature pinned))]
+        :when (not= got want)]
+    (format "  self-test FAIL: oracle JDK %s vs pinned %s — expected refuse? %s, got %s"
+            feature (pr-str pinned) want got)))
+
 (defn self-test []
   (let [got (mapv (fn [row] (assoc row :got (:bucket (classify row)))) self-test-rows)
         bad (remove #(= (:bucket %) (:got %)) got)
-        arg-bad (arg-self-test)]
+        arg-bad (arg-self-test)
+        jdk-bad (oracle-jdk-self-test)]
     (doseq [{:keys [bucket got actual]} bad]
       (println (format "  self-test FAIL: %s — expected bucket %s, got %s" actual bucket got)))
     (doseq [m arg-bad] (println m))
-    (println (format "certify self-test: %d/%d bucket fixtures pass, %d/%d arg-parse cases pass"
+    (doseq [m jdk-bad] (println m))
+    (println (format "certify self-test: %d/%d bucket fixtures pass, %d/%d arg-parse cases pass, %d/%d oracle-JDK cases pass"
                      (- (count got) (count bad)) (count got)
-                     (- (count arg-test-cases) (count arg-bad)) (count arg-test-cases)))
-    (System/exit (if (or (seq bad) (seq arg-bad)) 1 0))))
+                     (- (count arg-test-cases) (count arg-bad)) (count arg-test-cases)
+                     (- (count oracle-jdk-test-cases) (count jdk-bad)) (count oracle-jdk-test-cases)))
+    (System/exit (if (or (seq bad) (seq arg-bad) (seq jdk-bad)) 1 0))))
 
-;; The corpus is measured on this JDK or newer: java.util.SequencedCollection and
-;; its List/Deque methods (JDK 21) have rows. An older oracle would report them
-;; as NEW divergences, which is not a fact about jolt — refuse to judge instead.
-;; CI points JAVA_CMD at the JDK it installs for this: the `clojure` launcher
-;; runs JAVA_CMD first, then the java on PATH, and JAVA_HOME only when there is
-;; none — not the newest JDK on the machine.
-(def oracle-jdk-floor 21)
+;; The corpus is measured on ONE JDK, recorded in the profile as :oracle-jdk
+;; (the feature version; --profile writes the JDK it ran on). A measured value
+;; is only true for the JDK that measured it, in both directions: an older
+;; oracle lacks java.util.SequencedCollection (JDK 21) and reports its rows as
+;; NEW divergences; a newer one changed java.util.zip's exceptions (JDK 26 raises
+;; IllegalStateException where 21 raises NullPointerException on a closed
+;; Inflater, and reworded the CEN messages) and reports those. Neither is a fact
+;; about jolt — refuse to judge instead. The `clojure` launcher runs JAVA_CMD
+;; first, then the java on PATH, and JAVA_HOME only when there is none — so it
+;; is whatever happens to be first, not the pinned one: make certify sets
+;; JAVA_CMD to the pinned JDK when it can find one, and CI points it at the JDK
+;; it installs.
+(def profile
+  (edn/read-string (slurp "test/conformance/profile.edn")))
 
-(def oracle-clojure-version
-  (:clojure-version
-   (edn/read-string (slurp "test/conformance/profile.edn"))))
+(def oracle-clojure-version (:clojure-version profile))
+
+(def oracle-jdk (:oracle-jdk profile))
+
+;; The refusal text for an oracle on JDK `feature` when the corpus pins
+;; `pinned`, or nil when they agree. Pure, so the self-test can cover it
+;; without a second JDK on the machine.
+(defn oracle-jdk-mismatch [feature pinned]
+  (cond
+    (nil? pinned)
+    "certify: test/conformance/profile.edn has no :oracle-jdk — regenerate it with --profile on the JDK the corpus is measured on."
+    (not= feature pinned)
+    (str (format "certify: the oracle is JDK %s (%s), but the corpus is measured on JDK %d.\n"
+                 (System/getProperty "java.runtime.version") (System/getProperty "java.home") pinned)
+         (format "        java.* behaviour differs across JDKs, so this oracle would report JDK %d's changes as jolt divergences.\n" feature)
+         (format "        Point JAVA_CMD at a JDK %d java (the clojure launcher's first choice) — make certify does this when it finds one —\n" pinned)
+         "        or re-measure: regen-corpus.clj, then certify.clj --profile, both on the new JDK.")))
 
 (defn check-oracle-jdk! []
-  (let [feature (.feature (Runtime/version))]
-    (when (< feature oracle-jdk-floor)
-      (println (format "certify: the oracle is JDK %s (%s), but the corpus is measured on JDK %d or newer."
-                       (System/getProperty "java.runtime.version") (System/getProperty "java.home") oracle-jdk-floor))
-      (println "        Set JAVA_CMD to a newer JDK's java (the clojure launcher's first choice), or put one first on PATH.")
-      (System/exit 2))))
+  (when-let [msg (oracle-jdk-mismatch (.feature (Runtime/version)) oracle-jdk)]
+    (println msg)
+    (System/exit 2)))
 
 (defn check-oracle-clojure! []
   (when-not (= oracle-clojure-version (clojure-version))
@@ -487,8 +549,8 @@
         by (group-by :bucket results)
         n (count results)
         cnt #(count (get by % []))]
-    (println (format "Certifying %d corpus rows against JVM Clojure %s on JDK %s\n" n (clojure-version)
-                     (System/getProperty "java.runtime.version")))
+    (println (format "Certifying %d corpus rows against JVM Clojure %s on JDK %s (profile pins %d)\n" n (clojure-version)
+                     (System/getProperty "java.runtime.version") oracle-jdk))
     (println (format "  certified        %5d  (jolt expected == JVM)" (cnt :certified)))
     (println (format "  certified-throws %5d  (:throws, JVM also throws)" (cnt :certified-throws)))
     (println (format "  uncertifiable    %5d  (JVM lacks the vocabulary — jolt-only fn/class/lib)" (cnt :uncertifiable)))
@@ -498,6 +560,7 @@
     (println (format "  jvm-raises       %5d  <-- jolt answers a value, the JVM raises" (cnt :jvm-raises)))
     (println (format "  DIVERGENT        %5d  <-- corpus :expected disagrees with JVM" (cnt :divergent)))
     (println (format "  expected-error   %5d  <-- :expected source does not evaluate (CORPUS BUG)" (cnt :expected-error)))
+    (println (format "  actual-error     %5d  <-- :actual spells a special form as clojure.core/x (CORPUS BUG)" (cnt :actual-error)))
     (let [certifiable (+ (cnt :certified) (cnt :certified-throws) (cnt :divergent)
                          (cnt :throws-mismatch) (cnt :jvm-raises))]
       (println (format "\n  certifiable rows: %d  (certified %d / divergent %d / throws-mismatch %d / jvm-raises %d)"
@@ -517,6 +580,13 @@
       (doseq [{:keys [row detail]} (get by :expected-error)]
         (println (format "  [%s] %s\n      expected: %s\n      %s"
                          (:suite row) (:label row) (:expected row) detail))))
+    ;; …and an :actual the JVM cannot compile for a reason that is not vocabulary
+    ;; is the same kind of bug from the other side: the oracle never judges it.
+    (when (pos? (cnt :actual-error))
+      (println "\n=== :actual spells a special form as a clojure.core var — gate FAILS ===")
+      (doseq [{:keys [row detail]} (get by :actual-error)]
+        (println (format "  [%s] %s\n      actual: %s\n      %s"
+                         (:suite row) (:label row) (:actual row) detail))))
 
     ;; A row that timed out asserted NOTHING on this run, and the budget is
     ;; wall-clock on a shared JVM: future-cancel is best-effort, so an earlier
@@ -532,94 +602,98 @@
         (println (format "  [%s] %s\n      actual: %s" (:suite row) (:label row) (:actual row)))))
 
     ;; Partition the rows the JVM has an opinion on into known (allowlisted) vs NEW.
-    (let [flagged (concat (get by :divergent []) (get by :throws-mismatch []) (get by :jvm-raises []))
-          key-of (fn [{:keys [row]}] [(:suite row) (:label row)])
-          new? (fn [r] (let [k (key-of r)] (and (not (known k)) (not (flaky k)))))
-          news (filter new? flagged)
-          flagged-keys (set (map key-of flagged))
-          ;; Rows the oracle had no opinion on: it never ran them to a value, so
-          ;; they are evidence of nothing in either direction.
-          silent-keys (set (map key-of (concat (get by :timeout []) (get by :read-error [])
-                                               (get by :uncertifiable []))))
-          stale (clojure.set/difference known flagged-keys silent-keys)]
-      (println (format "\n  allowlist: %d entries (%d flaky); %d of %d divergences known, %d NEW, %d stale"
-                       (+ (count known) (count flaky)) (count flaky)
-                       (- (count flagged) (count news)) (count flagged) (count news) (count stale)))
-      (when (seq news)
-        (println "\n=== NEW divergences (not in allowlist) — gate FAILS ===")
-        (doseq [{:keys [row detail]} news]
-          (println (format "  [%s] %s\n      actual: %s\n      %s"
-                           (:suite row) (:label row) (:actual row) detail))))
-      (when (seq stale)
-        (println "\n=== STALE allowlist entries (no longer diverging — remove them) ===")
-        (doseq [[s l] (sort stale)] (println (format "  [%s] %s" s l))))
-      (def new-divergences news)
-      (def stale-entries stale))
+    (let [[new-divergences stale-entries]
+          (let [flagged (concat (get by :divergent []) (get by :throws-mismatch []) (get by :jvm-raises []))
+                key-of (fn [{:keys [row]}] [(:suite row) (:label row)])
+                new? (fn [r] (let [k (key-of r)] (and (not (known k)) (not (flaky k)))))
+                news (filter new? flagged)
+                flagged-keys (set (map key-of flagged))
+                ;; Rows the oracle had no opinion on: it never ran them to a value, so
+                ;; they are evidence of nothing in either direction.
+                silent-keys (set (map key-of (concat (get by :timeout []) (get by :read-error [])
+                                                     (get by :uncertifiable []))))
+                stale (clojure.set/difference known flagged-keys silent-keys)]
+            (println (format "\n  allowlist: %d entries (%d flaky); %d of %d divergences known, %d NEW, %d stale"
+                             (+ (count known) (count flaky)) (count flaky)
+                             (- (count flagged) (count news)) (count flagged) (count news) (count stale)))
+            (when (seq news)
+              (println "\n=== NEW divergences (not in allowlist) — gate FAILS ===")
+              (doseq [{:keys [row detail]} news]
+                (println (format "  [%s] %s\n      actual: %s\n      %s"
+                                 (:suite row) (:label row) (:actual row) detail))))
+            (when (seq stale)
+              (println "\n=== STALE allowlist entries (no longer diverging — remove them) ===")
+              (doseq [[s l] (sort stale)] (println (format "  [%s] %s" s l))))
+            [news stale])]
 
-    ;; Conformance profile: every NON-portable case keyed by [suite label] -> its
-    ;; feature(s) + bucket. Certified (portable) cases are omitted — they are the
-    ;; baseline every runtime must pass. A runtime computes its conformance LEVEL by
-    ;; subtracting the features it doesn't implement. Written when --profile is given.
-    (when profile-out
-      (let [entries (->> results
-                         (remove #(and (#{:certified :certified-throws} (:bucket %))
-                                       (empty? (:supplied %))))
-                         (map (fn [{:keys [bucket row supplied]}]
-                                (let [{:keys [suite label actual]} row]
-                                  {:suite suite :label label :bucket bucket
-                                   :features (row-features bucket suite label actual supplied)})))
-                         (sort-by (juxt :suite :label)) vec)
-            feat-counts (->> entries (mapcat :features) frequencies (into (sorted-map)))]
-        (spit profile-out
-              (with-out-str
-                (pp/pprint
-                  {:doc (str "Conformance profile for test/chez/corpus.edn, generated by certify.clj. "
-                             "Each entry is a NON-portable case (keyed by [suite label]) and the host "
-                             "feature(s) it requires. Cases NOT listed are portable — they pass on any "
-                             "faithful Clojure. A runtime's conformance LEVEL = portable + the feature "
-                             "families it implements. See SPEC.md.")
-                   :clojure-version (clojure-version)
-                   ;; certified rows MINUS the ones that only certified because the
-                   ;; oracle supplied a name — those are listed as non-portable.
-                   :portable-count (count (filter #(and (#{:certified :certified-throws} (:bucket %))
-                                                        (empty? (:supplied %)))
-                                                  results))
-                   :non-portable-count (count entries)
-                   :feature-counts feat-counts
-                   :entries entries})))
-        (println (format "\nwrote conformance profile (%d non-portable cases) to %s" (count entries) profile-out))))
+      ;; Conformance profile: every NON-portable case keyed by [suite label] -> its
+      ;; feature(s) + bucket. Certified (portable) cases are omitted — they are the
+      ;; baseline every runtime must pass. A runtime computes its conformance LEVEL by
+      ;; subtracting the features it doesn't implement. Written when --profile is given.
+      (when profile-out
+        (let [entries (->> results
+                           (remove #(and (#{:certified :certified-throws} (:bucket %))
+                                         (empty? (:supplied %))))
+                           (map (fn [{:keys [bucket row supplied]}]
+                                  (let [{:keys [suite label actual]} row]
+                                    {:suite suite :label label :bucket bucket
+                                     :features (row-features bucket suite label actual supplied)})))
+                           (sort-by (juxt :suite :label)) vec)
+              feat-counts (->> entries (mapcat :features) frequencies (into (sorted-map)))]
+          (spit profile-out
+                (with-out-str
+                  (pp/pprint
+                    {:doc (str "Conformance profile for test/chez/corpus.edn, generated by certify.clj. "
+                               "Each entry is a NON-portable case (keyed by [suite label]) and the host "
+                               "feature(s) it requires. Cases NOT listed are portable — they pass on any "
+                               "faithful Clojure. A runtime's conformance LEVEL = portable + the feature "
+                               "families it implements. See SPEC.md.")
+                     :clojure-version (clojure-version)
+                     ;; the JDK this run measured on; check-oracle-jdk! refuses any other
+                     :oracle-jdk (.feature (Runtime/version))
+                     ;; certified rows MINUS the ones that only certified because the
+                     ;; oracle supplied a name — those are listed as non-portable.
+                     :portable-count (count (filter #(and (#{:certified :certified-throws} (:bucket %))
+                                                          (empty? (:supplied %)))
+                                                    results))
+                     :non-portable-count (count entries)
+                     :feature-counts feat-counts
+                     :entries entries})))
+          (println (format "\nwrote conformance profile (%d non-portable cases) to %s" (count entries) profile-out))))
 
-    ;; Full per-row divergence detail goes to the --edn report (for triage); the
-    ;; console stays quiet about KNOWN divergences (the NEW/STALE sections above are
-    ;; what matters for the gate).
-    (when edn-out
-      (spit edn-out (with-out-str
-                      (pp/pprint {:corpus corpus-path
-                                  :clojure-version (clojure-version)
-                                  :counts (into {} (map (fn [[k v]] [k (count v)]) by))
-                                  :divergent (mapv (fn [r] (assoc (:row r) :detail (:detail r))) (get by :divergent))
-                                  :throws-mismatch (mapv (fn [r] (assoc (:row r) :detail (:detail r))) (get by :throws-mismatch))
-                                  :jvm-raises (mapv (fn [r] (assoc (:row r) :detail (:detail r))) (get by :jvm-raises))
-                                  :uncertifiable (mapv (fn [r] (assoc (:row r) :reason (:reason r) :detail (:detail r)))
-                                                       (get by :uncertifiable))})))
-      (println (format "\nwrote machine-readable report to %s" edn-out)))
+      ;; Full per-row divergence detail goes to the --edn report (for triage); the
+      ;; console stays quiet about KNOWN divergences (the NEW/STALE sections above are
+      ;; what matters for the gate).
+      (when edn-out
+        (spit edn-out (with-out-str
+                        (pp/pprint {:corpus corpus-path
+                                    :clojure-version (clojure-version)
+                                    :counts (into {} (map (fn [[k v]] [k (count v)]) by))
+                                    :divergent (mapv (fn [r] (assoc (:row r) :detail (:detail r))) (get by :divergent))
+                                    :throws-mismatch (mapv (fn [r] (assoc (:row r) :detail (:detail r))) (get by :throws-mismatch))
+                                    :jvm-raises (mapv (fn [r] (assoc (:row r) :detail (:detail r))) (get by :jvm-raises))
+                                    :uncertifiable (mapv (fn [r] (assoc (:row r) :reason (:reason r) :detail (:detail r)))
+                                                         (get by :uncertifiable))})))
+        (println (format "\nwrote machine-readable report to %s" edn-out)))
 
-    ;; Gate: fail on a NEW (unlisted) divergence, a stale allowlist entry, or an
-    ;; :expected that doesn't evaluate. Every current divergence is either
-    ;; intentional (classified in the allowlist) or a tracked bug — so a clean run
-    ;; means the corpus matches reference Clojure everywhere it claims to, modulo the
-    ;; documented jolt-specific deltas.
-    ;; The :documented list is gated too: its entries are prose about divergences
-    ;; that are not corpus rows, so nothing above would notice one going stale.
-    (println (format "\ndocumented-divergence gate (JVM half): %d machine-checked, %d prose"
-                     (count (filter #(map? (:check %)) documented-entries))
-                     (count (filter #(= :prose (:check %)) documented-entries))))
-    (when (seq documented-problems)
-      (println (format "\n%d DOCUMENTED-DIVERGENCE FAILURE(S):" (count documented-problems)))
-      (doseq [m documented-problems] (println m)))
+      ;; Gate: fail on a NEW (unlisted) divergence, a stale allowlist entry, an
+      ;; :expected that doesn't evaluate, or an :actual the JVM cannot compile.
+      ;; Every current divergence is either intentional (classified in the
+      ;; allowlist) or a tracked bug — so a clean run means the corpus matches
+      ;; reference Clojure everywhere it claims to, modulo the
+      ;; documented jolt-specific deltas.
+      ;; The :documented list is gated too: its entries are prose about divergences
+      ;; that are not corpus rows, so nothing above would notice one going stale.
+      (println (format "\ndocumented-divergence gate (JVM half): %d machine-checked, %d prose"
+                       (count (filter #(map? (:check %)) documented-entries))
+                       (count (filter #(= :prose (:check %)) documented-entries))))
+      (when (seq documented-problems)
+        (println (format "\n%d DOCUMENTED-DIVERGENCE FAILURE(S):" (count documented-problems)))
+        (doseq [m documented-problems] (println m)))
 
-    (System/exit (if (or (seq new-divergences) (seq stale-entries)
-                         (seq documented-problems) (pos? (cnt :expected-error)))
-                   1 0))))
+      (System/exit (if (or (seq new-divergences) (seq stale-entries)
+                           (seq documented-problems) (pos? (cnt :expected-error))
+                           (pos? (cnt :actual-error)))
+                     1 0)))))
 
 (apply -main *command-line-args*)

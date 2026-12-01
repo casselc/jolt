@@ -177,18 +177,27 @@
 ;; A NAMED fn whose body ends in a native-op tail call: exactly one jolt-site!
 ;; store, carrying the static ('fn . line) pair (sited-tail-call), and the def
 ;; wrapper registers the site's static callee for the reporter's staleness
-;; validator (jolt-register-callsite!). A dynamic-callee site (mdemo's f above)
-;; registers nothing.
+;; validator (jolt-register-callsite!). A dynamic-callee NON-tail site registers
+;; nothing; a dynamic TAIL site registers "?" so a live stack read can tell its
+;; pair went somewhere and returned (source-registry jolt-site-exited?).
+(define dyn-src "(def ddemo (fn ddemo [f x]\n  (let [a (f x)]\n    (f a))))")
+(let ((e (emit-num dyn-src)))
+  (gate-check "(10b) dynamic tail site registers ?"
+              (gate-sub? e "(jolt-register-callsite! \"ddemo\" 3 \"?\" #t)") #t)
+  (gate-check "(10b) dynamic non-tail site registers nothing"
+              (gate-sub? e "(jolt-register-callsite! \"ddemo\" 2 ") #f))
 (define sited-src "(def sdemo (fn sdemo [x]\n  (+ x 1)))")
 (let ((e (emit-num sited-src)))
-  (gate-check "(10b) native tail site stores the pair" (gate-sub? e "(jolt-site! '(") #t)
+  ;; boxed: a box in the slot is the innermost erased frame (rt.ss jolt-site!)
+  (gate-check "(10b) native tail site stores the boxed pair" (gate-sub? e "(jolt-site! '#&(") #t)
   (gate-check "(10b) exactly one site store" (= (count-sub? e "(jolt-site! ") 1) #t)
   ;; this harness emits with source registration OFF, so the callee registers
   ;; under its bare munged name (the direct-link-build form); with it on (dev,
   ;; open-world build) the same site registers "clojure.core/+". The trailing
   ;; #t is the tail? flag (R4) — chain reconstruction follows tail edges only.
+  ;; + is $R+: munge-name renames it, as the back end emits + bare.
   (gate-check "(10b) callsite registered with its static callee"
-              (gate-sub? e "(jolt-register-callsite! \"sdemo\" 2 \"+\" #t)") #t))
+              (gate-sub? e "(jolt-register-callsite! \"sdemo\" 2 \"$R+\" #t)") #t))
 (set-trace-frames! #f)
 (let ((e (emit-num sited-src)))
   (gate-check "(10b) tracing off: no site store" (gate-sub? e "(jolt-site! ") #f)
@@ -256,7 +265,7 @@
   (gate-check "(12) offset at the line-3 call" (jolt-marker-line-at-offset e (+ i3 8)) 3)
   (gate-check "(12) offset past the last call" (jolt-marker-line-at-offset e (+ i3 30)) 3)
   ;; the file wrapper reads the same generated text from disk
-  (let ((p (format "/tmp/jolt-marker-r1-~a.scm" (random 1000000))))
+  (let ((p (format "~a/jolt-marker-r1-~a.scm" (host-temp-dir) (random 1000000))))
     (call-with-output-file p (lambda (out) (display e out)))
     (gate-check "(12) file wrapper resolves the same line"
                 (jolt-marker-line-in-file p (+ i3 3)) 3)
@@ -287,5 +296,90 @@
        (istr (find-sub e "\"#|L\"")))
   (gate-check "(12b) unclosed '#|L' in a string is inert" (jolt-marker-line-at-offset e (+ istr 2)) 3)
   (gate-check "(12b) unclosed '#|L': offset past the form" (jolt-marker-line-at-offset e (+ istr 20)) 3))
+
+;; --- (13) a non-tail call puts the site slot back when it returns ----------------
+;; The emitter spells the restore with the slot's NUMBER (backend_scheme
+;; site-restore, so a cached fasl needs nothing of the runtime to expand). That
+;; literal must be rt.ss's jolt-vreg-site: if the slot moves, these fail rather
+;; than the restore silently clobbering another vreg.
+(define site-rd (string-append "(virtual-register " (number->string jolt-vreg-site) ")"))
+(define site-wr (string-append "(set-virtual-register! " (number->string jolt-vreg-site) " "))
+(let ((e (emit-num "(def _ (fn rt13a [g x] (+ 1 (g x))))")))
+  (gate-check "(13) a fn with a non-tail call to a jolt fn reads jolt-vreg-site" (gate-sub? e site-rd) #t)
+  (gate-check "(13) ...and writes it back" (gate-sub? e site-wr) #t))
+(let ((e (emit-num "(def _ (fn rt13b [x y] (+ 1 (* x y))))")))
+  (gate-check "(13) a numeric op takes no restore" (gate-sub? e "virtual-register") #f))
+;; fib's shape: every tail site stores the fn's own pair, so its self-calls skip
+;; the restore and no placeholder survives
+(let ((e (emit-num "(def _ (fn fib13 [n] (if (< n 2) n (+ (fib13 (- n 1)) (fib13 (- n 2))))))")))
+  (gate-check "(13) safe self-calls take no restore" (gate-sub? e "virtual-register") #f)
+  (gate-check "(13) ...and leave no placeholder" (gate-sub? e "_srself$") #f))
+;; a tail call that can run a jolt fn makes the self-calls restore
+(let ((e (emit-num "(def _ (fn fibu13 [g n] (if (< n 2) (g n) (+ (fibu13 g (- n 1)) 1))))")))
+  (gate-check "(13) unsafe self-calls restore" (gate-sub? e site-wr) #t)
+  (gate-check "(13) ...reading the slot at entry" (gate-sub? e site-rd) #t)
+  (gate-check "(13) ...and leave no placeholder" (gate-sub? e "_srself$") #f))
+(set-trace-frames! #f)
+(let ((e (emit-num "(def _ (fn rt13c [g x] (+ 1 (g x))))")))
+  (gate-check "(13) tracing off: no restore" (gate-sub? e "virtual-register") #f))
+(set-trace-frames! #t)
+
+;; --- (14) the slot is read once per fn clause, and a site is one store --------
+;; #1645: the restore used to save and restore two slots at every non-tail site
+;; (through a helper per clause that cp0 inlined back at each one), and with
+;; ~20k sites in honeysql's suite Chez compiled traced code 40% slower than
+;; untraced, most of it there. A clause now reads the slot once at entry and
+;; unboxes it (lambda.clj site-entry), and each site stores that value back when
+;; it returns. Slot 12, which held the outer pair, is no longer touched.
+(define (count-sub s sub)
+  (let ((m (string-length sub)))
+    (let loop ((i 0) (n 0))
+      (let ((j (find-sub (substring s i (string-length s)) sub)))
+        (if j (loop (+ i j m) (+ n 1)) n)))))
+(define site-store "(set-virtual-register! 2 _sw$)")
+;; four non-tail sites (g m) (h xs) (g a) (h a); (h b) and (g …) are tail calls
+(define rt14-src "(def _ (fn rt14 [g h m xs] (let [a (g m) b (h xs)] (if (g a) (h b) (g (h a))))))")
+(let ((e (emit-num rt14-src)))
+  (gate-check "(14) the slot is read once in the fn" (count-sub e site-rd) 1)
+  (gate-check "(14) each non-tail site stores the entry value" (count-sub e site-store) 4)
+  (gate-check "(14) no site touches the old outer slot" (gate-sub? e "virtual-register 12") #f)
+  (gate-check "(14) no per-site thunk" (gate-sub? e "(lambda ()") #f))
+;; a nested fn reads its own: it is entered on its own, maybe much later
+(let ((e (emit-num "(def _ (fn rt14b [g xs] (g (map (fn [x] (+ 1 (g x))) xs))))")))
+  (gate-check "(14) a nested fn reads the slot itself" (count-sub e site-rd) 2))
+;; each arity is its own clause, and reads the slot only if it has a site
+(let ((e (emit-num "(def _ (fn rt14c ([g] (+ 1 (g 1))) ([g x] (+ 1 (g x) (g x))) ([g x y] x)))")))
+  (gate-check "(14) one read per clause with a site" (count-sub e site-rd) 2)
+  (gate-check "(14) ...and one store per site" (count-sub e site-store) 3))
+;; outside any fn the slot is 0 when the form starts, so a site stores 0.
+;; str at two arguments: at one it is open-coded on Chez (rt.ss jolt-str1/i)
+(let ((e (emit-num "(def x14 (str (identity 1) \"\"))")))
+  (gate-check "(14) a top-level site stores 0" (gate-sub? e "(set-virtual-register! 2 0)") #t)
+  (gate-check "(14) ...and reads nothing" (gate-sub? e site-rd) #f))
+;; a catch puts back the clause's entry value, with nothing read when the try begins
+(let ((e (emit-num "(def _ (fn rt14t [g x] (try (g x) (catch Exception e (g e)))))")))
+  (gate-check "(14) a catch stores the entry value" (gate-sub? e site-store) #t)
+  (gate-check "(14) ...and the fn reads the slot once" (count-sub e site-rd) 1))
+;; what Chez compiles: the entry read, a store per site, nothing per site to inline
+(let* ((e (emit-num rt14-src))
+       (opt (format "~s" (expand/optimize (read (open-input-string e))))))
+  (gate-check "(14) cp0 leaves no thunk" (gate-sub? opt "(lambda ()") #f)
+  (gate-check "(14) ...one store per site plus the entry's unbox"
+              (count-sub opt "set-virtual-register!) 2") 5))
+;; and it runs
+(ev "(defn rt14d [g h m xs] (let [a (g m) b (h xs)] (if (g a) (h b) (g (h a)))))")
+(gate-check "(14) a fn with sites runs" (ev "(rt14d identity identity 3 7)") 7)
+
+;; --- (15) the slot's two roles, as a throw reads them -----------------------------
+;; A box is the innermost erased frame; a bare pair is the nearest erased caller
+;; further out, which the snapshot wraps; anything else is no site.
+(set-virtual-register! jolt-vreg-site (box '("ns/f" . 3)))
+(gate-check "(15) a boxed pair snapshots as the innermost pair" (jolt-site-snapshot) '("ns/f" . 3))
+(set-virtual-register! jolt-vreg-site '("ns/f" . 3))
+(gate-check "(15) a bare pair snapshots as the outer site"
+            (let ((s (jolt-site-snapshot))) (and (outer-site? s) (outer-site-pair s))) '("ns/f" . 3))
+(set-virtual-register! jolt-vreg-site 0)
+(gate-check "(15) 0 snapshots as no site" (jolt-site-snapshot) #f)
+(jolt-site-reset!)
 
 (gate-summary "trace-emit")

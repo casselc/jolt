@@ -53,6 +53,11 @@
 #     holding the stale txn record, so a job calling ref-set outside a txn
 #     silently wrote into the dead log (never committed) instead of throwing
 #     IllegalStateException like the JVM.
+#   - current-output-port / current-error-port: the lazy-bridge.ss fork resets
+#     both to the console ports, the same explicit-clear shape as *txn*. A
+#     thread forked inside a with-out-str would otherwise keep the capture's
+#     port for good; a capture reaches another thread only through the *out*
+#     binding conveyed to it.
 # A parameter used with the OPPOSITE assumption (fresh default per thread,
 # worked around the inheritance — thread-interrupt-cell in
 # host-static-methods.ss, random-seeded? in rt.ss, *agent-nested* in
@@ -72,13 +77,25 @@
 # per-instance thread parameter and so joins the load-bearing list above — an
 # adapter whose threads do not inherit must arrange it explicitly there too.
 #
+# SA-THREAD-ID-OF answers a thread OBJECT's numeric id (the value get-thread-id
+# returns inside it) from OUTSIDE it, or #f once the thread has exited. The
+# fork-thread wrapper (lazy-bridge.ss) records the child under it in the
+# forking thread, before the child has run a single safe point: a record the
+# child makes of itself can come too late (a child started while a collection
+# is pending traps at its entry and waits there first), and the stall report
+# (rt.ss jolt-report-gc-stall) tells a thread jolt started from one it did
+# not by this record. A target that cannot read a thread's id from its object
+# answers #f and records nothing; every thread then reads as not started by
+# jolt, which is why the Gambit host, answering #f, installs no stall watch.
+#
 # MUTEXES ARE NON-RECURSIVE (PSL R4, pinned): same-thread re-acquire blocks,
 # per SRFI-18 mutex-acquire!. No host site re-acquires: re-entrant entry is
 # handled structurally — nested dosync joins the outer transaction through
-# the *txn* thread parameter (jolt-sync, refs.ss:159-161) and atom/ref/user
-# callbacks are never invoked under a held lock (atoms.ss swap! runs f and
-# watches outside the CAS lock; refs.ss fires watches after commit, outside
-# stm-lock). A target whose mutexes are recursive must still satisfy every
+# the *txn* thread parameter (jolt-sync, refs.ss) and atom/ref/user
+# callbacks are never invoked under a held mutex (atoms.ss swap! runs f and
+# watches outside the CAS lock; refs.ss runs a transaction's body, commute fns
+# and validators with no lock held and fires watches after commit). A target
+# whose mutexes are recursive must still satisfy every
 # contract name with the non-recursive discipline, since host code relies on
 # re-entrance NOT being recursion.
 fork-thread
@@ -92,6 +109,7 @@ condition-signal
 condition-broadcast
 make-thread-parameter
 get-thread-id
+sa-thread-id-of
 # Fences. seq.ss publishes a forced tail behind memory-order-release so the
 # seq's own fields are visible before the word that points to it on a weakly
 # ordered machine; a target whose threads share no memory (green threads on
@@ -123,20 +141,42 @@ system
 # the combined environment for them. Permitted degradation, per entry point:
 # sa-gc-collect may no-op (the JVM gc it maps is only a hint); sa-run-process
 # must raise 'unsupported on targets without subprocess support (no caller
-# tolerates a fake); sa-real-time-ms may use any monotonic ms clock but never
+# tolerates a fake); sa-environment-pairs answers the whole environment as the
+# R7RS get-environment-variables alist and never by running a program (it is
+# what (System/getenv) and a ProcessBuilder child's inherited environment are
+# built from); sa-os-release answers the OS's own version string or #f, and #f
+# leaves os.version out of the system properties; sa-real-time-ms may use any monotonic ms clock but never
 # a constant (callers stamp temp files with it); sa-total-memory-bytes may
 # approximate — callers only display it or subtract sa-bytes-allocated from
 # it; sa-max-memory-bytes is the heap's high-water mark since the last
 # sa-reset-max-memory-bytes! and may answer the current total (a target that
 # keeps no peak answers "now"), in which case sa-reset-max-memory-bytes! may
-# no-op; sa-gc-trip-bytes may answer 0 where no trip threshold exists (the
+# no-op; sa-gc-reserve-ratio! may be ignored by a target that sizes its own
+# reserve, and sa-gc-tight! by one without an in-place collection mode;
+# sa-make-large-bytevector may answer an ordinary bytevector where the
+# collector cannot be asked not to move one, and sa-pin-for-owner! and
+# sa-unpin-for-owner! may BOTH no-op for the same reason; sa-gc-trip-bytes may answer 0 where no trip threshold exists (the
 # apply-scaling gate floors a footprint reading at it, and 0 is no floor);
-# sa-gc-install-ceiling! may answer
+# sa-gc-install-after-collect! may answer
 # #f without installing anything, which leaves the heap unbounded as it was
-# before 0.8.5 — a target with no collection hook cannot enforce a ceiling,
+# before 0.8.5 and the nursery fixed — a target with no collection hook cannot enforce a ceiling,
 # and the caller then reports maxMemory as unbounded rather than promising a
-# bound it does not have.
+# bound it does not have. sa-gc-set-collect-guard! may do nothing where no
+# collection hook is installed or the collector starts no threads of its own.
+# sa-gc-install-stall-watch! may likewise answer #f:
+# a target whose collector is not a rendezvous of active threads, or a Chez
+# whose rendezvous protocol the Chez copy has not been compared against,
+# keeps its own rendezvous and reports no stall (the behaviour before 0.8.9).
+# sa-gc-install-after-rendezvous! and sa-current-stack-bytes may both answer #f
+# (no per-thread post-collection hook, or no cheap measure of a thread's
+# stack): the stack depth limit is then not enforced and reads back as none.
+# sa-make-output-port may answer #f (no handler-backed ports, or a Chez whose
+# port-handler record it has not been compared against): the process streams
+# then stay the target's own, and a write after their reader has gone away
+# raises instead of being dropped.
 sa-run-process
+sa-environment-pairs
+sa-os-release
 sa-gc-collect
 sa-gc-max-generation
 sa-bytes-allocated
@@ -146,8 +186,18 @@ sa-real-time-ms
 sa-file-mtime-ms
 sa-gc-trip-bytes!
 sa-gc-trip-bytes
+sa-gc-reserve-ratio!
+sa-gc-tight!
+sa-make-large-bytevector
+sa-pin-for-owner!
+sa-unpin-for-owner!
 sa-reset-max-memory-bytes!
-sa-gc-install-ceiling!
+sa-gc-install-after-collect!
+sa-gc-set-collect-guard!
+sa-gc-install-stall-watch!
+sa-gc-install-after-rendezvous!
+sa-current-stack-bytes
+sa-make-output-port
 #
 # tier: capability-introspect
 # OUR definitions in host/chez/scheme-adapter-runtime.ss for the blocklist's
@@ -159,7 +209,13 @@ sa-gc-install-ceiling!
 # a zero vector; the walker/procedure entry points degrade to '() / #f and
 # the backtrace renders without frames, gated by sa-introspect-enabled?
 # (a dynamic parameter — the degraded-backtrace gate flips it to prove throws
-# still carry type+message).
+# still carry type+message). sa-procedure-code-name is the one entry the
+# runtime reads for IDENTITY rather than for a report: (sa-procedure-code-name
+# p) -> the string the procedure's code object was bound under, the same for
+# every closure of one lambda, or #f; continuations.ss recognises an escape
+# wrapper by it. A target that answers #f there makes escape-fn? answer false,
+# which the contract permits; it must never answer a name for a procedure that
+# was not bound under it.
 sa-host-tag
 sa-os-family
 sa-arch
@@ -168,6 +224,7 @@ sa-stats
 sa-introspect-enabled?
 sa-continuation-frames
 sa-procedure-info
+sa-procedure-code-name
 #
 # tier: capability-ffi
 # OUR OWN definitions in host/chez/scheme-adapter-runtime.ss (loaded FIRST in
@@ -202,6 +259,7 @@ sa-foreign-ref
 sa-foreign-set!
 sa-foreign-bytes-ref!
 sa-foreign-bytes-set!
+sa-foreign-zero!
 sa-foreign-sizeof
 sa-lock-object
 sa-unlock-object
@@ -272,6 +330,51 @@ sa-make-boot-file
 sa-fasl-write
 sa-fasl-read
 #
+# tier: capability-profile
+# OUR OWN definitions in host/chez/scheme-adapter-runtime.ss — Chez's
+# compile-profile counters behind one entry surface for jolt.profile.
+# (sa-profile-instrument! on?) switches instrumentation of code compiled from
+# then on, process-wide; sa-profile-compile wraps each runtime compile so the
+# switch reaches every thread; (sa-profile-counts) answers every counter as
+# #(source-name start end count), the counted expression's byte span in the
+# text it was read from; (sa-profile-release!) gives back the counters of code
+# the collector reclaimed and answers them, in the same shape, with their final
+# counts; sa-profile-clear! zeroes them. Permitted
+# degradation: sa-profile-instrument! answers #f when asked to turn on, and the
+# rest answer nothing (counts and release '(), compile just calls its thunk) — jolt.profile
+# then reports profiling as unsupported on the target.
+# Block profiles for `jolt build --profile-gen/--profile-use`: sa-compile-file's
+# (block-profile . #t) compiles with block counters; (sa-block-profile-dump!
+# path tag) writes them and answers how many (0 writes nothing);
+# (sa-block-profile-tag path) answers the tag a dump was written under; and
+# (sa-block-profile-load-unit! paths src) loads the dumps' data for one source
+# file before it compiles, #f when none covers its current text. Permitted
+# degradation: dump answers 0 and load-unit #f, which the build reports as a
+# profile that does not fit.
+sa-block-profile-dump!
+sa-block-profile-tag
+sa-block-profile-load-unit!
+sa-profile-instrument!
+sa-profile-instrumenting?
+sa-profile-compile
+sa-profile-counts
+sa-profile-release!
+sa-profile-clear!
+#
+# tier: capability-sample
+# OUR OWN definitions in host/chez/scheme-adapter-runtime.ss — what the sampling
+# profiler (host/chez/sampler.ss) reads from a timer handler. (sa-stack-walk k
+# cap proc) calls (proc code offset frame) on each of k's frames innermost first,
+# at most cap, and answers how many it walked; (sa-frame-source-pair frame) is the
+# frame's (source-name . byte-offset); (sa-code-name code) the code object's name;
+# (sa-thread-cpu-nanos) the calling thread's CPU time. Permitted degradation:
+# sa-stack-walk answers #f — jolt.profile then reports sampling as unsupported —
+# sa-frame-source-pair and sa-code-name #f, sa-thread-cpu-nanos 0.
+sa-stack-walk
+sa-frame-source-pair
+sa-code-name
+sa-thread-cpu-nanos
+#
 # tier: capability-unchecked
 # OUR OWN definitions in the adapter runtime file, SYNTAX. The unchecked
 # fixnum / vector primitives for the runtime's hot loops: the linear scan of a
@@ -280,7 +383,11 @@ sa-fasl-read
 # gives exactly the checked primitive's result. On invalid input the behaviour
 # is undefined, so a call site carries its own proof: a loop bound read from
 # the vector's own length or a used-count kept <= it, an index stepped from 0
-# by a constant. Degradation: a target may expand every one of these to the
+# by a constant; for sa-ufxand / sa-ufxxor, operands that are fixnums (a HAMT
+# bitmap on a 64-bit target, chosen at expand time by define-width-op); for
+# sa-ufx* / sa-ufxsll, operands whose product or shifted value is a fixnum
+# (number-print.ss's 28-bit limbs, whose products stay below 2^56); for
+# sa-ustring-set!, an index in range and a char. Degradation: a target may expand every one of these to the
 # checked primitive (gambit does) — the speed goes, nothing else. On Chez they
 # lower to the #3% (optimize-level 3) primitives, which is what makes a scan
 # loop 3x faster in the optimize-level 2 runtime.
@@ -289,14 +396,64 @@ sa-ufx-
 sa-ufx<?
 sa-ufx>=?
 sa-ufx=?
+sa-ufxand
+sa-ufxxor
+sa-ufx*
+sa-ufxior
+sa-ufxsra
+sa-ufxsll
 sa-uvector-ref
 sa-uvector-set!
+sa-ustring-ref
+sa-ustring-set!
+#   The flonum family, for the typed foreign-array copies (java/ffi.ss): an
+#   flvector element and an IEEE single or double in a bytevector at a byte
+#   offset. Same contract: on an index within the flvector and an offset whose
+#   element lies within the bytevector, each is the checked primitive. Beyond
+#   the bounds check, the unchecked single-float pair is what keeps a :float
+#   element from boxing a flonum on its way between the two (16 bytes an
+#   element through the checked pair at optimize-level 2).
+sa-uflvector-ref
+sa-uflvector-set!
+sa-ubytevector-ieee-single-native-ref
+sa-ubytevector-ieee-single-native-set!
+sa-ubytevector-ieee-double-native-ref
+sa-ubytevector-ieee-double-native-set!
 #   (sa-vector-copy-range! to at from start end) -> unspecified: copy FROM's
 #     elements start..end-1 into TO at index at, the R7RS vector-copy! shape.
 #     Chez's vector-copy! takes (from from-start to to-start count), so its
 #     adapter reorders; a target with the R7RS order passes through. A bulk
 #     move in the target's runtime — what beats a Scheme copy loop.
 sa-vector-copy-range!
+#   (sa-vector-copy v) -> a fresh copy of V, the same block move as below. Not
+#     a bare vector-copy in shared code: the vendored irregex redefines that
+#     name at top level as a one-argument copy loop.
+sa-vector-copy
+#   (sa-subvector v start end) -> a fresh vector of V's elements start..end-1,
+#     the R7RS 3-argument vector-copy. Chez's 3-argument vector-copy takes
+#     (v start count), so its adapter converts; Gambit has subvector. Unlike
+#     sa-vector-copy-range! into a vector the caller made, the target fills a
+#     fresh vector in one block move, with no initializing fill and no write
+#     barrier per slot (Chez: 40 ns against 84 for a 31-slot insert).
+sa-subvector
+#   (sa-vector-append v ...) -> a fresh vector of the arguments' elements in
+#     order, R7RS vector-append (Chez and Gambit both have it; blocklisted as a
+#     bare name only because not every target does).
+sa-vector-append
+#   (sa-string-copy-range! to at from start end) -> unspecified: the same shape
+#     over strings. Chez's string-copy! is (from from-start to to-start count)
+#     while R7RS (Gambit, Guile) is (to at from start end) — the two orders
+#     have the same arity, so a raw string-copy! in shared code compiles on
+#     both targets and on the R7RS one silently copies the empty destination
+#     INTO the source (the first block-copy subs did exactly that on gsi).
+#     string-copy! is blocklisted for that reason.
+sa-string-copy-range!
+#   (sa-bytevector-copy-range! to at from start end) -> unspecified: the same
+#     shape over bytevectors, and the same trap: Chez's bytevector-copy! is the
+#     R6RS (from from-start to to-start count), Gambit's and Guile's the R7RS
+#     (to at from start end). Overlap-safe, as both are specified to be — a
+#     ByteBuffer compact moves a region of one bytevector down onto itself.
+sa-bytevector-copy-range!
 #
 # tier: misc
 # format is the Chez/Guile ~a ~s ~d subset (SRFI-28); printf/fprintf are
@@ -328,6 +485,24 @@ vector-copy
 hashtable-values
 hashtable-cells
 scheme-version
+# sa-flonum->bits / sa-bits->flonum (added for java.lang.Math): a flonum's IEEE
+# 754 binary64 pattern as an unsigned 64-bit integer, and back. Every bit is
+# kept, a NaN's payload and sign included. Math's bit-level ops read and build
+# doubles through them. sa-flonum-hi32 is the pattern's upper 32 bits (a fixnum
+# on any 64-bit host, where the full pattern is often a bignum) and
+# sa-hi32->flonum the double with those upper bits and zero lower ones: fdlibm's
+# cbrt works on the high word. sa-flonum-lo32 is the lower 32 bits: with the high
+# word, number-print.ss reads a double's significand without a bignum.
+sa-flonum->bits
+sa-bits->flonum
+sa-flonum-hi32
+sa-flonum-lo32
+sa-hi32->flonum
+# sa-bignum-s64? (added for the unchecked ops): whether a bignum (the caller
+# has already asked bignum?) lies in signed 64 bits, [-2^63, 2^63) — a Long in
+# jolt's range-classed integer model rather than a BigInt. Chez reads it off the
+# object's bigits; a host may answer with two compares.
+sa-bignum-s64?
 #
 # tier: coroutines
 # Stackful green threads sharing one OS thread (the carrier) — the fibers
@@ -362,3 +537,46 @@ sa-fiber-spawn
 sa-fiber-yield
 sa-fiber-resume
 sa-fiber-run-all
+#
+# tier: capability-terminal
+# The console under the interactive REPL's line editor (jolt.line-editor),
+# defined in host/chez/scheme-adapter-runtime.ss over the kernel's expression
+# editor entries. Every name but sa-term-open needs the terminal claimed first.
+# Shapes:
+#   (sa-term-open) -> bool: claim stdin/stdout as a terminal the editor can
+#     drive; #f when either is not a terminal or the terminal cannot move the
+#     cursor (TERM=dumb). Idempotent.
+#   (sa-term-raw!) / (sa-term-cooked!) -> void: enter / leave raw mode: no
+#     echo, no line buffering, no signal keys (^C and ^Z arrive as chars), and
+#     no output post-processing, so a newline is written as sa-term-cr! plus
+#     sa-term-lf!.
+#   (sa-term-read-char block?) -> char | eof object | 'resize | #f: one char,
+#     blocking when block? (only then can #f, nothing waiting, not come back);
+#     special keys arrive as their ANSI escape sequences on every target.
+#   (sa-term-size) -> (rows . cols)
+#   (sa-term-write-char c) / (sa-term-char-width c): write one char; the
+#     columns a char occupies (0 for combining, 2 for wide).
+#   (sa-term-flush) -> void: make written output visible.
+#   (sa-term-move! dir n): dir one of up down left right; n <= 0 is a no-op.
+#   (sa-term-clear! what): what one of eol eos screen.
+#   (sa-term-cr!) (sa-term-lf!) (sa-term-bell!) (sa-term-pause!): column 0;
+#     down a line, scrolling at the bottom; the bell; suspend the process (^Z).
+#   (sa-term-color! id background?): -1 resets, 0-7 the base colors, 8-15
+#     their bright forms.
+# Permitted degradation: no terminal. sa-term-open answers #f and the rest
+# raise; the REPL then reads lines as it does from a pipe. Gambit does this.
+sa-term-open
+sa-term-raw!
+sa-term-cooked!
+sa-term-read-char
+sa-term-size
+sa-term-write-char
+sa-term-char-width
+sa-term-flush
+sa-term-move!
+sa-term-clear!
+sa-term-cr!
+sa-term-lf!
+sa-term-bell!
+sa-term-pause!
+sa-term-color!

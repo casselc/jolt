@@ -69,6 +69,27 @@
       (> (count flat) union-cap) :any
       :else {:union flat})))
 
+;; Declared scalars. A ^String or ^Keyword hint, on a binding or a record field,
+;; is a contract for interop, not a proof of the value: Clojure dispatches a
+;; hinted .method on it, but string?, nil?, count and str still look at the value
+;; at run time, and a hint is wrong whenever a caller passes something else (a
+;; Charset where ^String was written, or nil). So a hint types {:decl T}, never T.
+;; The interop emit honours it (it stamps :target-type as a proven T does) and
+;; nothing else reads it: it is no scalar, so it joins anything else to :any,
+;; folds no predicate and isn't truthy. It is erased where a type leaves its
+;; function (call arguments, returns, constructor arguments), since an unhinted
+;; callee isn't bound by its caller's hint.
+(defn decl [t] {:decl t})
+(defn decl-of [t] (get t :decl))
+(defn erase-decl
+  "`t` with a declared type, at the top or as a collection's elements, widened
+  to :any. A record's declared field types are its own and stay."
+  [t]
+  (cond (some? (decl-of t)) :any
+        (vec-type? t) (mk-vec (erase-decl (velem t)))
+        (set-type? t) (mk-set (erase-decl (selem t)))
+        :else t))
+
 (declare join-t)
 (defn merge-fields
   "Per-field join of two field maps (a key in only one side joins with :any)."
@@ -86,50 +107,56 @@
   [fa fb]
   (reduce (fn [m k] (assoc m k (join-t (get fa k) (get fb k))))
           {} (distinct (concat (keys fa) (keys fb)))))
+;; :nil is the type of a literal nil. With a struct it forms a NILABLE struct —
+;; field reads still bare-index (jrec-field-at falls back to jolt-get on nil), but
+;; some?/nil? won't fold and a guard narrows it back to non-nil. With anything
+;; else it widens to :any (nil is not a safe scalar/vec — no fl/fx, no bare elem).
+;; `o` is the other (non-:nil) side of the join.
+(defn- join-with-nil [o]
+  (cond (= o :nil) :nil
+        (struct-type? o) (assoc o :nilable true)
+        :else :any))
+(defn- join-structs [a b]
+  (let [same-rec? (and (get a :type) (= (get a :type) (get b :type))
+                       (= (get a :shape) (get b :shape)))
+        merged (mk-struct (if same-rec?
+                            (merge-fields-same-record (sfields a) (sfields b))
+                            (merge-fields (sfields a) (sfields b))))
+        ;; joining two values of the SAME complete shape / record type preserves
+        ;; it — the merged struct has the same key set. Different shapes/types
+        ;; (or an incomplete side) drop it, as the layout is no longer proven.
+        merged (if (and (get a :shape) (= (get a :shape) (get b :shape)))
+                 (assoc merged :shape (get a :shape)) merged)
+        merged (if (and (get a :type) (= (get a :type) (get b :type)))
+                 (assoc merged :type (get a :type)) merged)
+        ;; nilability is contagious: a nilable side makes the join nilable.
+        merged (if (or (get a :nilable) (get b :nilable))
+                 (assoc merged :nilable true) merged)]
+    merged))
+;; differing kinds: form a scalar union when both sides reduce to scalars
+;; (or scalar unions); anything compound on either side stays :any
+(defn- scalar-members [t]
+  (cond (union-type? t) (umembers t) (scalar-t? t) #{t} :else nil))
+(defn- join-scalars [a b]
+  (let [ma (scalar-members a)
+        mb (scalar-members b)]
+    (if (and ma mb) (union-of (reduce conj ma mb)) :any)))
 (defn join-t [a b]
   (cond
     (= a b) a
     (nil? a) b
     (nil? b) a
-    ;; :nil is the type of a literal nil. With a struct it forms a NILABLE struct —
-    ;; field reads still bare-index (jrec-field-at falls back to jolt-get on nil), but
-    ;; some?/nil? won't fold and a guard narrows it back to non-nil. With anything
-    ;; else it widens to :any (nil is not a safe scalar/vec — no fl/fx, no bare elem).
-    (or (= a :nil) (= b :nil))
-      (let [o (if (= a :nil) b a)]
-        (cond (= o :nil) :nil
-              (struct-type? o) (assoc o :nilable true)
-              :else :any))
+    (or (= a :nil) (= b :nil)) (join-with-nil (if (= a :nil) b a))
     ;; :double is a flonum refinement of :num: two doubles stay :double (caught by
     ;; = above), but a double joined with anything else loses the flonum guarantee
     ;; and widens to :num before joining — so a param is :double only when EVERY
     ;; contributing value is a flonum, which is what makes the hintless fl-op sound.
     (or (= a :double) (= b :double))
       (join-t (if (= a :double) :num a) (if (= b :double) :num b))
-    (and (struct-type? a) (struct-type? b))
-      (let [same-rec? (and (get a :type) (= (get a :type) (get b :type))
-                           (= (get a :shape) (get b :shape)))
-            merged (mk-struct (if same-rec?
-                                (merge-fields-same-record (sfields a) (sfields b))
-                                (merge-fields (sfields a) (sfields b))))
-            ;; joining two values of the SAME complete shape / record type preserves
-            ;; it — the merged struct has the same key set. Different shapes/types
-            ;; (or an incomplete side) drop it, as the layout is no longer proven.
-            merged (if (and (get a :shape) (= (get a :shape) (get b :shape)))
-                     (assoc merged :shape (get a :shape)) merged)
-            merged (if (and (get a :type) (= (get a :type) (get b :type)))
-                     (assoc merged :type (get a :type)) merged)
-            ;; nilability is contagious: a nilable side makes the join nilable.
-            merged (if (or (get a :nilable) (get b :nilable))
-                     (assoc merged :nilable true) merged)]
-        merged)
+    (and (struct-type? a) (struct-type? b)) (join-structs a b)
     (and (vec-type? a) (vec-type? b)) (mk-vec (join-t (velem a) (velem b)))
     (and (set-type? a) (set-type? b)) (mk-set (join-t (selem a) (selem b)))
-    ;; differing kinds: form a scalar union when both sides reduce to scalars
-    ;; (or scalar unions); anything compound on either side stays :any
-    :else (let [ma (cond (union-type? a) (umembers a) (scalar-t? a) #{a} :else nil)
-                mb (cond (union-type? b) (umembers b) (scalar-t? b) #{b} :else nil)]
-            (if (and ma mb) (union-of (reduce conj ma mb)) :any))))
+    :else (join-scalars a b)))
 (defn join [a b] (join-t a b))
 ;; depth cap (RFC 0005): truncate a type below depth d to :any, so recursive data
 ;; can't make an infinite type and the inter-procedural fixpoint stays finite.
@@ -175,7 +202,6 @@
 ;; tuple and reads a field by bare index. A struct type from a JOIN or from
 ;; field-access inference has no :shape (incomplete: the full key set isn't
 ;; proven), so it keeps the dynamic path — never a bare index.
-(defn type-shape [t] (get t :shape))
 ;; tag a node (any expression, not just a :local) so the back end can specialize
 ;; a lookup whose SUBJECT is that node — this is what makes nested access work:
 ;; (:direction ray) is tagged struct, so (:r (:direction ray)) drops its guard.
@@ -203,7 +229,9 @@
 ;; non-string), so a (.m f-expr …) interop target types :str and emits the
 ;; string native directly. Per-namespace: clojure.core/replace is polymorphic,
 ;; clojure.string/replace is always a string.
-(def str-ret-fns #{"str" "name" "subs" "pr-str" "format"})
+;; subs is not here: it answers nil for a nil string (nil-punning, a
+;; :permissive divergence), so its result is not proven a string.
+(def str-ret-fns #{"str" "name" "pr-str" "format"})
 
 ;; --- interop return types ----------------------------------------------------
 ;; The type a `.method` call ANSWERS, keyed by the method name, per proven
@@ -244,6 +272,7 @@
     (= tt :kw) (get kw-method-ret m)
     (= tt :sb) (get sb-method-ret m)
     :else nil))
-(def string-ns-ret-fns
-  #{"upper-case" "lower-case" "capitalize" "trim" "triml" "trimr" "trim-newline"
-    "reverse" "replace" "replace-first" "join" "escape"})
+;; Only join: every other clojure.string transform answers nil for a nil s
+;; (stdlib/clojure/string.clj), so typing it :str would let string? fold to
+;; true and the all-string str path and the string interop natives take a nil.
+(def string-ns-ret-fns #{"join"})

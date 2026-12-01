@@ -41,7 +41,14 @@ check() {
 
 # --- (a) System/in exists and is an InputStream ------------------------------
 check a "$(run '(println (instance? java.io.InputStream System/in))')" "true"
-check a2 "$(run '(println (class System/in))')" "java.io.InputStream"
+# System.in is a BufferedInputStream on the JVM, and reports its own class
+check a2 "$(run '(println (class System/in))')" "java.io.BufferedInputStream"
+
+# stdin is decoded by the same decoder as every other Reader (natives-str.ss
+# utf8-bytes->string), not by Chez's codec: a leading BOM is U+FEFF and an
+# overlong costs one replacement per byte, both as the JVM answers them.
+check b0 "$(run '(println (pr-str [(mapv int (read-line)) (mapv int (read-line))]))' "$(printf '\357\273\277ab\n\300\257c\n')")" \
+  "[[65279 97 98] [65533 65533 99]]"
 
 # --- (b) slurp / read / line-seq over piped stdin -----------------------------
 check b "$(run '(println (slurp System/in))' 'hello stdin')" "hello stdin"
@@ -52,6 +59,56 @@ c
 # InputStream.read() is the next byte as an unsigned int, -1 at EOF.
 check d "$(run '(println [(.read System/in) (.read System/in)])' 'AB')" "[65 66]"
 check d2 "$(run '(println (.read System/in))')" "-1"
+
+# *in* over real stdin is a java.io.Reader, as the JVM's is (#1380): io/reader
+# takes it, and .read / .readLine share the cursor read-line uses.
+check in1 "$(run '(println (.readLine (clojure.java.io/reader *in*)))' 'line1
+')" "line1"
+check in2 "$(run '(println (pr-str (vec (line-seq (clojure.java.io/reader *in*)))))' 'a
+b
+')" "[\"a\" \"b\"]"
+check in3 "$(run '(println [(.read *in*) (.readLine *in*) (read-line) (.readLine *in*)])' 'xy
+z
+')" "[120 y z nil]"
+# a bulk read and read-line share one cursor: nothing is lost or read twice
+check in4 "$(run '(let [b (char-array 64) n (.read *in* b 0 64)] (println (pr-str (str (String. b 0 n) (some-> (read-line) (str \|))))))' 'ab
+cd
+')" "\"ab\\ncd|\""
+
+# A read of *in* takes what has arrived, so a message with no newline after it
+# reaches the program while the pipe is still open (an LSP body is one). The
+# writer below holds the pipe open until the program leaves a mark, then sends
+# the optional tail and closes; a read that waited for a line end or EOF only
+# returns once the writer gives up, after "LATE" lands in the input. The writer
+# waits up to 120 s: a passing row ends as soon as the mark appears, and a
+# loaded Termux runner can take 10 s just to start jolt.
+held() {
+  hmark="$(mktemp -d)/mark"
+  { printf '%s' "$2"
+    i=0; while [ ! -e "$hmark" ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i+1)); done
+    if [ -e "$hmark" ]; then printf '%s' "${3:-}"; else printf 'LATE\n'; fi
+  } | JOLT_QUIET=1 HELD_MARK="$hmark" "$jolt" -e "$1" 2>/dev/null | tail -1
+  rm -rf "$(dirname "$hmark")"
+}
+mark='(spit (System/getenv "HELD_MARK") "")'
+check held1 "$(held "(let [c (.read *in*)] $mark (println (pr-str [c (read-line)])))" 'x')" "[120 nil]"
+check held2 "$(held "(let [b (char-array 64) n (.read *in* b 0 64)] $mark (println (pr-str [n (String. b 0 n) (read-line)])))" 'hello')" "[5 \"hello\" nil]"
+check held3 "$(held "(do (Thread/sleep 300) (let [r (.ready *in*)] $mark (println (pr-str [r (read-line)]))))" 'abc')" "[true \"abc\"]"
+# read-line after a character read waits for the rest of that line
+check held4 "$(held "(let [c (.read *in*)] $mark (println (pr-str [c (read-line) (read-line)])))" 'ab' 'cd
+ef
+')" "[97 \"bcd\" \"ef\"]"
+# a form read after a character read waits for the rest of its line, so a
+# token the chunk cut off reads whole
+check held5 "$(held "(let [c (.read *in*)] (.unread *in* c) $mark (println (pr-str (read))))" 'ab' 'c
+')" "abc"
+# .ready is false at end of input, as the JVM's (available() is 0 there), so a
+# loop that drains while .ready ends
+check ready-eof "$(run '(println (pr-str [(.ready *in*) (read-line) (.ready *in*) (.read *in*) (.ready *in*)]))' 'abc
+')" "[true \"abc\" false -1 false]"
+check ready-empty "$(run '(println (.ready *in*))' '')" "false"
+check ready-drain "$(run '(let [r (java.io.BufferedReader. *in*)] (println (loop [a []] (if (.ready r) (recur (conj a (.read r))) (count a)))))' 'abc
+')" "4"
 
 # --- (e) io/copy System/in -> System/out (the babashka.process wd.clj echo) ---
 check e "$(run '(clojure.java.io/copy System/in System/out) (flush)' 'echoed')" "echoed"
@@ -228,6 +285,243 @@ check r9 "$(run '(loop [total 0 tries 0] (let [n (.available System/in)] (cond (
 # a closed stream raises the JVM IOException rather than a classless host error
 check r7 "$(run '(let [b (java.io.ByteArrayInputStream. (.getBytes "hi"))] (.close b) (println (try (.available b) (catch java.io.IOException e (.getMessage e)))))')" "Stream closed"
 check r8 "$(run '(let [o (java.io.PipedOutputStream.) i (java.io.PipedInputStream. o)] (.close i) (println (try (.available i) (catch java.io.IOException e (.getMessage e)))))')" "Pipe closed"
+
+# --- (s) PushbackInputStream over the process stream -------------------------
+# bencode (babashka.pods, nrepl) reads a byte to classify a token and puts it
+# back before reading the netstring. The pushed-back byte lives in the stream's
+# own port buffer, so it is the next byte for everything that reads the stream:
+# its own read/readAllBytes over real stdin, and read-line through a System/in
+# it was setIn as — no site has to know the stream is a pushback one.
+check s1 "$(run '(let [p (java.io.PushbackInputStream. System/in) c (.read p)] (.unread p c) (println (pr-str [(class p) (String. (.readAllBytes p))])))' 'hello')" "[java.io.PushbackInputStream \"hello\"]"
+check s2 "$(run '(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes "bc\nd\n")))] (.unread p 97) (System/setIn p) (println (pr-str [(read-line) (.read System/in) (read-line)])))')" "[\"abc\" 100 \"\"]"
+# available over a pipe: the pushed-back byte counts, on top of whatever the
+# kernel reports (r9 above shows why that part is not a fixed number here)
+check s3 "$(run '(let [p (java.io.PushbackInputStream. System/in)] (.unread p 120) (println (pr-str [(>= (.available p) 1) (.read p) (.read p)])))' 'ab')" "[true 120 97]"
+
+# --- (t) System/console: a Console only when stdin and stdout are terminals ---
+# The JVM answers nil when either is redirected and a java.io.Console when both
+# are a terminal, whatever stderr is (measured on OpenJDK 25.0.1). jolt answered
+# nil always, so a CLI could not tell a person from a pipe. The terminal rows
+# need a pty, which python3's pty module provides; without python3 they skip.
+check t1 "$(run '(println (nil? (System/console)))' 'piped')" "true"
+check t2 "$(run '(println (nil? (System/console)))')" "true"
+# ptyrun <input> <cmd...>: run cmd on a fresh pty, type <input> (escapes allowed)
+# once it prints a '>' prompt, and print what the terminal showed, \r dropped.
+pty_dir="$(mktemp -d)"
+cat > "$pty_dir/ptyrun.py" <<'PY'
+import os, pty, select, sys, time
+inp = sys.argv[1].encode().decode('unicode_escape').encode()
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+out, sent, deadline = b'', False, time.time() + 120
+while time.time() < deadline:
+    if select.select([fd], [], [], 0.2)[0]:
+        try:
+            b = os.read(fd, 4096)
+        except OSError:
+            break
+        if not b:
+            break
+        out += b
+    if not sent and b'>' in out:
+        os.write(fd, inp)
+        sent = True
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors='replace').replace('\r', ''))
+PY
+ptyrun() { JOLT_QUIET=1 python3 -I "$pty_dir/ptyrun.py" "$@" 2>/dev/null; }
+if command -v python3 >/dev/null 2>&1 && ptyrun '' sh -c 'test -t 0 && test -t 1 && echo pty-ok' | grep -q pty-ok; then
+  check t3 "$(ptyrun '' "$jolt" -e '(let [c (System/console)] (println (pr-str [(class c) (.isTerminal c) (identical? c (System/console)) (class (.writer c))])))' | tail -1)" \
+    "[java.io.Console true true java.io.PrintWriter]"
+  # stdout piped, stdin still the terminal: nil, as on the JVM
+  check t4 "$(ptyrun '' sh -c "$jolt -e '(println (nil? (System/console)))' | cat" | tail -1)" "true"
+  # stderr is not consulted
+  check t5 "$(ptyrun '' sh -c "$jolt -e '(println (nil? (System/console)))' 2>/dev/null" | tail -1)" "false"
+  # readLine prints its prompt and answers the line
+  check t6 "$(ptyrun 'alice\n' "$jolt" -e '(let [c (System/console)] (println (pr-str (.readLine c "%s> " (object-array ["name"])))))' | tr '\n' '|')" \
+    'name> alice|"alice"|'
+  # readPassword turns echo off: the typed text never reaches the terminal, the
+  # newline after it is the Console's own, and echo is back on afterwards
+  check t7 "$(ptyrun 'hunter2\n' sh -c "$jolt -e '(println (String. (.readPassword (System/console) \"pw> \" (object-array 0))))'; stty -a | tr ' ' '\n' | grep -x -- '-*echo'" | tr '\n' '|')" \
+    'pw> |hunter2|echo|'
+  # ^C at the prompt still puts echo back, through the shutdown hook. The ^C
+  # goes to the whole foreground group, so the shell traps it to live on and
+  # run stty (dash, Linux's sh, otherwise dies with jolt). A trapped signal is
+  # back to its default in jolt, which still exits 130.
+  check t8 "$(ptyrun '\003' sh -c "trap : INT; $jolt -e '(.readPassword (System/console) \"pw> \" (object-array 0))'; echo rc=\$?; stty -a | tr ' ' '\n' | grep -x -- '-*echo'" | tail -2 | tr '\n' '|')" \
+    'pw> rc=130|echo|'
+else
+  echo "SKIP: (t3-t8) no python3 pty to run System/console under a terminal"
+fi
+rm -rf "$pty_dir"
+
+# --- (io/reader path) streams the file, it does not slurp it (jolt-0nk) -------
+# io/reader over a path used to answer a StringReader built from the whole file,
+# so the content had to be read before the reader existed and nothing could be
+# consumed from a source still arriving: .readLine and line-seq over a FIFO, a
+# tailed log or a device blocked until EOF. The JVM hands back a BufferedReader
+# over a FileReader; io-streams.ss now builds a char-reader over the file's port.
+#
+# The witness is a FIFO whose writer holds it open after one line until the
+# reader says it has that line: jolt makes an ack file once .readLine returns,
+# and the writer then sends "line2" and closes. A streaming reader gets line1
+# while the writer still waits, so its next line is line2. A slurping one cannot
+# return line1 until the writer closes, which it does only after giving up on the
+# ack (20 s) with "gave-up" as its last line. No clock is read, so a loaded
+# machine moves nothing that is asserted; the 20 s only bounds the failing case.
+if command -v mkfifo >/dev/null 2>&1; then
+  fifo_dir="$(mktemp -d)"
+  fifo="$fifo_dir/pipe"
+  ack="$fifo_dir/ack"
+  # first_two_lines <expr-building-the-reader>: "<line> <line>" as read.
+  first_two_lines() {
+    rm -f "$fifo" "$ack"; mkfifo "$fifo"
+    ( exec 3> "$fifo"; printf 'line1\n' >&3
+      i=0; while [ ! -e "$ack" ] && [ "$i" -lt 200 ]; do sleep 0.1; i=$((i+1)); done
+      if [ -e "$ack" ]; then printf 'line2\n' >&3; else printf 'gave-up\n' >&3; fi ) &
+    writer=$!
+    JOLT_QUIET=1 "$jolt" -e "(let [r $1
+                                   l (.readLine r)]
+                               (spit \"$ack\" \"\")
+                               (println (str l \" \" (.readLine r))))" \
+      </dev/null 2>/dev/null | tail -1
+    wait "$writer" 2>/dev/null || true
+  }
+  check "io/reader path is incremental" \
+    "$(first_two_lines "(clojure.java.io/reader \"$fifo\")")" "line1 line2"
+  # The same through io/file, which is the other door into the same arm.
+  check "io/reader io/file is incremental" \
+    "$(first_two_lines "(clojure.java.io/reader (clojure.java.io/file \"$fifo\"))")" "line1 line2"
+  rm -rf "$fifo_dir"
+fi
+
+# The port-backed reader must decode and split exactly as the slurping one did.
+rd_dir="$(mktemp -d)"
+printf 'alpha\nbeta\ngamma\n'                > "$rd_dir/plain.txt"
+printf 'a\r\nb\r\nc'                         > "$rd_dir/crlf.txt"
+printf 'caf\303\251 \346\227\245 \360\237\216\211\n' > "$rd_dir/utf8.txt"
+: > "$rd_dir/empty.txt"
+check "reader lines" \
+  "$(run "(println (pr-str (vec (line-seq (clojure.java.io/reader \"$rd_dir/plain.txt\")))))")" \
+  '["alpha" "beta" "gamma"]'
+# CRLF: BufferedReader strips the \r with the \n, and a last line with no
+# terminator is still a line.
+check "reader CRLF lines" \
+  "$(run "(println (pr-str (vec (line-seq (clojure.java.io/reader \"$rd_dir/crlf.txt\")))))")" \
+  '["a" "b" "c"]'
+check "reader utf8 round trip" \
+  "$(run "(println (pr-str (slurp (clojure.java.io/reader \"$rd_dir/utf8.txt\"))))")" \
+  '"café 日 🎉\n"'
+check "reader empty file" \
+  "$(run "(println (pr-str (slurp (clojure.java.io/reader \"$rd_dir/empty.txt\"))))")" \
+  '""'
+# A missing path still fails at io/reader time, with the message it always had.
+check "reader missing path" \
+  "$(run "(println (try (clojure.java.io/reader \"$rd_dir/nope.txt\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir/nope.txt (No such file or directory)"
+check "reader on a directory" \
+  "$(run "(println (try (clojure.java.io/reader \"$rd_dir\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir (Is a directory)"
+
+# slurp of a PATH reached the file without the classification every constructor
+# above goes through, so these three came back as a bare java.io.IOException
+# carrying Chez's own wording -- uncatchable as the class the JVM raises and the
+# class a library branches on (jolt-3ah).
+printf 'content\n' > "$rd_dir/read.txt"
+check "slurp missing path" \
+  "$(run "(println (try (slurp \"$rd_dir/nope.txt\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir/nope.txt (No such file or directory)"
+# io/input-stream funnels its file arms through one opener, and that one was
+# never guarded either -- a missing path answered with Chez's wording inside the
+# right class, which no caller can read.
+check "input-stream missing path" \
+  "$(run "(println (try (clojure.java.io/input-stream \"$rd_dir/nope.txt\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir/nope.txt (No such file or directory)"
+check "input-stream on a directory" \
+  "$(run "(println (try (clojure.java.io/input-stream \"$rd_dir\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir (Is a directory)"
+check "slurp on a directory" \
+  "$(run "(println (try (slurp \"$rd_dir\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir (Is a directory)"
+# Running as root defeats the mode bits, so only assert this where they hold.
+chmod 000 "$rd_dir/read.txt"
+if [ -r "$rd_dir/read.txt" ]; then
+  echo "SKIP: (slurp unreadable file) mode bits do not apply to this user"
+else
+  check "slurp unreadable file" \
+    "$(run "(println (try (slurp \"$rd_dir/read.txt\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+    "$rd_dir/read.txt (Permission denied)"
+fi
+chmod 644 "$rd_dir/read.txt"
+
+# A target under a directory the process cannot write is the case a probe after
+# the fact gets WRONG: the open says EACCES, and re-looking at the filesystem
+# cannot even stat the target, so it would report it missing. The reason is read
+# off the condition instead, so all three doors say what the JVM says.
+mkdir -p "$rd_dir/ro"
+chmod 555 "$rd_dir/ro"
+if [ -w "$rd_dir/ro" ]; then
+  echo "SKIP: (write into an unwritable directory) mode bits do not apply to this user"
+else
+  for form in "(spit \"$rd_dir/ro/x.txt\" \"y\")" \
+              "(clojure.java.io/output-stream \"$rd_dir/ro/x.txt\")" \
+              "(clojure.java.io/writer \"$rd_dir/ro/x.txt\")"; do
+    check "write into an unwritable directory: $form" \
+      "$(run "(println (try $form :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+      "$rd_dir/ro/x.txt (Permission denied)"
+  done
+fi
+chmod 755 "$rd_dir/ro"
+
+# The WRITE side had the same gap, and io/writer had no check at all: it handed
+# back a Writer over a directory and the failure surfaced at close, or never
+# (jolt-g81).
+check "spit to a directory" \
+  "$(run "(println (try (spit \"$rd_dir\" \"x\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir (Is a directory)"
+check "output-stream on a directory" \
+  "$(run "(println (try (clojure.java.io/output-stream \"$rd_dir\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir (Is a directory)"
+check "writer on a directory" \
+  "$(run "(println (try (clojure.java.io/writer \"$rd_dir\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir (Is a directory)"
+check "output-stream into a missing directory" \
+  "$(run "(println (try (clojure.java.io/output-stream \"$rd_dir/no/x.txt\") :no-throw (catch java.io.FileNotFoundException e (.getMessage e))))")" \
+  "$rd_dir/no/x.txt (No such file or directory)"
+
+# A BOM is content, not a signature: Chez's codec ate it and the JVM hands it
+# back, so a Reader and a path read both used to lose the first character
+# (jolt-qvt). The same file loaded as SOURCE now fails the way it does on the
+# JVM and on babashka, which is the point.
+printf '\357\273\277ab\n' > "$rd_dir/bom.txt"
+check "reader keeps a leading BOM" \
+  "$(run "(println (mapv int (slurp (clojure.java.io/reader \"$rd_dir/bom.txt\"))))")" \
+  "[65279 97 98 10]"
+check "slurp of a path keeps a leading BOM" \
+  "$(run "(println (mapv int (slurp \"$rd_dir/bom.txt\")))")" \
+  "[65279 97 98 10]"
+
+# Descriptor exhaustion. Nothing is wrong with the path -- the PROCESS is out of
+# descriptors -- so re-probing the filesystem cannot tell, and the classification
+# has to come from the condition the open raised or the message blames the file's
+# mode bits for the program's own leak. The witness holds readers open (io/reader
+# keeps a descriptor as of jolt-0nk) until the next open has to fail.
+emfile_expr="(let [p \"$rd_dir/read.txt\"
+                   held (doall (for [_ (range 2000)] (try (clojure.java.io/reader p) (catch Throwable _ nil))))
+                   n (count (remove nil? held))
+                   r (try (slurp p) :no-throw (catch java.io.FileNotFoundException e (.getMessage e)))]
+               (println (if (< n 8) :too-few-descriptors r)))"
+emfile_out="$( ulimit -n 256 2>/dev/null && run "$emfile_expr" )"
+case "$emfile_out" in
+  ":too-few-descriptors"|"")
+    echo "SKIP: (slurp under descriptor exhaustion) could not establish the limit" ;;
+  *)
+    check "slurp under descriptor exhaustion" \
+      "$emfile_out" \
+      "$rd_dir/read.txt (Too many open files)" ;;
+esac
+rm -rf "$rd_dir"
 
 echo ""
 echo "system-streams smoke: $pass passed, $fails failed"

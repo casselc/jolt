@@ -59,7 +59,8 @@
    (not-empty (set/difference b a))
    (not-empty (set/intersection a b))])
 
-(defn- equality-partition [x]
+;; public, as the reference's protocol method is
+(defn equality-partition [x]
   (cond
     (nil? x) :atom
     (map? x) :map
@@ -67,7 +68,8 @@
     (sequential? x) :sequential
     :else :atom))
 
-(defn- diff-similar [a b]
+;; public, as the reference's Diff protocol method is
+(defn diff-similar [a b]
   ((case (equality-partition a)
      :atom atom-diff
      :set diff-set

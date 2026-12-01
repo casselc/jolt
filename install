@@ -42,6 +42,8 @@ print_help() {
     echo " * Version: the latest release on GitHub ('nightly' is the rolling build of main)"
     echo " * Checksum: fetched from the release and verified automatically"
     echo " * Repo: jolt-lang/jolt, or \$JOLT_REPO (a fork's own nightly lives on the fork)"
+    echo " * Latest release: from the GitHub API (\$GITHUB_TOKEN or \$GH_TOKEN"
+    echo "   lifts its rate limit), else from the releases page's redirect"
     exit 1
 }
 
@@ -49,13 +51,52 @@ has() {
     command -v "$1" >/dev/null 2>&1
 }
 
+github_api=${JOLT_GITHUB_API:-https://api.github.com}
+
+# The tag github.com/<repo>/releases/latest redirects to, read from the
+# Location header. It is not the API, so no rate limit applies.
+latest_from_redirect() {
+    local url="https://github.com/${repo}/releases/latest"
+    local location=""
+    if has curl; then
+        location="$(curl -fsSI "$url" | awk 'tolower($1) == "location:" { print $2 }' | tr -d '\r')"
+    elif has wget; then
+        location="$(wget -q -S --max-redirect=0 -O /dev/null "$url" 2>&1 \
+            | awk 'tolower($1) == "location:" { print $2 }' | tr -d '\r')"
+    fi
+    case "$location" in
+        */releases/tag/*) echo "${location##*/releases/tag/}" ;;
+    esac
+}
+
 fetch() {
     local url=$1
     local outfile=${2:-}
+    # The GitHub API allows 60 anonymous requests an hour per address, and CI
+    # runners share addresses. A token ($GITHUB_TOKEN or $GH_TOKEN) lifts that;
+    # it is only ever sent to the API, and never on a command line, where other
+    # users could read it in `ps`: curl reads the header from stdin, wget from a
+    # private wgetrc.
+    local token=${GITHUB_TOKEN:-${GH_TOKEN:-}}
+    if [[ -z $token || $url != "$github_api"/* ]]; then token=; fi
+    local out=(-o "${outfile:--}")
     if has curl; then
-        if [[ -n $outfile ]]; then curl -fsSL "$url" -o "$outfile"; else curl -fsSL "$url"; fi
+        if [[ -n $token ]]; then
+            curl -fsSL --header @- "$url" "${out[@]}" <<<"Authorization: Bearer ${token}"
+        else
+            curl -fsSL "$url" "${out[@]}"
+        fi
     elif has wget; then
-        if [[ -n $outfile ]]; then wget -qO "$outfile" "$url"; else wget -qO - "$url"; fi
+        if [[ -n $token ]]; then
+            local rc status=0
+            rc=$(umask 077; mktemp)
+            printf 'header = Authorization: Bearer %s\n' "$token" >"$rc"
+            WGETRC=$rc wget -qO "${outfile:--}" "$url" || status=$?
+            rm -f "$rc"
+            return $status
+        else
+            wget -qO "${outfile:--}" "$url"
+        fi
     else
         >&2 echo "Either 'curl' or 'wget' needs to be on PATH."
         exit 1
@@ -83,24 +124,32 @@ fi
 case "$(uname -s)" in
     Linux*)  platform=linux ;;
     Darwin*) platform=macos ;;
-    *) >&2 echo "Unsupported OS: $(uname -s). Prebuilt binaries exist for Linux and macOS."; exit 1 ;;
+    *) >&2 echo "Unsupported OS: $(uname -s). Prebuilt binaries exist for Linux, macOS and Android (Termux)."; exit 1 ;;
 esac
+# Android (Termux) reports Linux, but its libc is bionic: a glibc binary cannot
+# run there, so it has its own build.
+if [[ "$platform" == "linux" && "$(uname -o 2>/dev/null || true)" == "Android" ]]; then
+    platform=android
+fi
 
 case "$(uname -m)" in
     x86_64|amd64)   arch=x86_64 ;;
     aarch64|arm64)  arch=aarch64 ;;
     *) >&2 echo "Unsupported architecture: $(uname -m)."; exit 1 ;;
 esac
+# A shell running under Rosetta on Apple Silicon reports x86_64; the arm64
+# build is the one that runs natively and can dlopen the arm64 Homebrew dylibs
+# under /opt/homebrew.
+if [[ "$platform" == "macos" && "$arch" == "x86_64" \
+      && "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" == "1" ]]; then
+    arch=aarch64
+fi
 
 target="${arch}-${platform}"
 case "$target" in
-    x86_64-linux|aarch64-macos) ;;
-    x86_64-macos)
-       >&2 echo "No prebuilt jolt for Intel macOS (GitHub retired the Intel runner)."
-       >&2 echo "Build from source: https://github.com/${repo} (needs Chez Scheme + cc)."
-       exit 1 ;;
+    x86_64-linux|aarch64-macos|x86_64-macos|aarch64-android) ;;
     *) >&2 echo "No prebuilt jolt for ${target}."
-       >&2 echo "Available: x86_64-linux, aarch64-macos."
+       >&2 echo "Available: x86_64-linux, aarch64-macos, x86_64-macos, aarch64-android."
        >&2 echo "Build from source: https://github.com/${repo} (make jolt-release)."
        exit 1 ;;
 esac
@@ -110,8 +159,12 @@ if [[ -z "$version" ]]; then
     # awk consumes the whole response: an early-exiting filter (grep -m1 /
     # sed q / head) SIGPIPEs curl mid-stream, and under `set -o pipefail`
     # curl's exit 23 kills the script before the download ever starts.
-    version="$(fetch "https://api.github.com/repos/${repo}/releases/latest" \
-        | awk -F'"' '/"tag_name"/ && !v { v=$4 } END { if (v) print v }')"
+    version="$(fetch "${github_api}/repos/${repo}/releases/latest" 2>/dev/null \
+        | awk -F'"' '/"tag_name"/ && !v { v=$4 } END { if (v) print v }' || true)"
+    # rate limited or unreachable: the releases page's redirect names it too
+    if [[ -z "$version" ]]; then
+        version="$(latest_from_redirect || true)"
+    fi
     if [[ -z "$version" ]]; then
         >&2 echo "Could not determine the latest release. Pass --version explicitly."
         exit 1
@@ -196,6 +249,13 @@ if ! run_err="$("$install_dir/jolt" --version 2>&1 >/dev/null)"; then
         >&2 echo "This build needs ${missing:-a library that is not installed here}."
         >&2 echo "Install that library, or install a jolt that bakes it in:"
         >&2 echo "  brew install lz4        # if the missing library is liblz4"
+    fi
+    # The Android build links Termux's libiconv (bionic has no iconv), ncurses
+    # and libuuid; the loader names the first one missing.
+    if [[ "$platform" == "android" && "$run_err" == *"not found"* ]]; then
+        >&2 echo ""
+        >&2 echo "Install the libraries the Android build links against:"
+        >&2 echo "  pkg install ncurses libuuid libiconv"
     fi
     if [[ "$run_err" == *GLIBC_* ]]; then
         need="$(printf '%s' "$run_err" | sed -nE "s/.*GLIBC_([0-9.]+).*/\1/p" | head -1)"

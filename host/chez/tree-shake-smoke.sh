@@ -56,10 +56,12 @@ run_case() {
   app="$examples/$1"; ns="$2"; args="$3"
   [ -d "$app" ] || { echo "  - $1: skipped (not present)"; return; }
   b0="$tmp/$1-plain"; b1="$tmp/$1-shake"
-  if ! JOLT_PWD="$app" "$jolt" build -m "$ns" -o "$b0" >/dev/null 2>&1; then
-    echo "  - $1: FAIL (default build)"; fail=1; return; fi
-  if ! JOLT_PWD="$app" "$jolt" build -m "$ns" -o "$b1" --tree-shake >/dev/null 2>&1; then
-    echo "  - $1: FAIL (--tree-shake build)"; fail=1; return; fi
+  # the build's own output is kept, and shown on a failure: a "FAIL (default
+  # build)" with nothing under it once cost a CI round trip to see the reason
+  if ! JOLT_PWD="$app" "$jolt" build -m "$ns" -o "$b0" >"$tmp/$1-plain-out" 2>&1; then
+    echo "  - $1: FAIL (default build)"; tail -5 "$tmp/$1-plain-out" | sed 's/^/      /'; fail=1; return; fi
+  if ! JOLT_PWD="$app" "$jolt" build -m "$ns" -o "$b1" --tree-shake >"$tmp/$1-shake-out" 2>&1; then
+    echo "  - $1: FAIL (--tree-shake build)"; tail -5 "$tmp/$1-shake-out" | sed 's/^/      /'; fail=1; return; fi
   o0="$(cd "$app" && "$b0" $args 2>&1)"
   o1="$(cd "$app" && "$b1" $args 2>&1)"
   if [ "$o0" != "$o1" ]; then
@@ -106,8 +108,8 @@ run_local_case() {
   [ -d "$app" ] || { echo "  - $1: skipped (not present)"; return; }
   b0="$tmp/$1-plain"; b1="$tmp/$1-shake"
   bdir="$tmp/$1-shake.build"
-  if ! JOLT_PWD="$app" "$jolt" build -m "$ns" -o "$b0" >/dev/null 2>&1; then
-    echo "  - $1: FAIL (default build)"; fail=1; return; fi
+  if ! JOLT_PWD="$app" "$jolt" build -m "$ns" -o "$b0" >"$tmp/$1-plain-out" 2>&1; then
+    echo "  - $1: FAIL (default build)"; tail -5 "$tmp/$1-plain-out" | sed 's/^/      /'; fail=1; return; fi
   if ! JOLT_PWD="$app" "$jolt" build -m "$ns" -o "$b1" --tree-shake >"$tmp/$1-shake-out" 2>"$tmp/$1-shake-err"; then
     echo "  - $1: FAIL (--tree-shake build)"
     cat "$tmp/$1-shake-err" | head -5
@@ -154,21 +156,21 @@ run_local_case() {
     sed -n '/^jolt build: tree-shake skipped/,/^jolt build: compiling/p' "$tmp/$1-shake-out" | grep -v '^jolt build: compiling' | head -8
     fail=1; return
   fi
-  o0="$(cd "$app" && "$b0" $args 2>&1)"
-  o1="$(cd "$app" && "$b1" $args 2>&1)"
-  if [ "$o0" != "$o1" ]; then
-    echo "  - $1: FAIL (output differs default vs --tree-shake)"
-    echo "    --- default ---"; echo "$o0" | head -5
-    echo "    --- shake -----"; echo "$o1" | head -5
+  o0="$(cd "$app" && "$b0" $args 2>&1)"; rc0=$?
+  o1="$(cd "$app" && "$b1" $args 2>&1)"; rc1=$?
+  if [ "$rc0" != 0 ] || [ "$rc1" != 0 ] || [ "$o0" != "$o1" ]; then
+    echo "  - $1: FAIL (output differs or a program exits nonzero)"
+    echo "    --- default (exit $rc0) ---"; echo "$o0" | head -5
+    echo "    --- shake (exit $rc1) ---"; echo "$o1" | head -5
     fail=1; return
   fi
   # Check that a def that should be pruned is indeed absent from the shaken
   # build. A core def lives in the runtime unit (runtime.ss) and an app def in
-  # flat.ss, so look in both — a grep over flat.ss alone passes for a core def
-  # whatever the shake did.
+  # the app's units (flat.ss, app-N.ss, app-post.ss), so look in all of them — a
+  # grep over one file alone passes for a def in another whatever the shake did.
   if [ -n "$assert_missing" ]; then
     blddir="$tmp/$1-shake.build"
-    for f in "$blddir/flat.ss" "$blddir/runtime.ss"; do
+    for f in "$blddir/flat.ss" "$blddir/runtime.ss" "$blddir"/app-[0-9]*.ss "$blddir/app-post.ss"; do
       if [ -f "$f" ] && grep -q "$assert_missing" "$f" 2>/dev/null; then
         echo "  - $1: FAIL (pruned def '$assert_missing' found in shaken $(basename "$f"))"
         fail=1; return
@@ -202,6 +204,9 @@ echo "shake smoke: correctness fixtures (ns-publics, defonce, data-readers)"
 run_local_case ns-publics-app   app.core  ""   ""   bail
 run_local_case defonce-app      app.core  ""   "\"app.core\" \"dead\""
 run_local_case datareader-app   app.core  ""   ""
+# The linked calls must retain update, assoc-in and comp for both the
+# optimized paths and ordinary dispatch after a root redefinition.
+run_local_case optional-guards-app app.core "" ""
 # data-reader literal rewriting: a #tag whose reader returns a FORM must splice
 # identically under a plain and a --tree-shake build (the tree-shake path once
 # skipped the per-form reader hook and crashed on the raw tagged literal).
@@ -225,13 +230,16 @@ run_local_case dupfqn-app      app.core  ""     ""
 # loaded core.async. Bails against the pre-#882 dce.ss. app.core/walk-body is the
 # unreachable caller the helpers were spliced into, so it must be pruned.
 run_local_case spliced-resolve-app app.core "" "\"app.core\" \"walk-body\""
-# deps.edn :jolt/tree-shake {:allow-dynamic […]}: two reachable `resolve` callers
-# on paths -main never takes — the app's own `res` (spec.alpha/res's shape) and
-# a :local/root library's `dynaload` behind a delay (spec.gen's shape). The app's
+# deps.edn :jolt/tree-shake {:allow-dynamic […]}: two reachable dynamic callers
+# on paths -main never takes — the app's own `res` (spec.alpha/res's shape, a
+# `resolve`) and a :local/root library's `dynaload` behind a delay (spec.gen's
+# shape, whole: a `require` of a COMPUTED name, then a `resolve`). The app's
 # deps.edn vouches for the first, the LIBRARY's for the second, and the union
 # lets the shake run: `dead` is pruned and the compiler image dropped. Bails
-# against a jolt that does not read the key. Both callers are ^:redef so the
-# inline pass leaves them as the defs the bail names.
+# against a jolt that does not read the key, and against 0.8.7, whose vouch
+# covered the resolve but not the computed require — the shape every spec app
+# has. Both callers are ^:redef so the inline pass leaves them as the defs the
+# bail names.
 run_local_case allow-dynamic-app app.core "" "\"app.core\" \"dead\""
 # …and the same app with one more reachable caller nothing vouches for must
 # still bail, with the hint naming that caller alone — proof the allowed sites
@@ -244,6 +252,42 @@ run_local_case allow-dynamic-partial-app app.core "" "" bail "" \
 # shaken one. It used to shake (and drop the compiler), and the eval died.
 run_local_case allow-dynamic-eval-app app.core "" "" bail "" \
   "  app.core/compute -> clojure.core/eval"
+
+# …and a WRONG vouch fails by name. allow-dynamic-wrong-app vouches for a
+# dynaload whose computed require RUNS at -main and names a namespace the build
+# never baked, with its source on the roots. The vouch lets every build drop
+# the compiler -- the DEFAULT build too, since the verdict runs on every build,
+# which is why this is the plain build and not --tree-shake -- and the loader
+# then has source to compile and no compiler. It must refuse naming the file
+# and the vouch, not die on the first unbound compiler variable it touches.
+wrong="$root/test/chez/allow-dynamic-wrong-app"
+if [ -d "$wrong" ]; then
+  wb="$tmp/allow-dynamic-wrong-plain"
+  if ! JOLT_PWD="$wrong" "$jolt" build -m app.core -o "$wb" >"$tmp/wrong-out" 2>&1; then
+    echo "  - allow-dynamic-wrong-app: FAIL (default build)"; tail -5 "$tmp/wrong-out" | sed 's/^/      /'; fail=1
+  elif ! grep -q '^jolt build: dropping compiler image' "$tmp/wrong-out"; then
+    echo "  - allow-dynamic-wrong-app: FAIL (the vouched build kept the compiler; the fixture must drop it)"; fail=1
+  else
+    wo="$(cd "$wrong" && "$wb" 2>&1)"; wrc=$?
+    if [ "$wrc" = 0 ]; then
+      echo "  - allow-dynamic-wrong-app: FAIL (a run that compiles source without a compiler exited 0)"
+      echo "$wo" | head -5 | sed 's/^/      /'; fail=1
+    elif ! echo "$wo" | grep -q 'this build has no compiler; cannot load [./]*src/plugin/core\.clj from source'; then
+      echo "  - allow-dynamic-wrong-app: FAIL (the refusal does not name the file and the missing compiler)"
+      echo "$wo" | head -8 | sed 's/^/      /'; fail=1
+    elif ! echo "$wo" | grep -q ':allow-dynamic'; then
+      echo "  - allow-dynamic-wrong-app: FAIL (the refusal does not point at the vouch)"
+      echo "$wo" | head -8 | sed 's/^/      /'; fail=1
+    elif echo "$wo" | grep -q 'is not bound'; then
+      echo "  - allow-dynamic-wrong-app: FAIL (a raw unbound-variable error reached the report)"
+      echo "$wo" | head -8 | sed 's/^/      /'; fail=1
+    else
+      echo "  - allow-dynamic-wrong-app: ok (the wrong vouch is refused by name)"
+    fi
+  fi
+else
+  echo "  - allow-dynamic-wrong-app: skipped (not present)"
+fi
 
 [ "$fail" = 0 ] && echo "shake smoke: passed" || echo "shake smoke: FAILED"
 exit $fail

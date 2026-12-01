@@ -35,7 +35,9 @@
         :jolt.aspects/role :test/bytes-entry-around}
   byte-callback [^bytes bs]
   (println (str "byte-callback " (pr-str (vec bs))))
-  ;; 255 narrows to signed byte -1. An empty array deliberately exercises the
-  ;; same ArrayIndexOutOfBoundsException through both plain and woven builds.
-  (aset-byte bs 1 255)
+  ;; (unchecked-byte 255) is signed byte -1; since Jolt 0.8.32 a bare 255 is
+  ;; refused as out of range, as on the JVM. An empty array deliberately
+  ;; exercises the same ArrayIndexOutOfBoundsException through both plain and
+  ;; woven builds.
+  (aset-byte bs 1 (unchecked-byte 255))
   bs)

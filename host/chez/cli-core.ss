@@ -125,13 +125,41 @@
                  diag-kw-file diag-kw-err-file))
          m))))
 
+;; The line:col a load's or eval's CompilerException names (RAW0, wrapping RAW)
+;; in place of the one LOC, the throw's own source position, ends with: the call
+;; in a def's value that threw, as clojure.main's report takes it from the
+;; exception's data, where the position the throw recorded is its top-level form.
+(define (cli-strip-position loc)
+  ;; drop up to two trailing ":<digits>" groups
+  (let loop ((s loc) (n 2))
+    (let ((i (let d ((i (string-length s)))
+               (if (and (fx>? i 0) (char-numeric? (string-ref s (fx- i 1)))) (d (fx- i 1)) i))))
+      (cond ((or (fx=? n 0) (fx=? i (string-length s))) s)
+            ((fx=? i 0) "")
+            ((char=? (string-ref s (fx- i 1)) #\:) (loop (substring s 0 (fx- i 1)) (fx- n 1)))
+            (else s)))))
+(define (cli-wrap-location raw0 raw loc)
+  (let* ((d (and (not (eq? raw0 raw))
+                 (let ((v (jolt-unwrap-throw raw0)))
+                   (and (jolt-ex-info-record? v) (jolt-ex-info-record-data v)))))
+         (l (and (pmap? d) (jolt-get d ce-kw-ref-line jolt-nil)))
+         (c (and (pmap? d) (jolt-get d ce-kw-ref-column jolt-nil))))
+    (if (and (fixnum? l) (fixnum? c))
+        (let ((pos (string-append (number->string l) ":" (number->string c)))
+              (file (if loc (cli-strip-position loc) "")))
+          (if (string=? file "") pos (string-append file ":" pos)))
+        loc)))
+
 ;; Render an uncaught jolt throw (any value, not just a Chez condition) to stderr
 ;; and exit non-zero, instead of Chez's opaque "non-condition value" dump. The
 ;; message/ex-data/cause + a mapped Clojure backtrace come from the shared
 ;; renderer (source-registry.ss); this adds the top-level source location. Under
 ;; JOLT_DIAG=edn the human report is replaced by one EDN diagnostic line.
-(define (jolt-report-uncaught raw)
-  (let ((v (jolt-unwrap-throw raw))
+(define (jolt-report-uncaught raw0)
+  ;; A load-file's CompilerException wrapper reports the throw it wraps, as
+  ;; clojure.main's report names the cause's class, message and frames.
+  (let* ((raw (jolt-load-wrap-origin raw0))
+         (v (jolt-unwrap-throw raw))
         (port (current-error-port)))
     (if (jolt-diag-machine?)
         ;; jolt-pr-readable, not jolt-pr-str: strings must be quoted so the line
@@ -145,7 +173,7 @@
                (darg (and diag (jolt-get diag diag-kw-err-arg jolt-nil)))
                (dnote (if diag (jolt-get diag diag-kw-err-note jolt-nil) jolt-nil))
                (dmacro (if diag (jolt-get diag diag-kw-err-macro jolt-nil) jolt-nil))
-               (loc (jolt-throwable-source-string raw))
+               (loc (cli-wrap-location raw0 raw (jolt-throwable-source-string raw)))
                ;; A snippet is shown only when there is a real file position to
                ;; frame. Everything else — a -e form, an unreadable path, a
                ;; runtime throw with no diagnostic — keeps the plain report.
@@ -325,10 +353,14 @@
       (lambda ()
        (jolt-with-ns-load-vars
         (lambda ()
-    (let ((result (let loop ((i 0) (result jolt-nil))
+    (let ((result (let ((locate (make-ce-locator expr)))
+                  (let loop ((i 0) (result jolt-nil))
                     (if (>= i end)
                         result
-                        (let-values (((form j) (rdr-read-form expr i end)))
+                        ;; rdr-read-top: a stray close delimiter is an
+                        ;; unmatched-delimiter error once the forms before it
+                        ;; have run, as clojure.main -e has it, not end of input
+                        (let-values (((form j) (rdr-read-top expr i end)))
                           (if (> j i)
                               (loop j (if (rdr-eof? form)
                                           result
@@ -338,10 +370,13 @@
                                           ;; use land in the same namespace. Hardcoding
                                           ;; "user" lost mappings a runtime refer added to
                                           ;; the switched-to ns (jolt#… stdin ns-switch bug).
-                                          (jolt-compile-eval-form
-                                            (maybe-quote-require-args form)
-                                            (chez-current-ns))))
-                              result))))))
+                                          (begin
+                                            (ce-enter-unpositioned! form locate expr i end #f)
+                                            ;; evaluated, as clojure.main -e does
+                                            (ce-eval-sited
+                                              (maybe-quote-require-args form)
+                                              (chez-current-ns)))))
+                              result)))))))
       (let ((s (jolt-repl-str result)))
         (when (and print? (not (string=? s "")))
           (display s) (newline))))))))))
@@ -390,6 +425,29 @@
      (jolt-cli-build-cmd? (cdr args)))
     (else #f)))
 
+;; JOLT_PROFILE (any value but an off one): instrument the whole run for
+;; jolt.profile and print its report on stderr as the process exits. Before the
+;; dispatch, so the app's namespaces are compiled with counters. jolt.profile
+;; itself is loaded first, uninstrumented, so its own code never shows up in the
+;; report. The internal worker modes are copies of this process the environment
+;; reaches too; they compile nothing of the user's and must not print a report.
+;; JOLT_PROFILE=sample runs the sampler instead (sampler.ss), which needs no
+;; compilation, so a built binary's launcher starts it the same way.
+(define (jolt-profile-init-from-env! cli-args)
+  (let ((e (getenv "JOLT_PROFILE")))
+    (when (and (string? e) (not (string=? e "")) (not (jolt-trace-env-off? e))
+               (not (and (pair? cli-args)
+                         (member (car cli-args) '("--aot-worker" "--build-worker")))))
+      (load-namespace "jolt.profile")
+      (cond
+        ((string=? e "sample") (jolt-sample-init-from-env!))
+        ;; jolt.debug's locals for the whole run; there is nothing to report
+        ((string=? e "debug") (jolt-profile-instrument! (jolt-keyword "debug")))
+        (else
+          (let ((at-exit (var-deref "jolt.profile" "report-at-exit")))
+            (when (jolt-profile-instrument! #t)
+              (jolt-add-runtime-shutdown-hook (lambda () (jolt-invoke at-exit))))))))))
+
 (define (jolt-cli-run cli-args prepare-build!)
   ;; Every entry starts in user, as clojure.main's does. The image bakes jolt.main
   ;; and jolt.deps at heap build, and loading a namespace leaves it current, so
@@ -403,6 +461,16 @@
   ;; entries. Without it a hook registered from a worker would be invisible to a
   ;; System/exit here.
   (jolt-install-exit-handler!)
+  ;; …and take SIGTERM/SIGHUP/SIGINT over on the same thread, for the same reason
+  ;; it has to be this one: nothing but a thread itself can mask a signal in it,
+  ;; so a watcher armed later — on the first shutdown hook, which a dependency may
+  ;; register from a worker — would leave the PRIMORDIAL thread unmasked and the
+  ;; kernel would deliver here, to SIG_DFL or to Chez's keyboard-interrupt
+  ;; handler, with the hooks unrun either way. A JVM arms its signal dispatcher at
+  ;; startup and answers 128+signal with the hooks run whoever registered them;
+  ;; this is the point where jolt can do the same (concurrency.ss). The other
+  ;; signals a sun.misc.Signal handler can take are claimed here too.
+  (jolt-arm-signals!)
   (guard (v (#t (jolt-report-uncaught v)))
     ;; Host faults (a condition raised outside jolt-throw) get their k / marks /
     ;; site captured HERE: a with-exception-handler runs before the stack
@@ -414,7 +482,9 @@
       (lambda (c)
         (when (serious-condition? c) (jolt-capture-fault! c))
         (raise-continuable c))
-      (lambda () (jolt-cli-dispatch cli-args prepare-build!)))
+      (lambda ()
+        (jolt-profile-init-from-env! cli-args)
+        (jolt-cli-dispatch cli-args prepare-build!)))
     ;; The JVM does not end while a non-daemon thread the program started is
     ;; still running; the shutdown hooks run after the last one finishes.
     (guard (_ (#t #f)) (jolt-await-user-threads!))
@@ -427,6 +497,21 @@
 
 (define (jolt-cli-dispatch cli-args prepare-build!)
     (cond
+      ;; --build-worker MANIFEST — internal: a `jolt build` compiling app units in
+      ;; parallel runs copies of itself with this (build.ss bld-run-jobs-parallel!).
+      ;; Ahead of everything else so a worker started in a project directory never
+      ;; resolves the project.
+      ((and (pair? cli-args) (string=? (car cli-args) "--build-worker") (pair? (cdr cli-args)))
+       (jolt-skip-exit-wait!)
+       (prepare-build!)
+       ((var-deref "jolt.host" "build-compile-worker") (cadr cli-args)))
+      ;; --aot-worker MANIFEST — internal: the run-path AOT cache compiling its
+      ;; misses off the startup path (loader.ss aot-enqueue-compile!), spawned by
+      ;; a run whose launcher set jolt-standalone-binary. Ahead of project
+      ;; resolution, like --build-worker.
+      ((and (pair? cli-args) (string=? (car cli-args) "--aot-worker") (pair? (cdr cli-args)))
+       (jolt-skip-exit-wait!)
+       ((var-deref "jolt.host" "aot-compile-worker") (cadr cli-args)))
       ;; -e EXPR [args…] — evaluate one expression and print it (blank for nil).
       ;; Each top-level form is read, compiled, and evaled in sequence so each
       ;; form is visible to the next, matching JVM load semantics. The argv after
@@ -447,6 +532,7 @@
       ;; otherwise dispatch the argv through jolt.main/-main
       (else
        (when (jolt-cli-build-cmd? cli-args)
+         (jolt-skip-exit-wait!)                ; a compiler, not the program
          (prepare-build!))
        (load-namespace "jolt.main")
        (let ((mainv (var-deref "jolt.main" "-main")))

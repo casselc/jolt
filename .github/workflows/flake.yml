@@ -1,8 +1,20 @@
 name: flake
 
+# A PR branch used to run this twice per push (push + pull_request), and
+# macos-latest is a capacity-constrained pool: when it is short, queued jobs
+# are dropped with "The job was not acquired by Runner of type hosted even
+# after multiple attempts" and show as cancelled 25-50 minutes later, having
+# run no step at all. So branches are checked through their PR only, main on
+# every push, and a newer push to the same PR cancels the queued one instead
+# of competing with it for a runner.
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: flake-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -28,7 +40,13 @@ jobs:
           submodules: recursive
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@v19
+        uses: DeterminateSystems/nix-installer-action@v22
+        with:
+          # v21 flipped this default from false to true, which would install
+          # Determinate Nix and log in to FlakeHub instead of installing
+          # upstream Nix. Pinned to what v19 did here, so this bump changes the
+          # Node runtime and nothing else. Dropping the line adopts Determinate.
+          determinate: false
 
       - name: Check the flake and formatting
         run: |
@@ -69,7 +87,7 @@ jobs:
             "$out/bin/jolt" -e '(System/getenv "SSL_CERT_FILE")' | tr -d '"')"
           test -r "$cert"
 
-          # The Maven dependency makes the resolver download and unzip a jar.
+          # The Maven dependency makes the resolver download and extract a jar.
           # The local Git dependency drives jolt.deps through its git shell-out
           # without adding another network dependency to this CI check.
           gitdep="$tmp/gitdep"

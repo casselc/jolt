@@ -6,6 +6,7 @@
 ;;   chez --script host/chez/run-inline-body.ss
 (import (chezscheme))
 (load "host/chez/run-gate-harness.ss")
+(load "host/chez/gate-private-tmpdir.ss")
 
 (define set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
@@ -194,21 +195,22 @@
 (gate-check "a shadowing inner binder still shadows after the splice"
             (ilg-call "(fn [] (let [a 100] (ilg-shadow a)))") "202")
 
-;; 5. an ARRAY-HINTED callee is not a candidate at all. ^doubles/^longs/^ints
-;;    type their local through the arity (numeric/arity-env reads :ahints off
-;;    it), and a spliced body has no arity: :nhints survive as a coerce-node on
-;;    the wrapping let, but nothing says "this local is a flvector", so the copy
-;;    falls off the unboxed path. Caught by bench/arrays going 229.7 -> 1272.6ms
-;;    when :loop became spliceable and dot's (aget a i) started emitting jolt-nth
-;;    instead of flvector-ref -- a 5.4x regression that every behavioural gate
-;;    passed, because the answers were all still right.
-;;
-;;    Asserted on the name (the call survives) rather than on flvector-ref, so it
-;;    pins the refusal itself and not the emission that happens to follow from it.
+;; 5. an ARRAY-HINTED callee splices and its copy stays on the typed path.
+;;    The splice binds each ^doubles/^longs/... param under a :coerce of its
+;;    kind, the same carrier a ^double/^long param and an array-hinted let use,
+;;    so the numeric pass types the copy's local. Before that carrier existed
+;;    these fns were refused outright: when :loop became spliceable, dot's
+;;    (aget a i) emitted jolt-nth in every copy and bench/arrays went 229.7 ->
+;;    1272.6ms while every behavioural gate passed. So this asserts the
+;;    emission, not only the answer.
 (evals "(defn ilg-adot ^double [^doubles v ^long n] (loop [i 0 acc 0.0] (if (< i n) (recur (inc i) (+ acc (aget v i))) acc)))")
 (ilg-emit "(defn ilg-adot ^double [^doubles v ^long n] (loop [i 0 acc 0.0] (if (< i n) (recur (inc i) (+ acc (aget v i))) acc)))")
-(gate-check "an array-hinted callee is never spliced"
-            (gate-sub? (ilg-emit "(defn ilg-uses-adot [v] (ilg-adot v 4))") "ilg-adot") #t)
+(let ((e (ilg-emit "(defn ilg-uses-adot [v] (ilg-adot v 4))")))
+  (gate-check "an array-hinted callee is spliced" (gate-sub? e "ilg-adot") #f)
+  (gate-check "...and its copy reads the flvector unboxed" (gate-sub? e "flvector-ref") #t)
+  (gate-check "...never through jolt-nth" (gate-sub? e "jolt-nth") #f))
+(gate-check "...and answers what the call did"
+            (ilg-call "(fn [] (ilg-adot (double-array [1.0 2.0 3.0 4.0]) 4))") "10.0")
 
 (set-direct-link-flag! #f)
 (set-optimize! #f)
@@ -232,12 +234,28 @@
 
 (evals "(defn ilg-hinted [^ILGPt p] (:x p))")
 (ilg-emit "(defn ilg-hinted [^ILGPt p] (:x p))")
-(gate-check "the hinted callee bare-indexes its own field read"
-            (gate-sub? (ilg-emit "(defn ilg-hinted [^ILGPt p] (:x p))") "jrec2-f0") #t)
+;; ...but a declaration is not a proof: Clojure's (:x p) answers a map's :x, or
+;; nil, whatever p is hinted. So the hinted body runs under a type test on p --
+;; the proven branch bare-indexes, anything else takes the generic lookup.
+(let ((e (ilg-emit "(defn ilg-hinted [^ILGPt p] (:x p))")))
+  (gate-check "the hinted callee bare-indexes its own field read" (gate-sub? e "jrec2-f0") #t)
+  (gate-check "...under a type test on the param" (gate-sub? e "(eq? (jrec-desc") #t)
+  (gate-check "...with the generic lookup for any other value" (gate-sub? e "jolt-kw-get-site") #t))
+(gate-check "a map passed to the hinted fn reads as a map"
+            (ilg-call "(fn [] (ilg-hinted {:x 42}))") "42")
+(gate-check "...and nil reads nil" (ilg-call "(fn [] (ilg-hinted nil))") "nil")
 (let ((e (ilg-emit "(defn ilg-uses-hinted [] (ilg-hinted ilg-pt))")))
   (gate-check "the hinted callee is spliced" (gate-sub? e "ilg-hinted") #f)
   (gate-check "a spliced ^Record param still bare-indexes" (gate-sub? e "jrec2-f0") #t)
-  (gate-check "and leaves no generic lookup behind" (gate-sub? e "jolt-get") #f))
+  (gate-check "...under the same test" (gate-sub? e "(eq? (jrec-desc") #t))
+;; an argument inference PROVES is that record answers the test at compile time:
+;; the guard folds away and only the bare-index read is left. p escapes into the
+;; result so scalar-replace keeps the record (and the read) rather than folding
+;; (:x (->ILGPt a 2)) to a.
+(let ((e (ilg-emit "(defn ilg-uses-proven [a] (let [p (->ILGPt a 2)] [p (ilg-hinted p)]))")))
+  (gate-check "a proven argument folds the test" (gate-sub? e "(eq? (jrec-desc") #f)
+  (gate-check "...and bare-indexes" (gate-sub? e "jrec2-f0") #t)
+  (gate-check "...with no generic lookup left" (or (gate-sub? e "jolt-get") (gate-sub? e "jolt-kw-get-site")) #f))
 
 ;; control: the SAME code without the hint. Nothing types the local, so the
 ;; spliced read is generic -- which is what the rows above measure.
@@ -245,7 +263,8 @@
 (ilg-emit "(defn ilg-unhinted [p] (:x p))")
 (let ((e (ilg-emit "(defn ilg-uses-unhinted [] (ilg-unhinted ilg-pt))")))
   (gate-check "control: no hint, no bare index" (gate-sub? e "jrec2-f0") #f)
-  (gate-check "control: no hint, generic lookup" (gate-sub? e "jolt-get") #t))
+  ;; generic = the keyword-invoke site lookup, never a static field accessor
+  (gate-check "control: no hint, generic lookup" (gate-sub? e "jolt-kw-get-site") #t))
 
 ;; --- a spliced fn literal still travels in a state image (jolt-giqc) --------
 ;; A closure is written to an image through its RECORDED SOURCE: the back end
@@ -293,7 +312,7 @@
   (gate-check "spliced closure over a renamed local is writable"
               (jolt-count (jolt-invoke1 image-scan clo)) 0)
   (gate-check "and restores to the same answer"
-              (ilg-call-restored clo "/tmp/jolt-gate-ilg-live.fasl" 5) 115))
+              (ilg-call-restored clo (string-append (host-temp-dir) "/jolt-gate-ilg-live.fasl") 5) 115))
 
 ;; 2. a CONSTANT argument. Copy propagation folds it into the body, so the
 ;;    compiled closure captures nothing at all and there is no variable left for
@@ -306,13 +325,13 @@
   (gate-check "spliced closure over a folded constant is writable"
               (jolt-count (jolt-invoke1 image-scan clo)) 0)
   (gate-check "and restores to the same answer"
-              (ilg-call-restored clo "/tmp/jolt-gate-ilg-const.fasl" 5) 115))
+              (ilg-call-restored clo (string-append (host-temp-dir) "/jolt-gate-ilg-const.fasl") 5) 115))
 
 ;; 3. the capture list is only emitted when the copy actually differs. An
 ;;    un-spliced literal registers exactly as it always did -- the registry
 ;;    defaults the live names to the source names, and defaulting is `eq?`, so
 ;;    this reads whether the fifth argument was emitted at all.
-(let ((reg (image-fn-form-lookup "jfn$ilglib$ilg-mk$0")))
+(let ((reg (image-fn-form-lookup "jfn$ilglib/ilg-mk$0")))
   (gate-check "the callee's own literal is registered" (vector? reg) #t)
   (gate-check "an un-spliced registration carries no capture list"
               (eq? (vector-ref reg 2) (vector-ref reg 3)) #t))
@@ -328,7 +347,11 @@
 (jolt-compile-eval "(do (defn sysmk [n] (fn [y] (+ n y))))" "jolt.ilgsys")
 (ilg-emit-ns "(defn sysmk [n] (fn [y] (+ n y)))" "jolt.ilgsys")
 (let ((e (ilg-emit-ns "(defn ilg-uses-sys [q] (jolt.ilgsys/sysmk q))" "ilgapp")))
-  (gate-check "a system-namespace callee is still spliced" (gate-sub? e "sysmk") #f)
+  ;; nothing names the callee's var: the spliced literal's registration still
+  ;; carries the class its code compiles into, jolt.ilgsys$sysmk$fn__N, which
+  ;; is the callee's
+  (gate-check "a system-namespace callee is still spliced" (gate-sub? e "\"sysmk\"") #f)
+  (gate-check "...and its literal keeps the callee's class" (gate-sub? e "jolt.ilgsys$sysmk$fn__") #t)
   (gate-check "and its literal is registered, like any other"
               (gate-sub? e "image-register-fn-form!") #t))
 ;;    the same shape from an ordinary namespace, so the pair reads as one rule
@@ -338,7 +361,7 @@
   (gate-check "and its literal IS registered"
               (gate-sub? e "image-register-fn-form!") #t))
 
-(let ((reg (image-fn-form-lookup "jfn$ilgapp$ilg-app-live$0")))
+(let ((reg (image-fn-form-lookup "jfn$ilgapp/ilg-app-live$0")))
   (gate-check "a spliced literal is registered at all" (vector? reg) #t)
   (when (vector? reg)
     (gate-check "a spliced registration carries one"

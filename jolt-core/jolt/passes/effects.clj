@@ -9,8 +9,7 @@
   Summaries are recomputed at :plain, :woven, and :optimized checkpoints.  The
   authoritative state lives on the compilation unit, not on IR nodes: inlining
   and scalar replacement are allowed to replace nodes wholesale."
-  (:require [clojure.java.io :as io]
-            [jolt.aspect-contracts :as aspect-contracts]
+  (:require [jolt.aspect-contracts :as aspect-contracts]
             [jolt.canonical-edn :as canonical]
             [jolt.ir :refer [reduce-ir-children closed-world-opt-out?]]))
 
@@ -299,6 +298,26 @@
      [(as-summary (summarize-eval node)
                   (top-level-subject identity-node source-id) true)])))
 
+;; A changed subject is a hard failure for a `jolt build` unit (and for a
+;; hand-built test unit with no cell). A session unit compiles the same source
+;; more than once by design (a reload, a retry after a record type registers,
+;; the AOT cache replaying a load), each time against different resolution
+;; state, so there the later observation replaces the earlier one.
+(defn- strict-unit? [unit]
+  (let [cell (get unit :effect-strict?)]
+    (or (nil? cell) (boolean @cell))))
+
+;; One reader form can reach the pipeline as several compiled roots that share
+;; its position (the ns form's create-ns, reset-meta! and refer calls). The
+;; driver numbers them while it compiles them, which keeps them distinct
+;; subjects with the same identity in every phase.
+(defn- with-form-piece [unit summary]
+  (let [piece (some-> (get unit :effect-form-piece) deref)
+        s (get summary :subject)]
+    (if (and piece (= :top-level-form (get s :kind)))
+      (assoc summary :subject (assoc s :piece piece))
+      summary)))
+
 (defn record-phase!
   "Record node's direct summaries at phase. Repeated identical observation is
   idempotent. A different summary for the same phase/subject is a compiler
@@ -329,7 +348,8 @@
                                      ;; carry no position; retain their historical
                                      ;; scratch replacement behavior.
                                      (when (and (source-identified-subject? s)
-                                                (not= prior summary))
+                                                (not= prior summary)
+                                                (strict-unit? unit))
                                        (throw
                                          (ex-info
                                            (str
@@ -343,7 +363,7 @@
                                      (if (= prior summary) m (assoc m s summary)))
                                    (assoc m s summary))))
                              (get all phase {})
-                             summaries))))
+                             (map #(with-form-piece unit %) summaries)))))
      (swap! (:effect-reports unit) dissoc phase)
      summaries)))
 
@@ -424,6 +444,14 @@
     ;; closed world. Fail conservatively instead of selecting map iteration
     ;; order and attributing another definition's behavior to the call.
     (when (= 1 (count matches)) (first matches))))
+
+;; Runtime helpers the optimizer itself introduces. They are not calls the
+;; source made, so without a declaration every one would read as a new
+;; unresolved callee in the optimized phase. Each is a pure test with no user
+;; dispatch. jolt.host/rec-type? is the record-hint guard jolt.passes.types.narrow
+;; wraps a hinted body in (Jolt 0.8.32). A build's own declarations win.
+(def ^:private compiler-intrinsics
+  {"jolt.host/rec-type?" {:effects #{}}})
 
 (defn- declaration-index [declarations]
   (let [unsorted
@@ -552,7 +580,8 @@
   (when-not (contains? phases phase)
     (throw (ex-info "unknown Jolt effect-analysis phase" {:phase phase})))
   (let [roots (get @(:effect-phase-roots unit) phase {})
-        closed (close-fixpoint roots @(:effect-declarations unit))
+        closed (close-fixpoint roots (merge compiler-intrinsics
+                                            @(:effect-declarations unit)))
         summaries (mapv (fn [s]
                           (let [closure (get s :closure)]
                             {:subject (get s :subject)
@@ -587,6 +616,55 @@
       (conj {:rule :jolt.rule/phase-subjects-stable
              :from from :to to :added added}))))
 
+(defn- closure-difference
+  "What BEFORE's closure has under K that AFTER's lacks."
+  [before after k]
+  (remove (get after k #{}) (get before k #{})))
+
+(defn- difference-finding [rule subject label xs sorted?]
+  (when (seq xs)
+    {:rule rule :subject subject
+     label (if sorted? (vec (sort-by pr-str xs)) (vec xs))}))
+
+;; What weaving or optimizing lost of the source's behavior. Only a transition
+;; that starts at :plain is held to it.
+(defn- lost-findings [subject ac bc]
+  [(difference-finding :jolt.rule/plain-effect-preserved subject :missing
+                       (closure-difference ac bc :effects) false)
+   (difference-finding :jolt.rule/plain-unknown-witness-preserved subject :missing
+                       (closure-difference ac bc :unknown-witnesses) true)
+   (difference-finding :jolt.rule/plain-unresolved-call-preserved subject :missing
+                       (closure-difference ac bc :unresolved) true)])
+
+;; What the optimizer added. A concrete effect counts only when the earlier
+;; summary was not already unknown (top).
+(defn- added-findings [subject ac bc]
+  (let [known? (not (get ac :unknown?))]
+    [(difference-finding :jolt.rule/optimization-adds-no-effect subject :added
+                         (when known? (closure-difference bc ac :effects)) false)
+     (difference-finding :jolt.rule/optimization-adds-no-unknown-witness subject :added
+                         (closure-difference bc ac :unknown-witnesses) true)
+     (difference-finding :jolt.rule/optimization-adds-no-unresolved-call subject :added
+                         (closure-difference bc ac :unresolved) true)
+     (when (and known? (get bc :unknown?))
+       {:rule :jolt.rule/optimization-adds-no-unknown :subject subject})]))
+
+(defn- aspect-site-finding [subject ac bc]
+  (when (not= (get ac :aspect-sites) (get bc :aspect-sites))
+    {:rule :jolt.rule/aspect-sites-preserved
+     :subject subject
+     :before (get ac :aspect-sites)
+     :after (get bc :aspect-sites)}))
+
+(defn- subject-findings [from to subject ac bc]
+  (let [optimized? (= to :optimized)]
+    (remove nil?
+            (concat
+              (when (= from :plain) (lost-findings subject ac bc))
+              (when optimized? (added-findings subject ac bc))
+              (when (and optimized? (= from :woven))
+                [(aspect-site-finding subject ac bc)])))))
+
 (defn verify-transition!
   "Verify semantic preservation between phase reports. Plain effects must remain
   possible after weaving. Optimization may refine a may-analysis by removing
@@ -600,69 +678,27 @@
         findings
         (reduce
           (fn [out subject]
-            (let [ac (get-in a [subject :closure])
-                  bc (get-in b [subject :closure])
-                  missing (if (= from :plain)
-                            (remove (get bc :effects) (get ac :effects))
-                            [])
-                  added (if (and (= to :optimized) (not (get ac :unknown?)))
-                          (remove (get ac :effects) (get bc :effects))
-                          [])
-                  missing-witnesses
-                  (if (= from :plain)
-                    (remove (get bc :unknown-witnesses #{})
-                            (get ac :unknown-witnesses #{}))
-                    [])
-                  added-witnesses
-                  (if (= to :optimized)
-                    (remove (get ac :unknown-witnesses #{})
-                            (get bc :unknown-witnesses #{}))
-                    [])
-                  missing-unresolved
-                  (if (= from :plain)
-                    (remove (get bc :unresolved #{}) (get ac :unresolved #{}))
-                    [])
-                  added-unresolved
-                  (if (= to :optimized)
-                    (remove (get ac :unresolved #{}) (get bc :unresolved #{}))
-                    [])
-                  sites-changed (and (= from :woven) (= to :optimized)
-                                     (not= (get ac :aspect-sites)
-                                           (get bc :aspect-sites)))
-                  new-unknown (and (= to :optimized)
-                                   (not (get ac :unknown?))
-                                   (get bc :unknown?))]
-              (cond-> out
-                (seq missing) (conj {:rule :jolt.rule/plain-effect-preserved
-                                     :subject subject :missing (vec missing)})
-                (seq added) (conj {:rule :jolt.rule/optimization-adds-no-effect
-                                   :subject subject :added (vec added)})
-                (seq missing-witnesses)
-                (conj {:rule :jolt.rule/plain-unknown-witness-preserved
-                       :subject subject
-                       :missing (vec (sort-by pr-str missing-witnesses))})
-                (seq added-witnesses)
-                (conj {:rule :jolt.rule/optimization-adds-no-unknown-witness
-                       :subject subject
-                       :added (vec (sort-by pr-str added-witnesses))})
-                (seq missing-unresolved)
-                (conj {:rule :jolt.rule/plain-unresolved-call-preserved
-                       :subject subject
-                       :missing (vec (sort-by pr-str missing-unresolved))})
-                (seq added-unresolved)
-                (conj {:rule :jolt.rule/optimization-adds-no-unresolved-call
-                       :subject subject
-                       :added (vec (sort-by pr-str added-unresolved))})
-                sites-changed (conj {:rule :jolt.rule/aspect-sites-preserved
-                                     :subject subject
-                                     :before (get ac :aspect-sites)
-                                     :after (get bc :aspect-sites)})
-                new-unknown (conj {:rule :jolt.rule/optimization-adds-no-unknown
-                                   :subject subject}))))
+            (into out (subject-findings from to subject
+                                        (get-in a [subject :closure])
+                                        (get-in b [subject :closure]))))
           (subject-coverage-findings from to a b)
           subjects)]
     (swap! (:effect-findings unit) into findings)
     findings))
+
+;; What the optimizer ADDS is reported, not refused. The 0.8.32 passes rewrite
+;; a call into a guarded specialization that names runtime helpers and core
+;; fns the source never called (jolt.passes.loop-maps, the fused transducers,
+;; guarded inlining), each beside the original call as its fallback, so a
+;; subject's optimized closure legitimately grows. What stays a hard failure is
+;; everything about what the source and the weave promised: a plain effect,
+;; witness or unresolved call that goes missing, a changed aspect-site set, and
+;; a subject or phase that disappears. The build report counts these per rule.
+(def ^:private advisory-rules
+  #{:jolt.rule/optimization-adds-no-effect
+    :jolt.rule/optimization-adds-no-unknown
+    :jolt.rule/optimization-adds-no-unknown-witness
+    :jolt.rule/optimization-adds-no-unresolved-call})
 
 (defn verify-phases!
   "Finalize and verify every currently recorded compiler phase."
@@ -673,16 +709,20 @@
                 (when (empty? (get (phase-report unit phase) :summaries))
                   {:rule :jolt.rule/phase-has-subjects :phase phase}))
               [:plain :woven :optimized])
-        findings (into (vec empty-phases)
-                       (into (verify-transition! unit :plain :woven)
-                             (verify-transition! unit :woven :optimized)))]
+        all (into (vec empty-phases)
+                  (into (verify-transition! unit :plain :woven)
+                        (verify-transition! unit :woven :optimized)))
+        findings (vec (remove #(contains? advisory-rules (get % :rule)) all))
+        advisories (filter #(contains? advisory-rules (get % :rule)) all)]
     (when (seq findings)
       (throw (ex-info "Jolt effect-analysis phase invariant failed"
                       {:findings findings})))
-    {:schema 1
-     :analysis "jolt.effects/verification-v1"
-     :phases [:plain :woven :optimized]
-     :findings []}))
+    (cond-> {:schema 1
+             :analysis "jolt.effects/verification-v1"
+             :phases [:plain :woven :optimized]
+             :findings []}
+      (seq advisories)
+      (assoc :advisories (into (sorted-map) (frequencies (map :rule advisories)))))))
 
 (defn- ordered-set [xs]
   (vec (sort-by pr-str xs)))
@@ -747,7 +787,7 @@
 (defn publish-build-report!
   "Atomically publish prepared effect evidence after the output artifact exists."
   [path report]
-  (when-let [parent (.getParentFile (io/file path))]
+  (when-let [parent (.getParentFile (java.io.File. path))]
     (.mkdirs parent))
   ;; Jolt's spit owns sibling-temp creation, flush, and atomic replacement.
   (spit path (str (canonical/canonical-str report) "\n"))

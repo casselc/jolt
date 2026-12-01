@@ -21,7 +21,9 @@
   in both directions. Grenadine expands the dependency tree, builds effective
   POMs, and compares Maven versions; files are fetched by jolt itself over
   HTTPS (jolt.mvn-http);
-  git and unzip still shell out through jolt.host/sh (nothing here touches the JVM)."
+  git runs as a subprocess (jolt.deps.io/sh, no shell); a jar is a source root read in
+  place through its central directory, never extracted (nothing here touches
+  the JVM)."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
             [grenadine.expander :as expander]
@@ -29,32 +31,20 @@
             [grenadine.require-deps :as required]
             [grenadine.version :as grenadine.version]
             [jolt.deps.edn :as dedn]
+            [jolt.deps.declarations :as decl]
             [jolt.deps.ext :as ext]
+            [jolt.deps.min-version :as minv]
+            [jolt.deps.git :as git]
+            [jolt.deps.cp :as scp]
+            [jolt.deps.library :as library :refer [info-roots manifest-info read-edn]]
+            [jolt.deps.path :refer [abspath canonical-path]]
+            [jolt.main.natives :as natives]
+            [jolt.deps.io :refer [getenv home-dir file-exists? mkdirs! rm-f mv! tmp-dir warn warn-once
+                                  sanitize]]
             [jolt.mvn-http :as http]))
 
 (defonce ^:private required-state
   (atom {:coordinates {} :namespaces {}}))
-
-;; --- small host seams -------------------------------------------------------
-;; An env var set to the empty string reads as UNSET — `FOO= cmd` is the usual
-;; way to clear a variable for one command, and treating "" as a value would
-;; turn that into "set to nothing".
-(defn- getenv [n] (let [v (jolt.host/getenv n)] (when-not (str/blank? v) v)))
-(defn- file-exists? [p] (jolt.host/file-exists? p))
-(defn- sh [cmd] (jolt.host/sh cmd))           ; exit code, inherits stdout/stderr
-
-;; The filesystem seams. These used to be shell commands (`mkdir -p`, `mv`,
-;; `rm -f`, `rm -rf`, `test -nt`, `find`), which is a POSIX assumption jolt.host/sh
-;; does not carry: on Windows it runs the string through cmd.exe, where `mkdir -p
-;; a/b` creates a directory named `-p` and the rest are not commands at all. Every
-;; one of these is now a filesystem call, so the only subprocesses left in this
-;; namespace are the two real external programs, git and unzip.
-(defn- mkdirs! [p] (jolt.host/mkdirs! p))     ; mkdir -p; true if p ends up a dir
-(defn- rm-f [p] (jolt.host/delete-file! p))   ; absent is success
-(defn- rm-rf [p] (jolt.host/delete-tree! p))
-(defn- mv! [from to] (jolt.host/rename-file! from to))
-(defn- file-mtime [p] (jolt.host/file-mtime p))   ; epoch ms, 0 when absent
-(defn- touch! [p] (spit p ""))                ; the markers are all empty files
 
 (defn- find-file
   "Walk `dir` for the first entry whose NAME satisfies `pred`, returning its
@@ -70,56 +60,6 @@
                      (find-file p pred)))
                 entries)))))
 
-(defn- tmp-dir
-  "A directory for scratch files. /tmp is not universal — Windows has no such
-  path, and %TEMP% is where a temporary file goes there."
-  []
-  (let [d (or (getenv "TMPDIR") (getenv "TEMP") (getenv "TMP") "/tmp")]
-    (str/replace d #"[/\\]+$" "")))
-
-(defn- sh-out*
-  "Run a shell command, capturing stdout and stderr separately:
-  {:exit n :out s :err s}. Captures through temp files (jolt.host/sh inherits
-  stdio), which is also how a command's output gets discarded portably — there
-  is no /dev/null to redirect to everywhere jolt runs."
-  [cmd]
-  (let [stamp (str (System/currentTimeMillis) "-" (rand-int 100000))
-        out-f (str (tmp-dir) "/jolt-deps-" stamp ".out")
-        err-f (str (tmp-dir) "/jolt-deps-" stamp ".err")
-        code (sh (str cmd " > " (pr-str out-f) " 2> " (pr-str err-f)))
-        read-f (fn [p] (when (file-exists? p) (str/trim (slurp p))))
-        r {:exit code :out (read-f out-f) :err (read-f err-f)}]
-    (rm-f out-f)
-    (rm-f err-f)
-    r))
-
-(defn- warn [& xs] (binding [*out* *err*] (println (str "[jolt.deps] " (apply str xs)))))
-
-;; --- retrying the network steps ---------------------------------------------
-;; A git command that talks to a remote fails transiently more often than not — a
-;; reset, a rate limit, a DNS blip — and the cost of finding out is one more
-;; round trip. The HTTPS fetch already works this way (jolt/mvn_http.clj); these
-;; are the git-side equivalents, and they matter for the same reason: a flake
-;; here fails a whole build, and a release with it.
-(def ^:private net-attempts 3)
-;; Deliberately short, same reasoning as the fetch's: this sits in front of a
-;; developer waiting on a build, and the failures it covers clear in well under a
-;; second. A long backoff trades a rare recovery for a guaranteed stall on the
-;; genuinely-unreachable case.
-(def ^:private net-backoff-ms [200 600])
-
-(defn- with-net-retries
-  "Call ATTEMPT until `ok?` accepts its result, at most net-attempts times, with
-  a short backoff between. Returns the LAST result either way — still a failing
-  one when the cap is reached, so the caller reports the failure it actually got
-  rather than treating the cap as a different kind of answer."
-  [ok? attempt]
-  (loop [n 1]
-    (let [r (attempt)]
-      (if (or (ok? r) (>= n net-attempts))
-        r
-        (do (when-let [ms (nth net-backoff-ms (dec n) nil)] (Thread/sleep ms))
-            (recur (inc n)))))))
 ;; Progress / informational lines (fetching, using-cache, skipping, added-natives)
 ;; print only when JOLT_DEBUG is set — otherwise a routine run (e.g. a ys-generated
 ;; program pulling a native-declaring lib) barfs them on every invocation. Genuine
@@ -167,297 +107,41 @@
                                      missed)))
             {:unresolved (mapv #(select-keys % [:coord :version :detail]) missed)}))))
 
-;; A project file is edn that also carries CODE: a :tasks body is a form jolt
-;; evaluates, and the ones people write are full of reader macros —
-;; (run 'clean), (require '[app.core]), @(future …), a `~ template. So the
-;; reader here is the source one with *read-eval* off, which is what babashka
-;; reads a bb.edn with and the only reader that takes those.
-;;
-;; clojure.edn cannot: EDN has no quote and no deref, and refuses ' @ ` ~
-;; outright. It only appeared to work while jolt's edn mode still honored the
-;; source reader macros, and the moment that seam was made strict (#905) a task
-;; body holding an @ stopped reading at all. *read-eval* false is the piece
-;; worth keeping from the edn reading — a project file must not evaluate
-;; anything at READ time.
-(defn- read-edn [path]
-  (when (file-exists? path)
-    (try (binding [*read-eval* false] (read-string (slurp path)))
-         (catch :default e
-           (throw (ex-info (str path ": " (ex-message e)) {:path path :error e}))))))
-
-(defn- ascii-alpha? [c]
-  (let [n (int c)]
-    (or (<= (int \A) n (int \Z))
-        (<= (int \a) n (int \z)))))
-
-(defn- path-separator? [c] (or (= c \/) (= c \\)))
-
-(defn- native-path-kind-for
-  "Classify P without touching the filesystem. Windows has four useful forms:
-  drive-absolute (C:/x), UNC/device (//server/share, //?/C:/x), root-relative
-  (/x), and drive-relative (C:x). The last one depends on Windows' hidden
-  per-drive current directory, which the source launcher cannot preserve after
-  it changes directory, so the resolver rejects it rather than inventing a
-  different path."
-  [windows? p]
-  (let [n (count p)
-        drive? (and (>= n 2) (ascii-alpha? (nth p 0)) (= \: (nth p 1)))
-        sep0? (and (pos? n) (path-separator? (nth p 0)))]
-    (cond
-      (not windows?) (if (str/starts-with? p "/") :absolute :relative)
-      drive? (if (and (>= n 3) (path-separator? (nth p 2)))
-               :absolute
-               :drive-relative)
-      sep0? (if (and (>= n 2) (path-separator? (nth p 1)))
-              :absolute
-              :root-relative)
-      :else :relative)))
-
-(defn- windows? []
-  (str/includes? (str/lower-case (or (System/getProperty "os.name") "")) "win"))
-
-(defn- windows-drive-prefix? [p]
-  (and (>= (count p) 2)
-       (ascii-alpha? (nth p 0))
-       (= \: (nth p 1))))
-
-(defn- root-relative-for [dir p]
-  (cond
-    (windows-drive-prefix? dir) (str (subs dir 0 2) p)
-    (= :absolute (native-path-kind-for true dir))
-    (str (if (and (> (count dir) 2)
-                  (path-separator? (nth dir (dec (count dir)))))
-           (subs dir 0 (dec (count dir)))
-           dir)
-         p)
-    :else p))
-
-(defn- abspath-for [windows? dir p]
-  (case (native-path-kind-for windows? p)
-    :absolute p
-    :root-relative (root-relative-for dir p)
-    :drive-relative
-    (throw (ex-info (str "drive-relative path " (pr-str p)
-                         " is ambiguous; use a drive-absolute path such as C:/path")
-                    {:path p :kind :drive-relative}))
-    (str dir "/" p)))
-
-(defn- abspath [dir p]
-  (abspath-for (windows?) dir p))
-
-;; --- git cache --------------------------------------------------------------
-;; jolt's own clone cache. $GITLIBS (the tools.gitlibs location knob) is
-;; respected for WHERE the cache lives — under a jolt/ subdir so tools.gitlibs'
-;; own _repos/ and libs/ namespaces are never written to. JOLT_GITLIBS_DIR
-;; pins an exact directory.
-(defn- gitlibs-dir
-  ([] (gitlibs-dir (getenv "JOLT_GITLIBS_DIR")
-                   (getenv "GRENADINE_GITLIBS_DIR")
-                   (getenv "GITLIBS")
-                   (getenv "HOME")))
-  ([jolt-cache grenadine-cache gitlibs home]
-   (or jolt-cache
-       (when grenadine-cache (str grenadine-cache "/jolt"))
-       (when gitlibs (str gitlibs "/jolt"))
-       (str (or home ".") "/.jolt/gitlibs"))))
-
-(defn- alnum? [c]
-  (let [n (int c)]
-    (or (and (>= n 48) (<= n 57))     ; 0-9
-        (and (>= n 65) (<= n 90))     ; A-Z
-        (and (>= n 97) (<= n 122))))) ; a-z
-(defn- sanitize [s]
-  (str/join (map (fn [c] (if (or (alnum? c) (= c \.) (= c \-)) c \_)) (seq s))))
-
-(defn- gitlibs-shared-checkout
-  "An existing tools.gitlibs checkout for lib@sha ($GITLIBS or ~/.gitlibs,
-  layout libs/<group>/<name>/<sha>) — reused read-only when the JVM toolchain
-  already fetched this dep. jolt never writes there: tools.gitlibs keeps its
-  own bookkeeping (_repos bare clones + worktrees) that a foreign writer could
-  corrupt, so jolt's own fetches go to its cache below."
-  [lib sha]
-  (when (and lib (namespace lib))
-    (let [base (or (getenv "GRENADINE_GITLIBS_DIR")
-                   (getenv "GITLIBS")
-                   (str (or (getenv "HOME") ".") "/.gitlibs"))
-          dir (str base "/libs/" (namespace lib) "/" (name lib) "/" sha)]
-      (when (file-exists? dir) dir))))
-
-(defn- full-sha? [s] (and (string? s) (= 40 (count s)) (re-matches #"[0-9a-f]+" s)))
-
-(defn- git-coord
-  "A git coordinate with tools.deps' legacy spellings folded into the namespaced
-  keys. deps.edn files in the wild still write :sha and :tag — malli pins
-  spec-alpha2 as {:git/url … :sha …} — and tools.deps accepts both, so a
-  coordinate that resolves there has to resolve here. The namespaced key wins if
-  both are somehow present."
-  [coord]
-  (cond-> coord
-    (and (:sha coord) (not (:git/sha coord))) (assoc :git/sha (:sha coord))
-    (and (:tag coord) (not (:git/tag coord))) (assoc :git/tag (:tag coord))))
-
-(defn- resolve-git-tag
-  "Resolve a tag via git ls-remote to [commit-sha tag-object-sha]. An annotated
-  tag carries both: the peeled ^{} ref is the commit it points at, the unpeeled
-  ref is the tag object itself. A deps.edn may pin EITHER — `git ls-remote`
-  prints the tag object for refs/tags/X, so that is what a coordinate written
-  from its output holds (cognitect-labs/test-runner v0.5.0 is one), and
-  tools.deps accepts both. tag-object-sha is nil for a lightweight tag, where
-  the two coincide. Cached under the gitlibs dir as one line of two tokens —
-  the commit, then the tag object or \"-\" when there is none. A one-token file
-  is what an older jolt wrote, which recorded only the commit; it is re-resolved
-  rather than trusted, so a coordinate pinning the tag object is not rejected
-  off a cache that predates knowing about it."
-  [url tag]
-  (let [cache (str (gitlibs-dir) "/tags/" (sanitize url) "/" (sanitize tag))]
-    (if-let [cached (when (file-exists? cache)
-                      (let [[commit obj] (str/split (str/trim (slurp cache)) #"\s+")]
-                        (when obj [commit (when (not= obj "-") obj)])))]
-      cached
-      ;; "the tag is not there" and "we could not go look" are different answers.
-      ;; Collapsing them reported a transient ls-remote failure — a reset, a rate
-      ;; limit, an unreachable host — as a tag that does not exist, which sends
-      ;; the reader to the repository and the pin instead of to the fetch. (The
-      ;; v0.7.7 release failed this way against a tag two weeks old.) Same
-      ;; distinction the Maven path makes below, and for the same reason.
-      (let [{:keys [exit out err]}
-            (with-net-retries #(zero? (:exit %))
-              #(sh-out* (str "git ls-remote " (pr-str url) " "
-                             (pr-str (str "refs/tags/" tag)) " "
-                             (pr-str (str "refs/tags/" tag "^{}")))))]
-        (when-not (zero? exit)
-          (throw (ex-info (str "git dep: could not list " url " (git ls-remote exited "
-                               exit " after " net-attempts " attempts"
-                               (when-not (str/blank? err)
-                                 (str ": " (first (str/split-lines err))))
-                               ")")
-                          {:type :jolt.deps/git-ls-remote-failed
-                           :url url :tag tag :exit exit :err err :attempts net-attempts})))
-        (let [lines (str/split-lines (or out ""))
-              parse (fn [suffix]
-                      (some (fn [l] (let [[sha ref] (str/split l #"\s+")]
-                                      (when (and ref (str/ends-with? ref suffix)) sha)))
-                            lines))
-              peeled (parse "^{}")
-              obj (parse (str "refs/tags/" tag))
-              commit (or peeled obj)
-              obj (when (and peeled obj (not= peeled obj)) obj)]
-          (when commit
-            (mkdirs! (str (gitlibs-dir) "/tags/" (sanitize url)))
-            (spit cache (str commit " " (or obj "-")))
-            [commit obj]))))))
-
-(defn- resolve-git-sha
-  "The full commit sha a git coordinate pins: a full :git/sha as-is; with a
-  :git/tag, a short (prefix) sha is completed from the tag's commit and a full
-  sha is verified against it — like tools.deps, a tag alone doesn't pin."
-  [coord url {:git/keys [sha tag] :as spec}]
-  (cond
-    (and sha (full-sha? sha) (not tag)) sha
-    (and tag sha)
-    (let [[tag-sha obj-sha]
-          (or (resolve-git-tag url tag)
-              (throw (ex-info (str "git dep " coord ": tag " tag " not found in " url)
-                              {:coord coord :spec spec})))]
-      ;; Either sha an annotated tag carries pins it, as in tools.deps. What gets
-      ;; checked out is always the commit.
-      (if (or (str/starts-with? tag-sha sha)
-              (and obj-sha (str/starts-with? obj-sha sha)))
-        tag-sha
-        (throw (ex-info (str "git dep " coord ": :git/sha " sha " does not match tag "
-                             tag " (" tag-sha
-                             (when obj-sha (str ", tag object " obj-sha)) ")")
-                        {:coord coord :spec spec :tag-sha tag-sha
-                         :tag-object-sha obj-sha}))))
-    (full-sha? sha) sha
-    :else
-    (throw (ex-info
-             (str "git dep " coord " needs :git/sha — the full commit sha, or a "
-                  "prefix of it alongside :git/tag"
-                  (when (and tag (not sha)) " (a :git/tag alone doesn't pin a commit)") ".")
-             {:coord coord :spec spec}))))
-
-(defn- checkout-complete?
-  "Does `dir` hold a finished checkout? jolt publishes a checkout by moving a
-  fully populated staging dir into place and marks it with `.jolt-git-ok`, so
-  anything jolt wrote there is complete. A checkout an older jolt cloned in
-  place carries no marker, and its `.git` stands in — which still rejects the
-  empty directory an interrupted in-place clone left behind. That leftover is
-  why this check exists: git only cleans up a clone directory it created itself,
-  the in-place clone pre-created it with mkdir -p, and a plain existence test
-  then read the empty remains as a valid checkout. The dep resolved to nothing
-  on every later run, and the failure surfaced much later as `Could not locate`
-  on one of its namespaces."
-  [dir]
-  (or (file-exists? (str dir "/.jolt-git-ok"))
-      (file-exists? (str dir "/.git"))))
-
-(defn- fetch-git!
-  "Clone url@sha under `repo-dir` and return the checkout dir. The work happens
-  in a staging dir beside it (same filesystem, so publishing is a rename) and
-  any failure removes it: the cache only ever holds finished checkouts. The
-  staging name carries a nonce so two jolt processes fetching the same dep at
-  once don't clone over each other."
-  [url sha repo-dir]
-  (let [dir (str repo-dir "/" sha)
-        stage (str repo-dir "/.part-" sha "-" (System/currentTimeMillis) "-" (rand-int 100000))
-        scrub #(rm-rf stage)
-        fail (fn [msg data] (scrub) (throw (ex-info msg (merge {:url url :sha sha} data))))]
-    (info "fetching " url " @ " (subs sha 0 (min 12 (count sha))))
-    (mkdirs! repo-dir)
-    ;; the clone talks to the remote, so it gets the same bounded retry the tag
-    ;; listing does — scrubbing first, since a failed clone leaves a partial
-    ;; staging dir that the next attempt would refuse to clone into.
-    (when-not (zero? (with-net-retries zero? (fn [] (scrub) (sh (str "git clone --quiet " (pr-str url) " " (pr-str stage))))))
-      (fail (str "git clone failed after " net-attempts " attempts: " url) nil))
-    ;; local, so no retry: the objects are already in the staging clone.
-    (when-not (zero? (sh (str "git -C " (pr-str stage) " checkout --quiet " (pr-str sha))))
-      (fail (str "git checkout failed: " sha " in " url) nil))
-    ;; submodules are pinned in the checkout; pull them if the dep uses any. This
-    ;; one fetches too, and is idempotent, so it retries in place.
-    (when-not (zero? (with-net-retries zero? #(sh (str "git -C " (pr-str stage) " submodule update --init --recursive --quiet"))))
-      (fail (str "git submodule update failed after " net-attempts " attempts for " url) nil))
-    (touch! (str stage "/.jolt-git-ok"))
-    (if (checkout-complete? dir)
-      (do (scrub) dir)                    ; another process published it first
-      (do
-        ;; clears the incomplete remains of an interrupted in-place clone
-        (rm-rf dir)
-        (when-not (mv! stage dir)
-          (fail (str "git checkout could not be moved into the cache: " dir) {:dir dir}))
-        dir))))
-
+;; --- git checkouts ------------------------------------------------------------
+;; The cache, tag resolution and the clone itself live in jolt.deps.git.
 (defn- ensure-git
   "Return a checkout dir for url@sha: jolt's cached checkout when complete, else
   an existing tools.gitlibs checkout for `lib`, else a fresh clone into jolt's
   cache."
   [lib url sha]
-  (let [repo-dir (str (gitlibs-dir) "/" (sanitize url))
+  (let [repo-dir (str (git/gitlibs-dir) "/" (sanitize url))
         dir (str repo-dir "/" sha)]
-    (if (checkout-complete? dir)
+    (if (git/checkout-complete? dir)
       dir
-      (or (gitlibs-shared-checkout lib sha)
-          (fetch-git! url sha repo-dir)))))
+      (or (git/gitlibs-shared-checkout lib sha)
+          (do (info "fetching " url " @ " (subs sha 0 (min 12 (count sha))))
+              (git/fetch-git! url sha repo-dir))))))
 
 ;; --- maven cache ------------------------------------------------------------
 ;; jolt has no JVM, but a Clojure library's Maven JAR carries its .clj/.cljc/.cljs
 ;; SOURCE (Clojure ships source, not just bytecode). So a :mvn/version coordinate
-;; resolves by fetching the JAR (Clojars, then Central), extracting it, and using
-;; the extraction as a source root — its pom.xml supplies the transitive deps.
-;; A JAR of pure Java classes has no source to run, but the resources it packages
-;; are still readable through it, so it stays on the roots as a leaf.
+;; resolves by fetching the JAR (Clojars, then Central) and putting the jar
+;; itself on the source roots: the loader reads a namespace or a resource out
+;; of it through its central directory, as the JVM reads a jar on the
+;; classpath, and nothing is extracted (jolt issue #1005). Its pom.xml, read
+;; the same way, supplies the transitive deps. A JAR of pure Java classes has no
+;; source to run, but the resources it packages are still readable through it,
+;; so it stays on the roots as a leaf.
 ;;
 ;; JARs live at their standard path in the local Maven repository
 ;; (~/.m2/repository), so they are shared with JVM Clojure/tools.deps in both
 ;; directions: an artifact clj already fetched is reused without a download, and
-;; one jolt fetches is there for clj. The jolt-only source extraction sits in a
-;; "<artifact>-<version>.jar.jolt/" directory beside the jar. The repository
-;; location is configured the way tools.deps configures it — the :mvn/local-repo
-;; top key of deps.edn (also accepted in an add-deps map); anyone already using
-;; it gets the same behavior for free. JOLT_MAVEN_REPOSITORY supplies the
-;; dialect override and GRENADINE_MAVEN_REPOSITORY the shared default. Setting
-;; JOLT_MVNLIBS opts out of sharing entirely: the legacy
-;; self-contained layout under it, jar not kept.
+;; one jolt fetches is there for clj. The repository location is configured the
+;; way tools.deps configures it — the :mvn/local-repo top key of deps.edn (also
+;; accepted in an add-deps map); anyone already using it gets the same behavior
+;; for free. JOLT_MAVEN_REPOSITORY supplies the dialect override and
+;; GRENADINE_MAVEN_REPOSITORY the shared default. Setting JOLT_MVNLIBS opts out
+;; of sharing entirely: jars are kept under it, in a layout of jolt's own.
 
 (def ^:private ^:dynamic *mvn-local-repo*
   "The :mvn/local-repo of the resolution in progress (bound by resolve-project /
@@ -471,7 +155,7 @@
   ([] (m2-repo-dir *mvn-local-repo*
                    (getenv "JOLT_MAVEN_REPOSITORY")
                    (getenv "GRENADINE_MAVEN_REPOSITORY")
-                   (getenv "HOME")
+                   (home-dir)
                    (or (getenv "JOLT_PWD") ".")))
   ([cfg jolt-override grenadine-override home base]
    (or cfg
@@ -552,53 +236,79 @@
         {:type :jolt.deps/pom-not-found
          :coords coords})))))
 
-(defn- cache-fresh?
-  "Is the extraction at `dir` still valid for `jar`? The `.jolt-ok` marker is
-  written after a successful unzip; it is stale once the jar is rebuilt/refetched
-  (a SNAPSHOT, or the same coord re-installed into ~/.m2), so a jar whose mtime
-  is later than the marker's re-extracts. The legacy JOLT_MVNLIBS layout keeps
-  no jar, so its extraction is the only copy — trust it. A jar that has since
-  vanished (m2 pruned) also leaves the extraction as the last good copy."
-  [dir jar legacy]
-  (let [ok (str dir "/.jolt-ok")]
-    (and (file-exists? ok)
-         (or legacy
-             (not (file-exists? jar))
-             (<= (file-mtime jar) (file-mtime ok))))))
+(defn- jar-path
+  "The path of ENTRY inside the jar at JAR, as the loader spells it: the JVM's
+  jar: URL, which slurp, io/reader and jolt.host/jar-entry-string all read."
+  [jar entry]
+  (str "jar:file:" jar "!/" entry))
 
-(defn- extract-jar!
-  "Unzip `jar` into `dir` (overwriting), marking `.jolt-ok` only on success so a
-  failed/partial unzip is never trusted as a complete extraction. A stale
-  `.jolt-ok` from a prior extraction is cleared first, so a failed re-extract
-  isn't left looking valid. Returns dir on success, nil on failure (a non-fatal
-  skip). The jar may live inside `dir` (the legacy JOLT_MVNLIBS layout), so `dir`
-  is not wiped."
-  [jar dir]
-  (mkdirs! dir)
-  (rm-f (str dir "/.jolt-ok"))
-  (if (zero? (sh (str "unzip -o -q " (pr-str jar) " -d " (pr-str dir))))
-    (do (touch! (str dir "/.jolt-ok")) dir)
-    (do (warn "failed to extract " jar) nil)))
+(defn- jar-path? [p] (str/starts-with? (str p) "jar:file:"))
 
-(defn- extract-or-note!
-  "extract-jar! that records a failed extraction as an unresolvable artifact.
-  The jar is on disk but its source cannot be materialized (unzip missing, disk
-  full) — a failure to OBTAIN the artifact, not a skip. Left silent, the
-  resolution completes without the dep's root and the cpcache persists the
-  degraded roots until the project's .jolt is deleted by hand."
-  [jar dir coord version]
-  (or (extract-jar! jar dir)
-      (do (note-unresolvable! coord version
-                              (str jar " could not be extracted (is unzip installed?)"))
-          nil)))
+(defn- archive-or-note!
+  "The jar's path when `jar` is a whole zip archive — an END record and every
+  central-directory header that read — else nil after recording the artifact
+  as unresolvable. The jar is on disk but cannot be read (a cut download, a
+  file that is not a jar, a full disk) — a failure to OBTAIN the artifact, not
+  a skip. Left silent, the resolution completes without the dep's root and
+  the cpcache persists the degraded roots until the project's .jolt is
+  deleted by hand; refusing here fails it before anything is cached."
+  [jar coord version]
+  (if (jolt.host/zip-archive? jar)
+    jar
+    (do (note-unresolvable! coord version
+                            (str jar " is not a whole zip archive (a cut download, or not a jar); delete it to fetch again"))
+        nil)))
+
+(defn- repo-failure
+  "Why REPO's fetch result R failed, for the unresolvable message — nil when the
+  repo simply answered that it has no such artifact."
+  [repo r]
+  (when-not (= :not-found (:outcome r))
+    (str repo " — "
+         (or (:error r)
+             (when (:status r) (str "HTTP " (:status r)))
+             (name (:outcome r))))))
+
+(defn- download-maven-jar
+  "Fetch the jar at URL-PATH (relative to a repository) into JAR under DIR,
+  trying each of *mvn-repos* in turn, and answer its path — or nil after
+  recording coord@version as unresolvable."
+  [coord version dir url-path jar]
+  ;; ERRORS carries the repos that failed for a reason OTHER than "no such
+  ;; artifact". Every repo answering 404 is a real "not found" and says so;
+  ;; a reset or a 503 is not, and reporting it as absent sent people
+  ;; looking for a dependency that was published years ago. Either way the
+  ;; dep is unresolvable and resolution will abort — the distinction is
+  ;; what the message says, and whether a retry was even attempted.
+  (loop [repos *mvn-repos* errors []]
+    (if (empty? repos)
+      (do (note-unresolvable!
+           coord version
+           (if (seq errors)
+             ;; a reset, a 503, a TLS failure: the repos never told us
+             ;; whether they have it, so do not claim they said no
+             (str "could not be fetched: " (str/join "; " errors))
+             (str "not found in any repository (tried "
+                  (str/join ", " *mvn-repos*) ")")))
+          nil)
+      (let [repo (first repos)
+            _ (mkdirs! dir)
+            r (http/fetch* (str repo "/" url-path) jar)]
+        (if (= :ok (:outcome r))
+          (do (info "fetching " coord " " version)
+              (archive-or-note! jar coord version))
+          (recur (rest repos)
+                 (if-let [failure (repo-failure repo r)]
+                   (conj errors failure)
+                   errors)))))))
 
 (defn- ensure-maven
   "Ensure coord@version's JAR is in the local Maven repository (reusing one the
   JVM toolchain already fetched; downloading from Clojars then Central when
-  absent) and extract its source beside it. Re-extracts when the jar is newer
-  than the last extraction. Returns the extraction dir, or nil after recording
-  the artifact as unresolvable (absent from every repo, fetch failures, or a
-  failed extraction) — the expansion reports every one and aborts at its end."
+  absent) and answer the jar's path, which is the dependency's source root:
+  the loader reads it in place. Returns nil after recording the artifact as
+  unresolvable (absent from every repo, fetch failures, or a jar that is not a
+  whole archive) — the expansion reports every one and aborts at its end."
   [coord version]
   (let [group (mvn-group coord) artifact (name coord)
         vdir-rel (str (str/replace group "." "/") "/" artifact "/" version)
@@ -606,49 +316,12 @@
         legacy (getenv "JOLT_MVNLIBS")
         dir (if legacy
               (str legacy "/" (sanitize (str coord)) "/" (sanitize version))
-              (str (m2-repo-dir) "/" vdir-rel "/" jar-name ".jolt"))
-        jar (if legacy
-              (str dir "/dep.jar")
-              (str (m2-repo-dir) "/" vdir-rel "/" jar-name))]
-    (if (cache-fresh? dir jar legacy)
-      dir
-      (if (and (not legacy) (file-exists? jar))
-        (do (info "using " jar-name " from the local Maven repository")
-            (extract-or-note! jar dir coord version))
-        ;; ERRORS carries the repos that failed for a reason OTHER than "no such
-        ;; artifact". Every repo answering 404 is a real "not found" and says so;
-        ;; a reset or a 503 is not, and reporting it as absent sent people
-        ;; looking for a dependency that was published years ago. Either way the
-        ;; dep is unresolvable and resolution will abort — the distinction is
-        ;; what the message says, and whether a retry was even attempted.
-        (loop [repos *mvn-repos* errors []]
-          (if (empty? repos)
-            (do (note-unresolvable!
-                 coord version
-                 (if (seq errors)
-                   ;; a reset, a 503, a TLS failure: the repos never told us
-                   ;; whether they have it, so do not claim they said no
-                   (str "could not be fetched: " (str/join "; " errors))
-                   (str "not found in any repository (tried "
-                        (str/join ", " *mvn-repos*) ")")))
-                nil)
-            (let [repo (first repos)
-                  _ (mkdirs! (if legacy dir (str (m2-repo-dir) "/" vdir-rel)))
-                  r (http/fetch* (str repo "/" vdir-rel "/" jar-name) jar)]
-              (if (= :ok (:outcome r))
-                (do (info "fetching " coord " " version)
-                    (let [d (extract-or-note! jar dir coord version)]
-                      ;; legacy layout never keeps the jar; the m2 layout does —
-                      ;; that IS the sharing.
-                      (when legacy (rm-f jar))
-                      d))
-                (recur (rest repos)
-                       (if (= :not-found (:outcome r))
-                         errors
-                         (conj errors (str repo " — "
-                                           (or (:error r)
-                                               (when (:status r) (str "HTTP " (:status r)))
-                                               (name (:outcome r)))))))))))))))
+              (str (m2-repo-dir) "/" vdir-rel))
+        jar (str dir "/" jar-name)]
+    (if (file-exists? jar)
+      (do (when-not legacy (info "using " jar-name " from the local Maven repository"))
+          (archive-or-note! jar coord version))
+      (download-maven-jar coord version dir (str vdir-rel "/" jar-name) jar))))
 
 (defn- raw-pom-deps-from
   "Transitive deps read from a pom.xml — as a deps map so the expansion walks
@@ -657,55 +330,18 @@
   coordinates are unknown and for a dep whose effective POM wouldn't build. It
   skips a dependency it can't read a literal version for rather than failing."
   [pom]
-  (do
-    (when (file-exists? pom)
-      (let [xml (slurp pom)
-            grab (fn [tag block] (second (re-find (re-pattern (str "<" tag ">(.*?)</" tag ">")) block)))]
-        (into {}
-          (for [[_ block] (re-seq #"(?s)<dependency>(.*?)</dependency>" xml)
-                :let [g (grab "groupId" block) a (grab "artifactId" block)
-                      v (grab "version" block) scope (grab "scope" block)
-                      optional (grab "optional" block)]
-                ;; Maven does not inherit optional deps or test/provided/system
-                ;; scope transitively — so a cljc lib's optional ClojureScript
-                ;; toolchain (clojurescript, closure-compiler) stays out.
-                :when (and g a v
-                           (not (#{"test" "provided" "system"} scope))
-                           (not= "true" optional)
-                           (not (and (= g "org.clojure") (= a "clojure")))
-                           (re-matches #"[0-9A-Za-z.\-]+" v))]
-            [(symbol g a) {:mvn/version v}]))))))
+  (when-let [xml (if (jar-path? pom)
+                   (jolt.host/jar-entry-string pom)
+                   (when (file-exists? pom) (slurp pom)))]
+    (decl/pom-xml-deps xml)))
 
-;; --- git URL inference ------------------------------------------------------
-;; tools.deps lets a git coordinate omit :git/url when the lib name encodes a
-;; known host: `io.github.OWNER/REPO` resolves to https://github.com/OWNER/REPO.git,
-;; and similarly for GitLab, Bitbucket, and Sourcehut. jolt honors the same
-;; convention so a deps.edn copied from a tools.deps project resolves unchanged.
-;; See https://clojure.org/reference/deps_edn#deps_git.
-(def ^:private git-url-hosts
-  ;; [namespace-prefix  url-prefix  url-suffix] — the URL is
-  ;; url-prefix + OWNER + "/" + REPO + url-suffix, where OWNER is the coordinate
-  ;; namespace with its host prefix stripped and REPO is the coordinate name.
-  [["io.github."    "https://github.com/"    ".git"]
-   ["com.github."   "https://github.com/"    ".git"]
-   ["io.gitlab."    "https://gitlab.com/"    ".git"]
-   ["com.gitlab."   "https://gitlab.com/"    ".git"]
-   ["io.bitbucket."  "https://bitbucket.org/" ".git"]
-   ["org.bitbucket." "https://bitbucket.org/" ".git"]
-   ;; Sourcehut lib names carry the leading ~ in the owner, e.g. ht.sr.~owner/repo,
-   ;; so stripping "ht.sr." leaves "~owner" and no .git suffix is used.
-   ["ht.sr."        "https://git.sr.ht/"     ""]])
-
-(defn- infer-git-url
-  "The git clone URL a coordinate's lib name implies via the tools.deps host
-  convention (io.github.OWNER/REPO -> https://github.com/OWNER/REPO.git), or nil
-  when the namespace names no known host."
-  [coord]
-  (when-let [ns (namespace coord)]
-    (some (fn [[prefix url-prefix url-suffix]]
-            (when (str/starts-with? ns prefix)
-              (str url-prefix (subs ns (count prefix)) "/" (name coord) url-suffix)))
-          git-url-hosts)))
+(defn- jar-root?
+  "Is `root` a jar rather than a directory? The loader reads a .jar/.zip root
+  in place; every other root is a directory."
+  [root]
+  (let [r (str/lower-case (str root))]
+    (and (or (str/ends-with? r ".jar") (str/ends-with? r ".zip"))
+         (not (jolt.host/directory? root)))))
 
 (defn- has-clj-source?
   "Does the tree hold any jolt-loadable source (.clj/.cljc)? A Maven JAR that is
@@ -716,7 +352,10 @@
   a WALK: with no source of ours to load, the deps it declares are its
   publisher's own JVM/cljs toolchain, and jolt has no JVM to run them on."
   [root]
-  (boolean (find-file root #(or (str/ends-with? % ".clj") (str/ends-with? % ".cljc")))))
+  (let [source? #(or (str/ends-with? % ".clj") (str/ends-with? % ".cljc"))]
+    (boolean (if (jar-root? root)
+               (some source? (jolt.host/zip-entry-names root))
+               (find-file root source?)))))
 
 ;; --- coordinate skips + normalization ----------------------------------------
 ;; jolt IS Clojure, so org.clojure/clojure is intrinsic; jolt has no
@@ -769,6 +408,10 @@
       (val e)
       (let [v (f)] (swap! *procure-memo* assoc k v) v))
     (f)))
+
+;; True when the caller runs JVM bytecode itself and asked for source-less Maven
+;; jars to be walked too. resolve-deps binds it for the length of one resolution.
+(def ^:private ^:dynamic *jvm-deps* nil)
 
 (defn- effective-pom-deps
   "Build a Maven dependency map from Grenadine's effective POM model. Parent
@@ -823,93 +466,74 @@
                            exclusions))))])))
           (:deps effective))))))))
 
-(defn- manifest-info
-  "Manifest detection for a git/local directory root: its deps.edn, else a bare
-  source tree. A directory with no deps.edn contributes its default `src` path
-  and no transitive deps — a pom.xml is only consulted for an EXTRACTED artifact
-  (a Maven dep or a jar local root), where it is the only source of children."
-  [root]
-  (if (file-exists? (str root "/deps.edn"))
-    (let [edn (try (some-> (read-edn (str root "/deps.edn")) dedn/canonicalize)
-                   (catch :default e (warn (ex-message e)) nil))]
-      (when (and edn (:deps edn) (not (map? (:deps edn))))
-        (throw (ex-info (str "malformed :deps in " root "/deps.edn: expected a map")
-                        {:path root :given (class (:deps edn))})))
-      {:root root :manifest :deps-edn :edn edn})
-    {:root root :manifest :deps-edn :edn nil}))
-
 (defmethod ext/coord-type-keys :mvn [_] #{:mvn/version})
 (defmethod ext/coord-type-keys :git [_] #{:git/url :git/sha :git/tag})
 (defmethod ext/coord-type-keys :local [_] #{:local/root})
 
 (defmethod ext/dep-id :mvn [_ coord] (select-keys coord [:mvn/version]))
-(defmethod ext/dep-id :git [_ coord] (select-keys (git-coord coord) [:git/url :git/sha :git/tag]))
-(defmethod ext/dep-id :local [_ coord] (select-keys coord [:local/root]))
+(defmethod ext/dep-id :git [_ coord] (select-keys (git/git-coord coord) [:git/url :git/sha :git/tag]))
+(defmethod ext/dep-id :local [_ coord] {:local/root (canonical-path (:local/root coord))})
 
 ;; What names a version in the dependency tree: the Maven version, the git tag
 ;; if the coordinate is pinned by one (else the sha, shortened the way git
 ;; prints it), the directory for a local root.
 (defmethod ext/coord-summary :mvn [lib coord] (str lib " " (:mvn/version coord)))
 (defmethod ext/coord-summary :git [lib coord]
-  (let [coord (git-coord coord)
+  (let [coord (git/git-coord coord)
         sha (:git/sha coord)]
     (str lib " " (or (:git/tag coord)
                      (when sha (subs sha 0 (min 7 (count sha))))))))
 (defmethod ext/coord-summary :local [lib coord] (str lib " " (:local/root coord)))
 
 (defn- mvn-info [lib coord]
-  (memoized [:info lib (ext/dep-id lib coord)]
+  (memoized [:info lib (ext/dep-id lib coord) (boolean *jvm-deps*)]
     (fn []
       (let [root (ensure-maven lib (:mvn/version coord))]
         (cond
           (nil? root) {:root nil :manifest :none}
-          ;; a Maven dep with no jolt-loadable source is a LEAF: the extraction
+          ;; a Maven dep with no jolt-loadable source is a LEAF: the jar
           ;; stays on the roots so io/resource can read whatever it packages,
           ;; but with no source of ours in it, the deps it declares are cljs/JVM
-          ;; tooling — no :deps and no :pom here is what stops the walk.
-          (not (has-clj-source? root)) {:root root :manifest :mvn}
+          ;; tooling — no :deps and no :pom here is what stops the walk. A caller
+          ;; with its own JVM (:jvm-deps?) gets the walk instead, through :else.
+          (and (not *jvm-deps*) (not (has-clj-source? root))) {:root root :manifest :mvn}
           ;; :pom is the fallback children-of reaches for when the effective POM
           ;; can't be built — not every jar carries one, and the ones that do
           ;; predate their own dependencyManagement, so it is second choice.
           :else {:root root :manifest :mvn
                  :deps (effective-pom-deps lib coord)
-                 :pom (str root "/META-INF/maven/" (mvn-group lib) "/"
-                           (name lib) "/pom.xml")})))))
+                 :pom (jar-path root (str "META-INF/maven/" (mvn-group lib) "/"
+                                          (name lib) "/pom.xml"))})))))
 
 (defn- git-info [lib coord]
   (memoized [:info lib (ext/dep-id lib coord)]
     (fn []
-      (let [coord (git-coord coord)
-            url (or (:git/url coord) (infer-git-url lib)
+      (let [coord (git/git-coord coord)
+            url (or (:git/url coord) (git/infer-git-url lib)
                     (throw (ex-info
                              (str "git dep " lib " has no :git/url and none could be inferred "
                                   "from its lib name. Add :git/url, or name the coordinate after "
                                   "its host, e.g. io.github.OWNER/REPO for a GitHub repo.")
                              {:lib lib :coord coord})))
-            sha (resolve-git-sha lib url coord)
+            sha (git/resolve-git-sha lib url coord)
             checkout (ensure-git lib url sha)
             root (if-let [r (:deps/root coord)] (str checkout "/" r) checkout)]
         (assoc (manifest-info root) :sha sha :url url :checkout checkout)))))
-
-(defn- jar-extraction-dir [jar]
-  (str (or (getenv "JOLT_JARLIBS")
-           (str (or (getenv "HOME") ".") "/.jolt/jarlibs"))
-       "/" (sanitize jar)))
 
 (defn- local-info [lib coord]
   (memoized [:info lib (ext/dep-id lib coord)]
     (fn []
       (let [path (:local/root coord)]
         (if (str/ends-with? path ".jar")
-          ;; a jar local root extracts into a cache keyed by the jar path (the
-          ;; jar's directory may not be writable) and is re-extracted when the
-          ;; jar is newer than the extraction, like a Maven jar.
-          (let [dir (jar-extraction-dir path)]
-            (if (or (cache-fresh? dir path false)
-                    (extract-or-note! path dir lib path))
-              (let [pom (find-file (str dir "/META-INF") #(= % "pom.xml"))]
-                {:root dir :manifest :mvn :pom pom})
-              {:root nil :manifest :none}))
+          ;; a jar local root is read in place, like a Maven jar; the pom it
+          ;; packages, if any, is the first META-INF/**/pom.xml entry
+          (if (archive-or-note! path lib path)
+            (let [pom (some #(when (and (str/starts-with? % "META-INF/")
+                                        (str/ends-with? % "/pom.xml"))
+                               (jar-path path %))
+                            (jolt.host/zip-entry-names path))]
+              {:root path :manifest :mvn :pom pom})
+            {:root nil :manifest :none})
           (manifest-info path))))))
 
 (defmethod ext/coord-info :mvn [lib coord] (mvn-info lib coord))
@@ -921,8 +545,10 @@
     (nil? root) []
     (= manifest :deps-edn) (filter-deps (:deps edn) root)
     (and (= manifest :mvn) deps) (filter-deps deps root)
-    (and (= manifest :mvn) pom (file-exists? pom))
-    (filter-deps (raw-pom-deps-from pom) root)
+    ;; the pom.xml the jar packages, when no effective POM could be built
+    ;; from a .pom beside it: a jar: path, which raw-pom-deps-from reads out
+    ;; of the archive and answers nil for when the jar holds none
+    (and (= manifest :mvn) pom) (filter-deps (raw-pom-deps-from pom) root)
     :else []))
 
 (defmethod ext/coord-deps :mvn [lib coord] (children-of (mvn-info lib coord)))
@@ -939,20 +565,14 @@
    (:mvn/version x)
    (:mvn/version y)))
 
-;; sh-out* rather than sh: this asks a question whose "no" arrives as both a
-;; non-zero exit and a message on stderr, and the 2>/dev/null that used to
-;; silence it is a POSIX path, not a portable way to discard output.
-(defn- git-ancestor? [dir a b]
-  (zero? (:exit (sh-out* (str "git -C " (pr-str dir) " merge-base --is-ancestor " a " " b)))))
-
 (defmethod ext/compare-versions [:git :git] [lib x y]
   (let [xi (git-info lib x) yi (git-info lib y)
         xs (:sha xi) ys (:sha yi)]
     (cond
       (= xs ys) 0
       :else
-      (let [in (fn [dir] (cond (git-ancestor? dir xs ys) -1
-                               (git-ancestor? dir ys xs) 1))]
+      (let [in (fn [dir] (cond (git/git-ancestor? dir xs ys) -1
+                               (git/git-ancestor? dir ys xs) 1))]
         (or (in (:checkout xi)) (in (:checkout yi))
             (throw (ex-info (str "No known ancestor relationship between git versions for " lib)
                             {:lib lib :x x :y y})))))))
@@ -990,50 +610,87 @@
                       (if (contains? seen k) [seen acc] [(conj seen k) (conj acc x)])))
                   [#{} []] xs)))
 
-;; The platform keys a :jolt/native spec declares its candidates under: exactly
-;; the values main.clj's current-platform selects with, so the identity below
-;; reads the same keys the loader does. It listed :win, which current-platform
-;; never produces, so on Windows a spec that declared candidates only under
-;; :windows keyed on nothing at all (jolt-ajd).
-(def ^:private native-platform-keys [:darwin :linux :windows])
+(defn- absolutize-coords
+  "An :override-deps / :default-deps map with each :local/root made absolute
+  against BASE-DIR; nil stays nil."
+  [coords base-dir]
+  (some->> coords (map (fn [[l c]] [l (absolutize-local c base-dir)])) (into {})))
 
-(defn- native-key
-  "Identity of a :jolt/native spec. A :process lib (the running process's own
-  symbols, e.g. libc) keys on that flag; a file lib on its :name, else on its
-  platform candidate paths — two deps naming the same lib reconcile to one load.
-  A spec with neither a :name nor a candidate under any platform key (it declares
-  only :static, or only a key no platform selects) keys on its own shape, minus
-  the declaring root: distinct specs stay distinct instead of collapsing to one
-  under dedup-by, and two deps declaring the same lib still reconcile."
-  [spec]
-  (letfn [(cands [k] (let [v (get spec k)] (cond (string? v) [v] (sequential? v) (vec v) :else [])))]
-    (if (:process spec)
-      [:process (:name spec)]
-      [:native (or (:name spec)
-                   (let [paths (vec (sort (mapcat cands native-platform-keys)))]
-                     (if (seq paths) paths (dissoc spec :jolt.deps/root))))])))
+(defn- expand
+  "Run the tools.deps expansion engine over the TOP entries with jolt's
+  coordinate extensions."
+  [top override-deps default-deps trace?]
+  (expander/expand-deps
+   top
+   {:coord-id ext/dep-id
+    :coord-deps ext/coord-deps
+    :compare-versions ext/compare-versions
+    :known-coordinate? known-coord?
+    :base-lib base-lib
+    :override-deps override-deps
+    :default-deps default-deps
+    :trace? trace?
+    :on-warning expansion-warning}))
 
-(defn- provides-entries
-  "A deps.edn :jolt/provides map as provider-table rows: [install-ns lib class ...].
-  lib is the declaring dependency's coordinate, or nil for the project's own."
-  [edn lib]
-  ;; Both names are stringified here: the coordinate is a symbol in deps.edn and
-  ;; the runtime string-appends it into the "declared but failed to load"
-  ;; message. nil stays nil — it means jolt's own, which has no coordinate.
-  (map (fn [[install-ns classes]]
-         (into [(str install-ns) (when lib (str lib))] (map str classes)))
-       (:jolt/provides edn)))
+(defn- selected-infos
+  "The coord-info of every selected library that procured a root, in ORDER,
+  each tagged with its :lib."
+  [libmap order]
+  (keep (fn [lib]
+          (when-let [coord (get libmap lib)]
+            (let [info (ext/coord-info lib coord)]
+              (when (:root info) (assoc info :lib lib)))))
+        order))
 
-(defn- allow-dynamic-entries
-  "The defs a deps.edn vouches never resolve vars at runtime in a built binary
-  — :jolt/tree-shake {:allow-dynamic [ns/name …]} — as \"ns/name\" strings, the
-  shape the build driver's bail scan (dce.ss) keys on. Symbols are the
-  documented form; a string is taken as written. Nothing else is validated
-  here: an entry that names no def is inert, and the bail diagnostic prints the
-  exact key for the sites that remain, so a misspelling corrects itself on the
-  next build rather than needing a checker of its own."
-  [edn]
-  (mapv str (:allow-dynamic (:jolt/tree-shake edn))))
+;; --- precedence --------------------------------------------------------------
+;; What a library declares is overridden by whatever depends on it: the project
+;; over library A, A over the library B it depends on, the same way the project's
+;; deps.edn overrides the user's. The expansion's inclusion order is breadth-first,
+;; which puts a dependent ahead of its dependencies almost always — but not when
+;; the project names B itself ahead of A, and then B's declarations won over A's.
+;; So the declarations are read from the selected libraries re-ordered
+;; dependents-first (stable otherwise), and every first-wins reconciliation of a
+;; :jolt/native or :jolt/provides downstream reads closest-first. The source
+;; roots keep the expansion's order, which is the classpath tools.deps computes:
+;; precedence between declarations is no reason to move a namespace's root.
+
+(defn- selected-children
+  "lib -> the selected libraries its coordinate depends on. coord-deps re-reads
+  what the expansion just procured (sharing *procure-memo*), so it fetches
+  nothing; a coordinate it cannot answer for contributes no edges."
+  [libmap]
+  (into {}
+        (for [[lib coord] libmap]
+          [lib (into []
+                     (comp (map first) (filter #(contains? libmap %)) (remove #{lib}))
+                     (try (ext/coord-deps lib coord) (catch :default _ nil)))])))
+
+(defn- release-root
+  "LIB's root when its selected coordinate is a Maven release (not a SNAPSHOT)."
+  [libmap {:keys [lib root]}]
+  (let [v (:mvn/version (get libmap lib))]
+    (when (and (string? v) (not (str/ends-with? v "-SNAPSHOT")))
+      root)))
+
+(defn- resolution
+  "resolve-deps' answer, collected from the selected libraries' INFOS (in the
+  expansion's order, the classpath's) and, for the declarations a closer library
+  overrides, DECL-INFOS (the same libraries dependents-first)."
+  [infos decl-infos libmap expansion graph]
+  (merge
+   (library/declarations infos decl-infos)
+   {:roots (vec (mapcat info-roots infos))
+    ;; The roots that are Maven RELEASE artifacts: a released version is
+    ;; never republished under the same path, so the loader may key its
+    ;; entries by the jar's stat instead of reading them on every start. A
+    ;; SNAPSHOT is republished in place and is left out.
+    :immutable-roots (vec (keep #(release-root libmap %) infos))
+    :libs libmap
+    :trace (:trace expansion)
+    ;; The edges -Sgraph renders. Their labels come from :libs above, which
+    ;; is the mediated map — a library reached through two parents is
+    ;; labelled with the version that won.
+    :graph graph}))
 
 (defn resolve-deps
   "Expand a deps map through the tools.deps expansion engine, then collect the
@@ -1048,30 +705,22 @@
   (top-level or transitive); :default-deps supplies one where a dependent left
   the coordinate nil. With :trace? the result also carries the expansion
   :trace — {:log [node …] :vmap version-map}, the tools.deps trace shape, which
-  dep-tree-lines renders and trace-edn-string writes out."
+  dep-tree-lines renders and trace-edn-string writes out. With :jvm-deps?, a
+  Maven jar with no Clojure source has its POM deps walked like any other, for a
+  caller that runs JVM bytecode itself. A nested call that doesn't pass the key
+  inherits the outer value."
   ([deps base-dir] (resolve-deps deps base-dir nil))
-  ([deps base-dir {:keys [override-deps default-deps trace? graph?]}]
+  ([deps base-dir {:keys [override-deps default-deps trace? graph? jvm-deps?] :as opts}]
    ;; A nested resolve-deps inherits the outer atom, so the summary is printed
    ;; ONCE by whichever frame created it rather than once per level.
    (let [outermost? (nil? *unresolvable*)]
    (binding [*procure-memo* (or *procure-memo* (atom {}))
-             *unresolvable* (or *unresolvable* (atom []))]
-     (let [abs #(absolutize-local % base-dir)
-           top (filter-deps deps base-dir)
-           override-deps (some->> override-deps (map (fn [[l c]] [l (abs c)])) (into {}))
-           default-deps (some->> default-deps (map (fn [[l c]] [l (abs c)])) (into {}))
-           expansion
-           (expander/expand-deps
-            top
-            {:coord-id ext/dep-id
-             :coord-deps ext/coord-deps
-             :compare-versions ext/compare-versions
-             :known-coordinate? known-coord?
-             :base-lib base-lib
-             :override-deps override-deps
-             :default-deps default-deps
-             :trace? trace?
-             :on-warning expansion-warning})
+             *unresolvable* (or *unresolvable* (atom []))
+             *jvm-deps* (if (contains? opts :jvm-deps?) (boolean jvm-deps?) *jvm-deps*)]
+     (let [top (filter-deps deps base-dir)
+           override-deps (absolutize-coords override-deps base-dir)
+           default-deps (absolutize-coords default-deps base-dir)
+           expansion (expand top override-deps default-deps trace?)
            libmap (:libs expansion)
            ;; The SELECTED-edge graph -Sgraph renders: parent -> child over the
            ;; coordinates that won, which is a different question from :trace,
@@ -1081,57 +730,13 @@
            graph (when graph?
                    ((requiring-resolve 'grenadine.tree/dependency-graph)
                     top libmap ext/coord-deps))
-           infos (keep (fn [lib]
-                         (when-let [coord (get libmap lib)]
-                           (let [info (ext/coord-info lib coord)]
-                             (when (:root info) (assoc info :lib lib)))))
-                       (:order expansion))]
+           children (selected-children libmap)
+           infos (selected-infos libmap (:order expansion))
+           by-lib (into {} (map (juxt :lib identity)) infos)
+           decl-infos (keep by-lib (decl/dependents-first (map :lib infos) children))]
        (when outermost? (fail-unresolvable!))
-       {:roots (vec (mapcat (fn [{:keys [root manifest edn]}]
-                              (if (= manifest :deps-edn)
-                                (map #(abspath root %) (or (:paths edn) ["src"]))
-                                [root]))
-                            infos))
-        ;; Each spec carries the ROOT of the deps.edn that declared it. A
-        ;; :jolt/native path is written relative to its own project ("native/
-        ;; libfoo.so" is what a build task produces beside the sources), and
-        ;; without the root there is nothing to resolve it against: a dependency's
-        ;; relative path was being resolved against the APP's directory, and a
-        ;; :static archive not at all — it went to `cc` verbatim and resolved
-        ;; against whatever the build's cwd happened to be (jolt-9a8).
-        :natives (vec (mapcat (fn [{:keys [edn root]}]
-                                (map #(assoc % :jolt.deps/root root)
-                                     (:jolt/native edn)))
-                              infos))
-        ;; The defs each dep vouches never resolve vars at runtime in a built
-        ;; binary (:jolt/tree-shake {:allow-dynamic […]}). A LIBRARY is the
-        ;; natural declarer — spec.alpha knows its `res` only qualifies a symbol
-        ;; for a description and its `dynaload` sits behind a delay — and it
-        ;; ships the list once for every app that uses it, the way :jolt/native
-        ;; ships a shared library.
-        :allow-dynamic (vec (mapcat (fn [{:keys [edn]}] (allow-dynamic-entries edn)) infos))
-        ;; Each dep's declared jolt floor, as [lib version] — checked by
-        ;; resolve-project against the running runtime. A LIBRARY is the common
-        ;; declarer: it knows which jolt its FFI bindings or host shims need, and
-        ;; the app that pulls it in does not.
-        :min-versions (vec (keep (fn [{:keys [lib edn]}]
-                                   (when-let [v (:jolt/min-version edn)] [lib v]))
-                                 infos))
-        ;; Host classes each dep declares it provides (RFC 0014), as
-        ;; [install-ns lib class-name …]. A library knows which java.* classes
-        ;; its shim installs; the runtime must not, or core ends up naming
-        ;; specific libraries to decide what to autoload on a class miss.
-        :provides (vec (mapcat (fn [{:keys [lib edn]}] (provides-entries edn lib)) infos))
-        ;; libs whose deps.edn declares :deps/prep-lib — jolt runs no prep
-        ;; steps, so their compiled/generated assets will be missing; the
-        ;; caller warns with the lib names.
-        :prep (vec (keep (fn [{:keys [lib edn]}] (when (:deps/prep-lib edn) lib)) infos))
-        :libs libmap
-        :trace (:trace expansion)
-        ;; The edges -Sgraph renders. Their labels come from :libs above, which
-        ;; is the mediated map — a library reached through two parents is
-        ;; labelled with the version that won.
-        :graph graph})))))
+       (assoc (resolution infos decl-infos libmap expansion graph)
+              :descendants (decl/descendants-by-lib children)))))))
 
 ;; --- resolved-roots cache (.jolt/cpcache) -----------------------------------
 ;; tools.deps calls this .cpcache: the resolved classpath keyed on a content
@@ -1153,121 +758,9 @@
 ;; The cache sits AFTER fetch/resolution: a miss runs the full resolve-deps
 ;; (which fetches missing deps over the network) and then writes; a hit never
 ;; touches the network. On a hit every cached path is checked to still exist on
-;; disk — a pruned gitlib checkout or a deleted jar/extraction is a miss, not an
+;; disk — a pruned gitlib checkout or a deleted jar is a miss, not an
 ;; error. A corrupt or unreadable cache file is a miss too, never an error.
 
-;; --- :jolt/min-version ------------------------------------------------------
-;; A project or a library declares the oldest jolt it works on, and a runtime
-;; below that refuses to load it rather than run it. Not every breaking change is
-;; visible at the call site — ffi/write's argument order moved in 0.8.0, and the
-;; old and new spellings are both integers, so an older runtime writes to the
-;; wrong place and reports nothing — and a declared floor turns the NEXT break of
-;; that shape into a message.
-;;
-;; Honoured by the jolt that READS the key, so it protects from 0.8.0 onward and
-;; not before: an older jolt ignores it, as it ignores every key it does not
-;; know. Note what that excludes — this key landed in the commit AFTER the one
-;; that moved ffi/write, so no floor catches that particular break: every runtime
-;; with the old argument order skips the key. Pinning the toolchain is the answer
-;; there. The floor is for the breaks that come after a reader exists on both
-;; sides, which is the reason to add it now rather than at the next one.
-(defn- version-parts
-  "The leading numeric components of a version string, as a vector of longs.
-  Tolerates a `v` prefix and reads each component's numeric PREFIX, stopping at
-  the first component that has none — so \"v0.7.29-24-gabc\" is [0 7 29], the git
-  describe suffix riding along on the last component, and \"0.8\" is [0 8]. A
-  string with no numeric components at all (a source build's \"dev\") is []."
-  [v]
-  (let [v (str v)
-        v (if (and (pos? (count v)) (= "v" (subs v 0 1))) (subs v 1) v)]
-    (loop [parts (str/split v #"\.") acc []]
-      (if (empty? parts)
-        acc
-        (let [digits (re-find #"^[0-9]+" (first parts))]
-          (if digits
-            (recur (rest parts) (conj acc (parse-long digits)))
-            acc))))))
-
-(defn- version<
-  "True when version a orders before version b on their numeric components, a
-  missing component reading as 0 ([0 8] and [0 8 0] are the same version)."
-  [a b]
-  (let [x (version-parts a) y (version-parts b)
-        n (max (count x) (count y))
-        at (fn [v i] (or (get v i) 0))]
-    (loop [i 0]
-      (cond
-        (= i n) false
-        (< (at x i) (at y i)) true
-        (> (at x i) (at y i)) false
-        :else (recur (inc i))))))
-
-;; The decision, pure and separate from the throw: a source build fails no floor,
-;; so this is the only way the refusal is testable at all.
-(defn- min-version-failure
-  "nil when every declared floor is met, else [message ex-data] for the HIGHEST
-  unmet one — one message naming the newest thing needed, not one per dependency.
-  `declared` is a seq of [who version], `who` being a lib symbol or nil for the
-  project itself."
-  [running declared]
-  ;; A runtime naming no version — a source build answers "dev" — is never
-  ;; refused: it reads as 0.0.0, the oldest possible, while in practice it is the
-  ;; newest. The floor protects a released runtime, and those always name one.
-  (when (seq (version-parts running))
-    (let [unmet (filter (fn [[_ v]] (version< running v)) declared)]
-      (when (seq unmet)
-        ;; max-key would compare version VECTORS as numbers and throw the moment
-        ;; two floors were unmet — and never compare at all with one, so the
-        ;; crash hid behind every single-dependency project.
-        (let [[who wanted] (reduce (fn [a b] (if (version< (second a) (second b)) b a))
-                                   unmet)]
-          [(str "this project needs jolt " wanted " or newer, and this is "
-                running
-                (when who (str " (required by " who ")"))
-                ". Upgrade jolt, or set JOLT_SKIP_MIN_VERSION=1 to run anyway.")
-           {:jolt/running running
-            :jolt/required wanted
-            :jolt/required-by who
-            :jolt/unmet (vec unmet)}])))))
-
-(defn- host-class-providers
-  "Reconcile the :jolt/provides declarations (RFC 0014) into the provider table
-  the runtime autoloads from, as [install-ns lib class-name ...].
-
-  Two dependencies claiming the same host class is refused rather than resolved.
-  Whichever won would decide what `java.sql.Connection` MEANS for the whole
-  program, and the loser's shim would be half-installed — registered for the
-  classes nobody else claimed and silently absent for the rest. That is the
-  shape of bug this table exists to stop being possible, so it is an error at
-  resolve time, where both claimants can be named.
-
-  Entries are [install-ns lib class ...]; lib is nil for the project's own."
-  [entries]
-  (let [claims (reduce (fn [acc [install-ns lib & classes]]
-                         (reduce (fn [a c] (update a c (fnil conj #{}) [install-ns lib]))
-                                 acc classes))
-                       {} entries)
-        conflicts (filter (fn [[_ owners]] (< 1 (count (set (map first owners)))))
-                          claims)]
-    (when (seq conflicts)
-      (let [[c owners] (first (sort-by key conflicts))
-            who (fn [[install-ns lib]] (str (or lib "this project") " (" install-ns ")"))]
-        (throw (ex-info
-                (str "two dependencies both claim to provide the host class " c
-                     ": " (str/join " and " (sort (map who owners)))
-                     ". A host class can have one provider; drop one of them.")
-                {:jolt/class c
-                 :jolt/claimed-by (vec (sort (map who owners)))}))))
-    (vec (distinct entries))))
-
-(defn- check-min-versions!
-  "Refuse to run when the project, or any dependency, declares a jolt floor the
-  running runtime is below. JOLT_SKIP_MIN_VERSION runs anyway, for a runtime
-  whose version string understates what it actually carries."
-  [declared]
-  (when-not (getenv "JOLT_SKIP_MIN_VERSION")
-    (when-let [[msg data] (min-version-failure (jolt.host/jolt-version) declared)]
-      (throw (ex-info msg data)))))
 
 (defn- cpcache-enabled?
   "Same posture as the AOT namespace cache: ON by default, OFF under
@@ -1312,9 +805,9 @@
           (walk [queue seen acc]
             (lazy-seq
               (if-let [dir (first queue)]
-                (if (contains? seen dir)
+                (if (contains? seen (canonical-path dir))
                   (walk (rest queue) seen acc)
-                  (let [seen (conj seen dir)
+                  (let [seen (conj seen (canonical-path dir))
                         dep-edn (str dir "/deps.edn")
                         ;; a local dep without a deps.edn (bare source dir, a jar)
                         ;; contributes nothing to the key — its roots are its own.
@@ -1347,21 +840,25 @@
        "|" (pr-str (vec (sort-by (comp str key) deps)))
        "|" (pr-str (vec (sort-by (comp str key) (:override-deps opts))))
        "|" (pr-str (vec (sort-by (comp str key) (:default-deps opts))))
+       ;; :jvm-deps? walks source-less jars, so it changes the result. It is
+       ;; resolved the way resolve-deps binds it, and only written when on, so
+       ;; every entry cached without it keeps the key it already has.
+       (when (if (contains? opts :jvm-deps?) (:jvm-deps? opts) *jvm-deps*)
+         "|jvm-deps")
        "|" runtime-version
        ;; the environment-dependent artifact roots resolution materializes into:
-       ;; a run pointed at a different gitlibs/jarlibs (JOLT_GITLIBS_DIR — the
+       ;; a run pointed at a different gitlibs (JOLT_GITLIBS_DIR — the
        ;; deps-alias smoke's retry scenarios do exactly this), a different
        ;; HOME (the ~/.m2 and ~/.jolt defaults), or a moved Maven repo
        ;; (JOLT_MVNLIBS / JOLT_MAVEN_REPOSITORY /
        ;; GRENADINE_MAVEN_REPOSITORY) must
        ;; not share an entry whose cached roots point into the old location —
        ;; the old paths usually still exist, so validation alone won't miss.
-       "|" (gitlibs-dir)
-       "|" (or (getenv "JOLT_JARLIBS") "")
+       "|" (git/gitlibs-dir)
        "|" (or (getenv "JOLT_MVNLIBS") "")
        "|" (or (getenv "JOLT_MAVEN_REPOSITORY") "")
        "|" (or (getenv "GRENADINE_MAVEN_REPOSITORY") "")
-       "|" (or (getenv "HOME") "")
+       "|" (or (home-dir) "")
        "|" (str/join "|" (for [p (sort local-dep-edns)]
                            (let [b (or (slurp-quiet p) "")]
                              (str p "=" (count b) ":" b))))))
@@ -1444,7 +941,7 @@
        (empty? (:prep r))
        (empty? (:min-versions r))))
 
-(declare user-deps-path)   ; defined below with the deps.edn readers
+(declare user-deps-path local-deps-path skip-local-deps?)   ; defined below with the deps.edn readers
 
 (defn- resolve-deps-cached
   "resolve-deps wrapped in the .jolt/cpcache cache. On a hit the cached result
@@ -1457,7 +954,10 @@
   basis carries no :graph, and -Sgraph would silently print nothing. Emits the JOLT_DEBUG-gated hit/miss lines."
   [project-dir deps alias-kws repro? opts]
   (if (and (cpcache-enabled?) (not (:trace? opts)) (not (:graph? opts)))
-    (let [proj-bytes (or (slurp-quiet (str project-dir "/deps.edn")) "")
+    (let [proj-bytes (str (or (slurp-quiet (str project-dir "/deps.edn")) "")
+                          (when-not (skip-local-deps? repro?)
+                            (some->> (slurp-quiet (local-deps-path project-dir))
+                                     (str "|local:"))))
           skip-user? (or repro? (getenv "JOLT_NO_USER_DEPS"))
           user-path (user-deps-path)
           user-bytes (if skip-user?
@@ -1622,7 +1122,7 @@
   []
   (let [cfg (getenv "CLJ_CONFIG")
         xdg (getenv "XDG_CONFIG_HOME")
-        home (getenv "HOME")]
+        home (home-dir)]
     (cond cfg (str cfg "/deps.edn")
           xdg (str xdg "/clojure/deps.edn")
           :else (str (or home ".") "/.clojure/deps.edn"))))
@@ -1657,6 +1157,219 @@
       (warn path " declares :pods, which jolt does not run: "
             (pr-str (vec (keys (:pods m))))))
     m))
+
+;; deps.local.edn — this checkout's own settings, merged over the project's
+;; deps.edn the way deps.edn merges over the user's: where a native library lives
+;; on this machine, a local checkout of a dependency, an extra alias. It is not
+;; meant to be committed (it is what a configure task writes, see jolt.configure),
+;; so -Srepro leaves it out with the user deps.edn. $JOLT_DEPS_LOCAL names another
+;; file instead (relative to the project when it is not absolute); one that does
+;; not exist is warned about and skipped. Wherever the file is, the relative paths
+;; in it — :jolt/native candidates and :local/root alike — are the project's, as
+;; tools.deps resolves every path in the merged config against the project.
+;;
+;; Its :jolt/native specs are the CLOSEST declarations of all: a spec naming a
+;; library the project or any dependency declares overrides the keys it states
+;; (say just :linux ["/opt/foo/lib/libfoo.so.2"]) and keeps the rest, including
+;; when the library loads. They are read apart from the merged map — a plain
+;; merge would replace the project's whole :jolt/native vector with the local one.
+;; A spec that overrides nothing is warned about and dropped: the file says where
+;; a library is, not that the project needs one, and a typo'd :name there must
+;; not turn into a required library that stops every run.
+(defn local-deps-path
+  "The project's local override file: $JOLT_DEPS_LOCAL (relative to PROJECT-DIR
+  when it is not absolute), else PROJECT-DIR/deps.local.edn. It need not exist."
+  [project-dir]
+  (let [env (getenv "JOLT_DEPS_LOCAL")]
+    (if (str/blank? env)
+      (str project-dir "/deps.local.edn")
+      (abspath project-dir env))))
+
+(defn- skip-local-deps? [repro?] (boolean repro?))
+
+(defn- read-local-edn [project-dir repro?]
+  (when-not (skip-local-deps? repro?)
+    (let [path (local-deps-path project-dir)]
+      (if (file-exists? path)
+        (read-deps-file path)
+        (when-not (str/blank? (getenv "JOLT_DEPS_LOCAL"))
+          (warn-once "JOLT_DEPS_LOCAL names " path ", which does not exist"))))))
+
+(defn- local-natives
+  "The local file's :jolt/native specs, rooted at the project (see above) and
+  marked as local overrides (jolt.deps.declarations/overlay-native-roots)."
+  [project-dir local-edn]
+  (mapv #(assoc % :jolt.deps/root project-dir :jolt.deps/local true) (:jolt/native local-edn)))
+
+(defn- drop-unmatched-local-natives [project-dir natives]
+  (let [[kept dropped] (decl/split-unmatched-local natives)]
+    (doseq [nm dropped]
+      (warn-once (local-deps-path project-dir) ": ignoring the :jolt/native spec " nm
+                 ", which names no library the project or its dependencies declare"))
+    kept))
+
+(defn- read-project-edns
+  "The project files resolve-project reads, merged: {:edn the merged deps.edn
+  chain, :bb-edn the project's bb.edn, :bb-extra the bb.edn whose paths/deps
+  join this resolution (a task run beside a deps.edn), else nil, :local-natives
+  the deps.local.edn :jolt/native overrides}."
+  [project-dir extra-edn repro? tasks?]
+  (let [deps-edn (read-deps-file (str project-dir "/deps.edn"))
+        bb-edn (read-bb-file (str project-dir "/bb.edn"))
+        ;; with no deps.edn, bb.edn stands in as the project config
+        project-edn (or deps-edn bb-edn)
+        ;; …and when there is one, bb.edn's own paths/deps are additional, and
+        ;; only for a task run. Its paths go LAST (after the project's own), so
+        ;; a script root can never shadow the app's namespaces.
+        bb-extra (when (and tasks? deps-edn bb-edn) bb-edn)
+        user-edn (when-not (or repro? (getenv "JOLT_NO_USER_DEPS"))
+                   (try (read-deps-file (user-deps-path))
+                        (catch :default e (warn (ex-message e)) nil)))
+        local-edn (read-local-edn project-dir repro?)]
+    {:edn (dedn/merge-edns [user-edn project-edn (dissoc local-edn :jolt/native)
+                            (some-> extra-edn dedn/canonicalize)])
+     :local-natives (local-natives project-dir local-edn)
+     :bb-edn bb-edn
+     :bb-extra bb-extra}))
+
+;; An alias the merged chain doesn't declare is skipped with a warning,
+;; the tools.deps behavior verbatim ("WARNING: Specified aliases are
+;; undeclared and are not being used"): loud enough that a typo'd alias
+;; doesn't run the program without its deps and fail somewhere far
+;; away, but not fatal — an editor sends a fixed alias set (Calva asks
+;; for `-A:test:dev -Spath`) and a project that declares only some of
+;; them still has a classpath, and a program, to give it.
+(defn- warn-undeclared-aliases! [edn alias-kws]
+  (let [missing (distinct (remove #(get-in edn [:aliases %]) alias-kws))]
+    (when (seq missing)
+      (warn "Specified aliases are undeclared and are not being used: "
+            (pr-str (vec missing))))))
+
+;; Path order matches the clj CLI: the selected aliases' :extra-paths
+;; come FIRST (in alias-selection order), then the project's :paths —
+;; or an alias's :replace-paths, which :extra-paths still precedes.
+;; `clojure -A:t -Spath` prints `test src`, not `src test`, and the
+;; order is load-bearing: the loader takes the first root that has the
+;; namespace, so a -A:dev extra path shadows the project's own copy
+;; rather than being shadowed by it.
+;; tool mode (-T): the project's own paths and deps are replaced —
+;; the tool's alias supplies its own (clj CLI tool-basis defaults
+;; :replace-paths ["."] :replace-deps {}).
+(defn- project-paths-for [edn argmap bb-extra tool?]
+  (concat (:extra-paths argmap)
+          (or (:replace-paths argmap) (:paths argmap)
+              (if tool? ["."] (or (:paths edn) ["src"])))
+          ;; last: a task run's bb.edn paths (see read-bb-file)
+          (:paths bb-extra)))
+
+(defn- project-deps-for [edn argmap bb-extra tool?]
+  (merge (or (:replace-deps argmap) (:deps argmap)
+             (if tool? {} (:deps edn)))
+         (:deps bb-extra)
+         (:extra-deps argmap)))
+
+(defn- check-resolved-project!
+  "The checks that need the resolution in hand: every :jolt/min-version floor,
+  and a warning for deps whose :deps/prep-lib steps jolt does not run."
+  [edn dep-min-versions prep-libs]
+  ;; The floor is checked AFTER resolution, so a dep's own declaration is
+  ;; in hand — a library is the natural declarer, since it knows which
+  ;; jolt its bindings need and the app pulling it in does not. The
+  ;; project's own declaration is checked here too, and is what an app
+  ;; uses to pin the runtime it was written against.
+  (minv/check-min-versions!
+   (concat (when-let [v (:jolt/min-version edn)] [[nil v]])
+           dep-min-versions))
+  (when (seq prep-libs)
+    (warn "deps declare :deps/prep-lib steps jolt does not run "
+          "(their compiled/generated assets will be missing): "
+          (str/join ", " prep-libs))))
+
+(defn- project-resolution
+  "resolve-project's answer, from the project's own config (PROJECT) and its
+  dependency resolution (DEPS, resolve-deps' answer, or cp-declarations' under :cp)."
+  [project-dir cp
+   {:keys [edn bb-edn argmap project-paths project-roots local-natives]}
+   {dep-roots :roots dep-natives :natives dep-provides :provides
+    dep-immutable-roots :immutable-roots dep-trace :trace dep-graph :graph
+    dep-libs :libs dep-allow-dynamic :allow-dynamic dep-descendants :descendants}]
+  ;; reconcile: the project's own roots/natives + every dep's, deduped once.
+  ;; With :cp the given roots ARE the answer — they replace the project's own
+  ;; paths too, like the clj CLI, where -Scp is the whole classpath.
+  {:roots (dedup-by identity (or cp (concat project-roots dep-roots)))
+   ;; with :cp nothing was resolved, so nothing is known to be a release
+   :immutable-roots (if cp [] (vec dep-immutable-roots))
+   :main-opts (:main-opts argmap)
+   ;; the combined alias args map — the CLI's -X/-T read :exec-fn /
+   ;; :exec-args / :ns-default / :ns-aliases from it.
+   :argmap argmap
+   ;; the project's own paths (relative to project-dir) and absolute resource
+   ;; roots, plus its :jolt/build options — `jolt build` uses these to bundle
+   ;; resources into / alongside a standalone binary.
+   :project-dir project-dir
+   :project-paths (vec project-paths)
+   :project-roots (vec project-roots)
+   :build (:jolt/build edn)
+   ;; Cooperative aspect declarations are a library-authoring concern. The
+   ;; CLI reads this root-project configuration to generate/check the same
+   ;; schema-1 manifest consumed by ordinary build selections.
+   :aspect-authoring (:jolt/aspects edn)
+   :embed-dirs (mapv #(abspath project-dir %) (:embed (:jolt/build edn)))
+   ;; :tasks from both files, bb.edn last — a name in both is babashka's.
+   ;; (When bb.edn IS the project config the second merge is a no-op.)
+   :tasks (not-empty (merge (:tasks edn) (:tasks bb-edn)))
+   ;; the project's own specs are rooted at the project, the deps' at their own
+   ;; deps.edn's directory (resolve-deps attached those). Reconciled by
+   ;; native-key, which does not read the root — two deps naming the same lib
+   ;; still reconcile to one load, keeping the first one's root, and each
+   ;; platform key the first is silent about is filled in from the others
+   ;; along with the root it was declared under.
+   :natives (drop-unmatched-local-natives
+             project-dir
+             (decl/reconcile-natives
+              (concat local-natives
+                      (map #(assoc % :jolt.deps/root project-dir)
+                           (:jolt/native edn))
+                      dep-natives)))
+   ;; the project's own vouched-for defs first, then every dep's, deduped —
+   ;; `jolt build --tree-shake` hands the union to the bail scan. The
+   ;; project's list is where an app allows a site in a library that has
+   ;; not shipped its own list yet.
+   :allow-dynamic (dedup-by identity
+                            (concat (decl/allow-dynamic-entries edn) dep-allow-dynamic))
+   ;; declared host-class providers (RFC 0014), the project's own first: a
+   ;; project may supply a class itself rather than take a library's.
+   ;; A closer declaration overrides a farther one — the project's over any
+   ;; dependency's, a library's over the libraries it depends on — and only two
+   ;; unrelated claimants are a conflict.
+   :provides (decl/host-class-providers
+              (concat (decl/provides-entries edn nil) dep-provides)
+              (fn [a b] (and (some? b)
+                             (or (nil? a) (contains? (get dep-descendants a) b)))))
+   ;; :jolt/replaces — namespaces jolt provides as a host built-in
+   ;; (babashka.fs, babashka.process) that THIS project supplies itself, so
+   ;; its copy resolves ahead of jolt's.
+   ;; The PROJECT's only: a library that took a built-in over would decide
+   ;; what the namespace means for every other library in the program, which
+   ;; is what host-class-providers already refuses for classes.
+   :replaces (mapv str (:jolt/replaces edn))
+   ;; :jolt/features — extra reader-conditional keys this project wants read,
+   ;; on top of jolt's own {:jolt :clj :default}. Additive: it cannot remove
+   ;; one. The PROJECT's only, for the same reason :jolt/replaces is — the
+   ;; feature set decides which branch EVERY library in the program is read
+   ;; through, so a dependency must not get to change it under the project.
+   :features (mapv #(if (keyword? %) (name %) (str %)) (:jolt/features edn))
+   ;; the expansion trace, when it was asked for (-Stree renders it)
+   :trace dep-trace
+   ;; the selected-edge graph and its coordinates (-Sgraph renders these),
+   ;; with the repositories the resolution used — -Soutdated asks those for
+   ;; a newer version, and *mvn-repos* is bound only around the expansion.
+   :graph dep-graph
+   :libs dep-libs
+   :mvn-repos (mvn-repo-urls edn)
+   ;; nREPL middleware a library contributes (jolt.nrepl composes them over its
+   ;; built-in handler) — symbols resolving to a middleware fn or a vector of them.
+   :nrepl-middleware (:nrepl/middleware edn)})
 
 (defn resolve-project
   "Resolve `project-dir`'s deps.edn with the selected alias keywords. Returns
@@ -1693,157 +1406,50 @@
   ([project-dir alias-kws] (resolve-project project-dir alias-kws nil))
   ([project-dir alias-kws extra-edn] (resolve-project project-dir alias-kws extra-edn nil))
   ([project-dir alias-kws extra-edn {:keys [tool? repro? trace? graph? cp tasks?]}]
-   (let [deps-edn (read-deps-file (str project-dir "/deps.edn"))
-         bb-edn (read-bb-file (str project-dir "/bb.edn"))
-         ;; with no deps.edn, bb.edn stands in as the project config
-         project-edn (or deps-edn bb-edn)
-         ;; …and when there is one, bb.edn's own paths/deps are additional, and
-         ;; only for a task run. Its paths go LAST (after the project's own), so
-         ;; a script root can never shadow the app's namespaces.
-         bb-extra (when (and tasks? deps-edn bb-edn) bb-edn)
-         user-edn (when-not (or repro? (getenv "JOLT_NO_USER_DEPS"))
-                    (try (read-deps-file (user-deps-path))
-                         (catch :default e (warn (ex-message e)) nil)))
-         edn (dedn/merge-edns [user-edn project-edn (some-> extra-edn dedn/canonicalize)])
+   (let [{:keys [edn bb-extra] :as edns} (read-project-edns project-dir extra-edn repro? tasks?)
          argmap (dedn/combine-aliases edn alias-kws)
-         ;; An alias the merged chain doesn't declare is skipped with a warning,
-         ;; the tools.deps behavior verbatim ("WARNING: Specified aliases are
-         ;; undeclared and are not being used"): loud enough that a typo'd alias
-         ;; doesn't run the program without its deps and fail somewhere far
-         ;; away, but not fatal — an editor sends a fixed alias set (Calva asks
-         ;; for `-A:test:dev -Spath`) and a project that declares only some of
-         ;; them still has a classpath, and a program, to give it.
-         _ (let [missing (distinct (remove #(get-in edn [:aliases %]) alias-kws))]
-             (when (seq missing)
-               (warn "Specified aliases are undeclared and are not being used: "
-                     (pr-str (vec missing)))))
-         main-opts (:main-opts argmap)
-         ;; Path order matches the clj CLI: the selected aliases' :extra-paths
-         ;; come FIRST (in alias-selection order), then the project's :paths —
-         ;; or an alias's :replace-paths, which :extra-paths still precedes.
-         ;; `clojure -A:t -Spath` prints `test src`, not `src test`, and the
-         ;; order is load-bearing: the loader takes the first root that has the
-         ;; namespace, so a -A:dev extra path shadows the project's own copy
-         ;; rather than being shadowed by it.
-         ;; tool mode (-T): the project's own paths and deps are replaced —
-         ;; the tool's alias supplies its own (clj CLI tool-basis defaults
-         ;; :replace-paths ["."] :replace-deps {}).
-         project-paths (concat (:extra-paths argmap)
-                               (or (:replace-paths argmap) (:paths argmap)
-                                   (if tool? ["."] (or (:paths edn) ["src"])))
-                               ;; last: a task run's bb.edn paths (see read-bb-file)
-                               (:paths bb-extra))
+         _ (warn-undeclared-aliases! edn alias-kws)
+         project-paths (project-paths-for edn argmap bb-extra tool?)
          project-roots (map #(abspath project-dir %) project-paths)
-         all-deps (merge (or (:replace-deps argmap) (:deps argmap)
-                             (if tool? {} (:deps edn)))
-                         (:deps bb-extra)
-                         (:extra-deps argmap))
-          ;; :cp (the CLI's -Scp) supplies the roots outright, so the dependency
-          ;; graph is never expanded and nothing is fetched. The deps.edn chain is
-          ;; still read and the aliases still combine — that is only file reads,
-          ;; and an alias's :main-opts / :exec-fn and the project's :tasks come
-          ;; from there. tools.deps' --skip-cp draws the line in the same place:
-          ;; the merged edn and argmap, without calc-basis.
-          {dep-roots :roots dep-natives :natives dep-provides :provides
-           prep-libs :prep dep-trace :trace dep-graph :graph dep-libs :libs
-           dep-min-versions :min-versions dep-allow-dynamic :allow-dynamic}
-          (when-not cp
-            (binding [*mvn-local-repo* (when-let [r (:mvn/local-repo edn)]
-                                         (abspath project-dir r))
-                      *mvn-repos* (mvn-repo-urls edn)]
-              (resolve-deps-cached project-dir all-deps alias-kws repro?
-                                   {:override-deps (:override-deps argmap)
-                                    :default-deps (:default-deps argmap)
-                                    :trace? trace?
-                                    :graph? graph?})))
-         ;; The floor is checked AFTER resolution, so a dep's own declaration is
-         ;; in hand — a library is the natural declarer, since it knows which
-         ;; jolt its bindings need and the app pulling it in does not. The
-         ;; project's own declaration is checked here too, and is what an app
-         ;; uses to pin the runtime it was written against.
-         _ (check-min-versions!
-            (concat (when-let [v (:jolt/min-version edn)] [[nil v]])
-                    dep-min-versions))
-         _ (when (seq prep-libs)
-             (warn "deps declare :deps/prep-lib steps jolt does not run "
-                   "(their compiled/generated assets will be missing): "
-                   (str/join ", " prep-libs)))]
-     ;; reconcile: the project's own roots/natives + every dep's, deduped once.
-     ;; With :cp the given roots ARE the answer — they replace the project's own
-     ;; paths too, like the clj CLI, where -Scp is the whole classpath.
-     {:roots (dedup-by identity (or cp (concat project-roots dep-roots)))
-      :main-opts main-opts
-      ;; the combined alias args map — the CLI's -X/-T read :exec-fn /
-      ;; :exec-args / :ns-default / :ns-aliases from it.
-      :argmap argmap
-      ;; the project's own paths (relative to project-dir) and absolute resource
-      ;; roots, plus its :jolt/build options — `jolt build` uses these to bundle
-      ;; resources into / alongside a standalone binary.
-      :project-dir project-dir
-      :project-paths (vec project-paths)
-      :project-roots (vec project-roots)
-      :build (:jolt/build edn)
-      ;; Cooperative aspect declarations are a library-authoring concern. The
-      ;; CLI reads this root-project configuration to generate/check the same
-      ;; schema-1 manifest consumed by ordinary build selections.
-      :aspect-authoring (:jolt/aspects edn)
-      :embed-dirs (mapv #(abspath project-dir %) (:embed (:jolt/build edn)))
-      ;; :tasks from both files, bb.edn last — a name in both is babashka's.
-      ;; (When bb.edn IS the project config the second merge is a no-op.)
-      :tasks (not-empty (merge (:tasks edn) (:tasks bb-edn)))
-      ;; the project's own specs are rooted at the project, the deps' at their own
-      ;; deps.edn's directory (resolve-deps attached those). Deduped by
-      ;; native-key, which does not read the root — two deps naming the same lib
-      ;; still reconcile to one load, keeping the first one's root.
-      :natives (dedup-by native-key
-                         (concat (map #(assoc % :jolt.deps/root project-dir)
-                                      (:jolt/native edn))
-                                 dep-natives))
-      ;; the project's own vouched-for defs first, then every dep's, deduped —
-      ;; `jolt build --tree-shake` hands the union to the bail scan. The
-      ;; project's list is where an app allows a site in a library that has
-      ;; not shipped its own list yet.
-      :allow-dynamic (dedup-by identity
-                               (concat (allow-dynamic-entries edn) dep-allow-dynamic))
-      ;; declared host-class providers (RFC 0014), the project's own first: a
-      ;; project may supply a class itself rather than take a library's.
-      :provides (host-class-providers (concat (provides-entries edn nil) dep-provides))
-      ;; :jolt/replaces — namespaces jolt provides as a host built-in
-      ;; (babashka.fs, babashka.process) that THIS project supplies itself, so
-      ;; its copy resolves ahead of jolt's.
-      ;; The PROJECT's only: a library that took a built-in over would decide
-      ;; what the namespace means for every other library in the program, which
-      ;; is what host-class-providers already refuses for classes.
-      :replaces (mapv str (:jolt/replaces edn))
-      ;; :jolt/features — extra reader-conditional keys this project wants read,
-      ;; on top of jolt's own {:jolt :clj :default}. Additive: it cannot remove
-      ;; one. The PROJECT's only, for the same reason :jolt/replaces is — the
-      ;; feature set decides which branch EVERY library in the program is read
-      ;; through, so a dependency must not get to change it under the project.
-      :features (mapv #(if (keyword? %) (name %) (str %)) (:jolt/features edn))
-      ;; the expansion trace, when it was asked for (-Stree renders it)
-      :trace dep-trace
-      ;; the selected-edge graph and its coordinates (-Sgraph renders these),
-      ;; with the repositories the resolution used — -Soutdated asks those for
-      ;; a newer version, and *mvn-repos* is bound only around the expansion.
-      :graph dep-graph
-      :libs dep-libs
-      :mvn-repos (mvn-repo-urls edn)
-      ;; nREPL middleware a library contributes (jolt.nrepl composes them over its
-      ;; built-in handler) — symbols resolving to a middleware fn or a vector of them.
-      :nrepl-middleware (:nrepl/middleware edn)})))
+         all-deps (project-deps-for edn argmap bb-extra tool?)
+         ;; :cp (the CLI's -Scp) supplies the roots outright, so the dependency
+         ;; graph is never expanded and nothing is fetched. The deps.edn chain is
+         ;; still read and the aliases still combine — that is only file reads,
+         ;; and an alias's :main-opts / :exec-fn and the project's :tasks come
+         ;; from there. tools.deps' --skip-cp draws the line in the same place:
+         ;; the merged edn and argmap, without calc-basis. What the libraries
+         ;; declare in their own deps.edn is still read, from the one above
+         ;; each given root (jolt.deps.cp/cp-declarations).
+         deps (if cp
+                (scp/cp-declarations project-dir project-roots all-deps cp)
+                (binding [*mvn-local-repo* (when-let [r (:mvn/local-repo edn)]
+                                             (abspath project-dir r))
+                          *mvn-repos* (mvn-repo-urls edn)]
+                  (resolve-deps-cached project-dir all-deps alias-kws repro?
+                                       {:override-deps (:override-deps argmap)
+                                        :default-deps (:default-deps argmap)
+                                        :trace? trace?
+                                        :graph? graph?})))]
+     (check-resolved-project! edn (:min-versions deps) (:prep deps))
+     (project-resolution project-dir cp
+                         (assoc edns :argmap argmap :project-paths project-paths
+                                     :project-roots project-roots)
+                         deps))))
 
 (defn project-tasks
   "The project's :tasks map — deps.edn's and bb.edn's merged, bb.edn last —
   read from the config files alone. Naming what a project can run needs no
   dependency expansion, and a project whose deps don't resolve (offline, a
-  typo'd coordinate) should still be able to list its tasks."
-  [project-dir]
-  (let [user-edn (when-not (getenv "JOLT_NO_USER_DEPS")
+  typo'd coordinate) should still be able to list its tasks. REPRO? (-Srepro)
+  leaves the user deps.edn and deps.local.edn out, as a resolution does."
+  ([project-dir] (project-tasks project-dir false))
+  ([project-dir repro?]
+  (let [user-edn (when-not (or repro? (getenv "JOLT_NO_USER_DEPS"))
                    (try (read-deps-file (user-deps-path)) (catch :default _ nil)))]
     (not-empty (merge (:tasks user-edn)
                       (:tasks (read-deps-file (str project-dir "/deps.edn")))
-                      (:tasks (read-edn (str project-dir "/bb.edn")))))))
+                      (:tasks (try (read-local-edn project-dir repro?) (catch :default _ nil)))
+                      (:tasks (read-edn (str project-dir "/bb.edn"))))))))
 
 (defn env-info
   "The files a resolution reads and the caches it fetches into, as data. One
@@ -1852,19 +1458,64 @@
   the user deps.edn is being skipped (-Srepro / JOLT_NO_USER_DEPS)."
   ([project-dir] (env-info project-dir false))
   ([project-dir repro?]
-   (let [repro? (boolean (or repro? (getenv "JOLT_NO_USER_DEPS")))
+   (let [skip-local? (skip-local-deps? repro?)
+         repro? (boolean (or repro? (getenv "JOLT_NO_USER_DEPS")))
          user (user-deps-path)
          project (str project-dir "/deps.edn")
+         local (local-deps-path project-dir)
          bb (str project-dir "/bb.edn")]
      {:project-dir project-dir
       :config-user (when-not repro? user)
       :config-project project
+      :config-local (when-not skip-local? local)
       :config-files (vec (concat (when (and (not repro?) (file-exists? user)) [user])
                                  (when (file-exists? project) [project])
+                                 (when (and (not skip-local?) (file-exists? local)) [local])
                                  (when (file-exists? bb) [bb])))
-      :gitlibs-dir (gitlibs-dir)
+      :gitlibs-dir (git/gitlibs-dir)
       :mvn-local-repo (m2-repo-dir)
       :repro repro?})))
+
+;; The :jolt/provides rows this process has handed to the runtime. A project's
+;; resolved deps install theirs at launch and every add-deps call adds its own,
+;; so a class is claimed once however many times its library is added: a second
+;; claim on a class the first one's install namespace already registered would be
+;; dropped as one "this jolt provides", with a warning about a stale library.
+;; Tracked per [install-ns class], not per row, because the runtime judges each
+;; class: a re-add under another coordinate, or a newer version declaring one
+;; more class, is a different row that must still claim only what is new.
+(defonce ^:private installed-provides (atom []))
+
+(defn- fresh-class-providers
+  "The :jolt/provides rows in ENTRIES this process hasn't installed yet, checked
+  together with the installed ones. Throws, changing nothing, when one would give
+  a class a second provider."
+  [entries]
+  (let [seen @installed-provides
+        claimed (set (for [[install-ns _ & classes] seen, c classes] [install-ns c]))
+        fresh (vec (keep (fn [[install-ns lib & classes]]
+                           (when-let [cs (seq (remove #(claimed [install-ns %]) classes))]
+                             (into [install-ns lib] cs)))
+                         (distinct entries)))]
+    (when (seq fresh)
+      (decl/host-class-providers (concat seen fresh)))
+    fresh))
+
+(defn- register-class-providers! [fresh]
+  (doseq [[install-ns lib & classes] fresh]
+    (jolt.host/register-class-provider! install-ns lib (vec classes)))
+  (when (seq fresh)
+    (swap! installed-provides into fresh))
+  nil)
+
+(defn install-class-providers!
+  "Hand :jolt/provides rows (RFC 0014), as host-class-providers returns them, to
+  the runtime so a reference to a provided class autoloads its install
+  namespace. Classes an install namespace already claimed in this process are
+  skipped, and the new rows are checked together with the installed ones, so a
+  library added later can't claim a class that another one already provides."
+  [entries]
+  (register-class-providers! (fresh-class-providers entries)))
 
 (defn add-deps
   "Resolve an inline deps map and add the resulting source roots to the loader,
@@ -1883,31 +1534,48 @@
   namespace the runtime already resolves. Returns the vector of roots added
   (empty when everything was already on the roots).
 
-  :jolt/native declarations carried by added deps are NOT auto-loaded (that is
-  a project-launch concern — see jolt.main); a warning names them so the
-  caller can load via jolt.ffi. The second arity accepts an options map for
-  babashka call-shape compatibility; no options are currently honored."
+  The added libraries' :jolt/provides declarations are installed, as a
+  project's are at launch, so a class one of them provides autoloads its
+  install namespace on first reference.
+
+  The added libraries' :jolt/native declarations load as a dependency's do at
+  launch: each opens on the first require of one of that library's
+  namespaces (or the first call of a foreign symbol nothing loaded defines),
+  and an :eager or :process spec opens now. Natives of a library whose roots
+  were already present are left alone, since launch registered them. The
+  second arity accepts an options map for babashka call-shape compatibility;
+  no options are currently honored."
   ([deps-map] (add-deps deps-map nil))
   ([{:keys [deps] :as m} _opts]
    (let [base (or (getenv "JOLT_PWD") ".")
-         {:keys [roots natives]}
+         {:keys [roots natives immutable-roots provides]}
          (binding [*mvn-local-repo* (when-let [r (:mvn/local-repo m)]
                                       (abspath base r))]
            (resolve-deps deps base))
          current (vec (jolt.host/source-roots))
-         added (vec (remove (set current) (dedup-by identity roots)))]
+         added (vec (remove (set current) (dedup-by identity roots)))
+         ;; checked before anything changes, so a refused claim leaves the
+         ;; loader as it was rather than the library's roots added and its
+         ;; classes unregistered
+         fresh (fresh-class-providers (decl/host-class-providers provides))]
+     (jolt.host/add-immutable-roots! immutable-roots)
      (when (seq added)
        (jolt.host/set-source-roots! (into current added)))
-     (when (seq natives)
-       (info "added deps declare :jolt/native libraries (not auto-loaded): "
-             (pr-str (mapv #(dissoc % :jolt.deps/root)
-                           (dedup-by native-key natives)))))
+     ;; after the roots, so the install namespace a class reference loads is
+     ;; already findable
+     (register-class-providers! fresh)
+     ;; after the roots too: a deferred native is keyed by the roots its
+     ;; library's namespaces load from
+     (let [new? (set added)
+           fresh-natives (filterv #(some new? (:jolt.deps/paths %)) natives)]
+       (when (seq fresh-natives)
+         (natives/load-project-natives! (decl/reconcile-natives fresh-natives) true base)))
      added)))
 
 (defn- required-host
   []
-  {:home-dir #(getenv "HOME")
-   :gitlibs-dir gitlibs-dir
+  {:home-dir home-dir
+   :gitlibs-dir git/gitlibs-dir
    :file-exists? file-exists?
    :mkdirs! #(do (mkdirs! %) nil)
    :delete! #(do (rm-f %) nil)

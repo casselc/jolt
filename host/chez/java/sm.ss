@@ -95,11 +95,10 @@
 ;; dispatches wrongly on either. Neither order is safe on its own. What makes it
 ;; safe is R0(d): the fiber is pinned to its carrier and ONLY that carrier's
 ;; thread dequeues it, so the carrier executing this sequence cannot also be
-;; dispatching it. A cross-thread sa-fiber-resume landing before scheduler
-;; ownership records a pending wake; the carrier publishes it after this escape.
-;; Anything that gave a second thread the right to run this fiber — a manual
-;; sa-fiber-run-all against a live pool is the one way in — breaks the park, not
-;; just the counters.
+;; dispatching it. A cross-thread sa-fiber-resume landing mid-sequence only flips
+;; 'parked to 'ready and enqueues. Anything that gave a second thread the right to
+;; run this fiber — a manual sa-fiber-run-all against a live pool is the one way
+;; in — breaks the park, not just the counters.
 (define (jolt-sm-park! f resume)
   ;; unreachable, both ops check before they touch the channel; kept because this
   ;; is the point the invariant is actually load-bearing
@@ -137,19 +136,96 @@
 ;; exactly as jolt-fiber-waiter-wait! does it: a deliver that beat the commit is
 ;; seen here and the resume runs inline instead of parking.
 ;; The commit and the park that follows it are ONE non-preemptible region. A
-;; timer landing between them finds the fiber already marked 'parked, records a
-;; pending wake, and lets the carrier publish it only after the park escape.
-;; jolt-sm-park! clears the interrupt region as it escapes; the no-park path exits
-;; it here.
+;; timer landing between them finds the fiber already marked 'parked, sets it
+;; back to 'ready and enqueues it, and then the park runs anyway — so the fiber
+;; is on the run queue AND parked, gets dispatched, and returns from its park
+;; with an empty mailbox. jolt-sm-park! clears the region as it escapes; the
+;; no-park path exits it here.
 (define (jolt-sm-commit! f h resume)
+  (jolt-fiber-may-park! 'jolt-sm-commit!)
   (disable-interrupts)
   (let* ((park? (jolt-with-mutex (alt-handler-wmu h)
                   (if (vector-ref (alt-handler-mailbox h) 0)
                       #f
-                      (begin (jolt-fiber-park-commit! f 'sm-commit-park) #t)))))
-    (if park?
-        (jolt-sm-park! f resume)
-        (begin (enable-interrupts) (resume)))))
+                      (jolt-fiber-commit-park! f h)))))
+    (cond
+      (park? (jolt-sm-park! f resume))
+      ;; an interrupt is pending (fibers.ss): abandon the wait and raise, inside
+      ;; the driver's handler, which marks the fiber dead and closes its channel
+      ((and (jolt-fiber-interrupt f) (fx=? 0 (jolt-fiber-mask f)))
+       (enable-interrupts)
+       (alt-claim! h)
+       (jolt-fiber-check-interrupt! f))
+      (else (enable-interrupts) (resume)))))
+
+;; --- the interruptible cheap park (<!! / >!! in a CPS'd go body) -------------
+;; <!! and >!! answer Thread.interrupt with InterruptedException and <! / >! do
+;; not (async.ss ac-intr-wait!). The capture park gets that from
+;; jolt-fiber-waiter-wait!/ibox; this is the same protocol for the cheap park, so
+;; a go body parked in <!! costs a stored closure rather than a captured stack.
+;; The pass keeps the kinds apart (async.clj sm-park-kind): only __sm-take!! and
+;; __sm-put!! come here, and <! / >! park exactly as before.
+;;
+;; The shape is Kotlin's suspendCancellableCoroutine. While the op waits, the
+;; interrupt of this fiber's Thread resumes it while it is parked on this op's
+;; handler (fibers.ss jolt-fiber-iwait-wake!). The resume re-enters jolt-sm-drive, which
+;; finds the mailbox empty and commits to the same wait again — and that
+;; commit reads the flag, consumes it, CLAIMS the handler so no channel
+;; can deliver into it, takes the dead handler off the channel, and raises
+;; InterruptedException from inside the driver. If the claim is lost, a delivery
+;; is already under way: the flag is put back and the wait finishes with that
+;; value, as it does on the capture path and on a thread.
+;;
+;; WHY RAISING HERE IS THE CAPTURE PATH'S OUTCOME. The raise does not happen at the
+;; <!! as written — the stack that held it is gone — but at the driver's re-entry,
+;; so no user handler that was live at the park is live at the raise. That is
+;; equivalent only because there never is one: the pass emits no cheap park inside
+;; a handler. `try` is in sm-opaque (async.clj), so a park inside one is left as a
+;; plain call and parks by capture, and so is every form that establishes a handler
+;; or a wind, since each puts its body behind a try or an fn* (binding, locking,
+;; dosync, with-open, and any macro, because the pass expands before it looks); an
+;; fn* is opaque too. run-gosm.ss pins both halves on the emitted Scheme: 1c finds
+;; no rewritten park inside a dynamic-wind (try/finally, binding), and 1e finds
+;; none inside a try/catch, which emits a handler and no wind for 1c to see.
+;; A park's argument is evaluated before the op, never inside a callee's extent. So
+;; an exception at a cheap park site can only leave the go body, where the driver's
+;; handler reports it and closes the result channel — exactly what the capture
+;; path's go-spawn guard does with the same InterruptedException.
+(define-record-type sm-wait
+  (fields step h ch put? ibox)
+  (nongenerative sm-wait-v2))
+
+;; jolt-sm-commit! with the interrupt arm. W holds the step to resume with.
+(define (jolt-sm-commit!/intr f w)
+  (jolt-fiber-may-park! 'jolt-sm-commit!)
+  (let* ((h (sm-wait-h w)) (wmu (alt-handler-wmu h))
+         (ibox (sm-wait-ibox w)))
+    (disable-interrupts)
+    (let ((park? (jolt-with-mutex wmu
+                   (cond
+                     ((vector-ref (alt-handler-mailbox h) 0) #f)
+                     ;; 'interrupted when the flag was set, read and cleared
+                     ;; under the carrier's mutex (fibers.ss)
+                     (else (jolt-fiber-commit-park/ibox! f h ibox))))))
+      (cond
+        ((eq? park? 'interrupted)
+         (enable-interrupts)
+         (if (alt-claim! h)
+             (begin
+               (jolt-fiber-drop-waiter! (sm-wait-ch w) h (sm-wait-put? w))
+               (jolt-interrupted-throw! (if (sm-wait-put? w) ">!!" "<!!")))
+             (begin
+               (set-box! ibox #t)
+               (jolt-sm-commit! f h (sm-wait-step w)))))
+        (park? (jolt-sm-park! f w))
+        ;; a fiber interrupt is pending (fibers.ss), as in jolt-sm-commit!
+        ((and (jolt-fiber-interrupt f) (fx=? 0 (jolt-fiber-mask f)))
+         (enable-interrupts)
+         (alt-claim! h)
+         (jolt-fiber-check-interrupt! f))
+        (else
+         (enable-interrupts)
+         ((sm-wait-step w)))))))
 
 ;; --- the driver -------------------------------------------------------------
 ;; The fiber thunk of a CPS'd body. It runs on the first entry AND on every
@@ -179,12 +255,33 @@
           (go-chan-finish! w e))            ; publishes the failure, then closes w
         (jolt-fiber-dead! f e))
       (lambda ()
-        (let ((step (jolt-fiber-sm f)))
-          ;; 'running marks "a driver is on the stack" — see jolt-sm-park!
-          (jolt-fiber-sm-set! f 'running)
-          (if (procedure? step)
-              (step)
-              (jolt-invoke body-fn (lambda (v) (jolt-sm-finish! w f v)))))))))
+        ;; The handler a cheap park committed on, or #f on the first entry. It is
+        ;; cleared here, as the full park clears it on its way back, so a later
+        ;; park that is not a channel wait is never taken for one by interrupt!.
+        (let ((h (jolt-fiber-parked-on f)))
+          (when h
+            (jolt-fiber-parked-on-set! f #f)
+            ;; an interrupt is raised before the step runs, so the step never
+            ;; reads the mailbox the wake left empty, and the wait is claimed
+            ;; first so no value lands in it after the fiber is gone
+            (when (and (jolt-fiber-interrupt f) (fx=? 0 (jolt-fiber-mask f)))
+              (alt-claim! h)))
+          (jolt-fiber-check-interrupt! f)
+          (let ((step (jolt-fiber-sm f)))
+            ;; 'running marks "a driver is on the stack" — see jolt-sm-park!
+            (jolt-fiber-sm-set! f 'running)
+            (cond
+              ;; Resumed with nothing delivered: a wake from a registration an
+              ;; interrupt left behind (see jolt-fiber-waiter-wait!), or, for an
+              ;; interruptible wait, the carrier's interrupt, which the commit
+              ;; reads. Commit to the same wait again.
+              ((and h (not (vector-ref (alt-handler-mailbox h) 0)))
+               (if (sm-wait? step)
+                   (jolt-sm-commit!/intr f step)
+                   (jolt-sm-commit! f h step)))
+              ((sm-wait? step) ((sm-wait-step step)))
+              ((procedure? step) (step))
+              (else (jolt-invoke body-fn (lambda (v) (jolt-sm-finish! w f v)))))))))))
 
 ;; The terminal continuation on a fiber. The value cannot simply be returned: after
 ;; a cheap park nothing is left on the stack to return through, so the delivery and
@@ -237,44 +334,69 @@
 ;; Each op is (op args... k). Off a fiber it is today's blocking op with k applied
 ;; to the result in tail position — so a CPS'd body costs a thread backend nothing
 ;; and grows no stack per park. On a fiber a ready channel completes inline and an
-;; empty/full one parks cheaply.
+;; empty/full one parks cheaply. A port that is not a native channel (a ReadPort
+;; or WritePort of your own) takes the blocking op's custom-port path on a fiber
+;; too, whose promise deref parks by capturing.
 
 ;; The fiber branch checks the driver invariant BEFORE the channel mutex, so a
 ;; misuse throws with the channel and the waiter lists exactly as it found them.
 (define (jolt-sm-take ch k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-take f)
-               (jolt-sm-fiber-take f ch k))
+               (jolt-sm-fiber-take f ch k #f))
         (jolt-invoke k (jolt-async-take ch)))))
 
-(define (jolt-sm-fiber-take f ch k)
+;; <!! — the same op with the interrupt arm (jolt-sm-commit!/intr); on a thread,
+;; the interruptible blocking take.
+(define (jolt-sm-take!! ch k)
+  (let ((f (jolt-current-fiber)))
+    (if (and f (async-chan? ch))
+        (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-take!! f)
+               (jolt-sm-fiber-take f ch k #t))
+        (jolt-invoke k (jolt-async-take!! ch)))))
+
+;; Park on handler H, cheaply; interruptibly when INTR?.
+(define (jolt-sm-park-on! f h ch put? intr? resume)
+  (if intr?
+      (jolt-sm-commit!/intr f (make-sm-wait resume h ch put? (current-interrupt-box)))
+      (jolt-sm-commit! f h resume)))
+
+(define (jolt-sm-fiber-take f ch k intr?)
+  (jolt-fiber-may-park! 'clojure.core.async/<!)   ; before registering as a taker
   (jolt-chan-lock! ch)
   (let ((r (ac-poll!/locked ch)))
     (if (eq? r ac-poll-empty)
-        (let ((h (jolt-fiber-waiter f)))
-          (async-chan-alt-takers-set! ch (append (async-chan-alt-takers ch) (list h)))
-          (ac-notify! ch)
+        (let ((h (begin (ac-check-pending/unlock! ch #f) (jolt-fiber-waiter f))))
+          (ac-add-taker! ch h)
           (if (vector-ref (alt-handler-mailbox h) 0)
               (let ((v (vector-ref (alt-handler-mailbox h) 1)))
                 (jolt-chan-unlock! ch)
                 (jolt-invoke k v))
               (begin
                 (jolt-chan-unlock! ch)
-                (jolt-sm-commit!
-                 f h (lambda () (jolt-invoke k (vector-ref (alt-handler-mailbox h) 1)))))))
+                (jolt-sm-park-on!
+                 f h ch #f intr? (lambda () (jolt-invoke k (vector-ref (alt-handler-mailbox h) 1)))))))
         (begin
           (jolt-chan-unlock! ch)
           (jolt-invoke k r)))))
 
 (define (jolt-sm-put ch v k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-put f)
-               (jolt-sm-fiber-put f ch v k))
+               (jolt-sm-fiber-put f ch v k #f))
         (jolt-invoke k (jolt-async-give ch v)))))
 
-(define (jolt-sm-fiber-put f ch v k)
+(define (jolt-sm-put!! ch v k)
+  (let ((f (jolt-current-fiber)))
+    (if (and f (async-chan? ch))
+        (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-put!! f)
+               (jolt-sm-fiber-put f ch v k #t))
+        (jolt-invoke k (jolt-async-give!! ch v)))))
+
+(define (jolt-sm-fiber-put f ch v k intr?)
+  (jolt-fiber-may-park! 'clojure.core.async/>!)   ; before registering as a putter
   ;; the nil check BEFORE the mutex: it throws, and this path releases by hand
   (async-check-put! v)
   (jolt-chan-lock! ch)
@@ -283,19 +405,19 @@
       ((eq? r 'ok) (jolt-chan-unlock! ch) (jolt-invoke k #t))
       ((eq? r 'closed) (jolt-chan-unlock! ch) (jolt-invoke k #f))
       (else
-       (let ((h (jolt-fiber-waiter f)))
-         (async-chan-alt-putters-set! ch
-           (append (async-chan-alt-putters ch) (list (cons h v))))
-         (ac-notify! ch)
+       (let ((h (begin (ac-check-pending/unlock! ch #t) (jolt-fiber-waiter f))))
+         (ac-add-putter! ch h v)
          (if (vector-ref (alt-handler-mailbox h) 0)
              (let ((ok (vector-ref (alt-handler-mailbox h) 1)))
                (jolt-chan-unlock! ch)
                (jolt-invoke k ok))
              (begin
                (jolt-chan-unlock! ch)
-               (jolt-sm-commit!
-                f h (lambda () (jolt-invoke k (vector-ref (alt-handler-mailbox h) 1)))))))))))
+               (jolt-sm-park-on!
+                f h ch #t intr? (lambda () (jolt-invoke k (vector-ref (alt-handler-mailbox h) 1)))))))))))
 
 (cca-def! "__sm-spawn" jolt-sm-spawn)
 (cca-def! "__sm-take" jolt-sm-take)
 (cca-def! "__sm-put" jolt-sm-put)
+(cca-def! "__sm-take!!" jolt-sm-take!!)
+(cca-def! "__sm-put!!" jolt-sm-put!!)

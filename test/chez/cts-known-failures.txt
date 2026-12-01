@@ -2,7 +2,7 @@
 # The gate fails on any per-namespace change, worse OR better; regenerate
 # with: JOLT_CTS_WRITE_BASELINE=1 host/chez/cts.sh
 clojure.core-test.abs 1 0
-clojure.core-test.bigint 3 0
+clojure.core-test.bigint 2 0
 clojure.core-test.byte 1 0
 # char: the suite's "4+ byte characters" case is host-dependent — it expects a
 # throw on the JVM but the character itself on jank and basilisp, which index
@@ -11,24 +11,19 @@ clojure.core-test.byte 1 0
 # branch asserts. See the :string-model entry in known-divergences.edn.
 clojure.core-test.char 1 0
 clojure.core-test.dec 1 0
-clojure.core-test.double-qmark 3 0
-# eq / not-eq: two ##NaN rows the suite itself flags as arguably-undefined.
+# eq / not-eq: ##NaN rows the suite itself flags as arguably-undefined.
 # (= (list ##NaN) (list ##NaN)) is true on the JVM only because the compiler
 # hands both lists the same boxed Double and Util.equiv short-circuits on
 # reference identity; jolt compares by value and says false. (not= ##NaN ##NaN)
 # is the JVM bug the suite links (ask.clojure.org 14298) — it answers false
 # where jolt answers true. Both recorded in known-divergences (:numeric-model).
-# The third row in each is (= (float 0.1) (double 0.1)), which follows from
-# Chez's one flonum type (:integer-box-model).
-clojure.core-test.eq 2 0
-clojure.core-test.float 1 0
+clojure.core-test.eq 1 0
 clojure.core-test.inc 1 0
 clojure.core-test.int-qmark 3 0
-clojure.core-test.lazy-seq 1 2
 clojure.core-test.minus 2 0
 clojure.core-test.mod 18 0
 clojure.core-test.neg-int-qmark 1 0
-clojure.core-test.not-eq 3 0
+clojure.core-test.not-eq 2 0
 # num: the suite's :clj branch dispatches a definterface over ^long/^Object and
 # ^double/^Object overloads to prove `num` boxes, and asserts (num 1N) is a
 # clojure.lang.BigInt. jolt has one integer type and no primitive-overload
@@ -36,12 +31,32 @@ clojure.core-test.not-eq 3 0
 clojure.core-test.num 3 0
 clojure.core-test.parse-uuid 3 0
 clojure.core-test.plus 11 0
-clojure.core-test.plus-squote 11 0
+clojure.core-test.plus-squote 9 0
 clojure.core-test.pos-int-qmark 1 0
 clojure.core-test.quot 25 0
 clojure.core-test.rem 16 0
 clojure.core-test.short 1 0
 clojure.core-test.star 11 0
-clojure.core-test.star-squote 13 0
-clojure.core-test.transient 4 0
+clojure.core-test.star-squote 9 0
+# nil-punning: a nil string answers nil (false for starts-with?/ends-with?)
+# where the suite's :default branch asserts the JVM's NullPointerException.
+# Its :cljs and :cljr branches already differ there. A :permissive entry in
+# known-divergences.edn (jolt-gcce6). The string-test entries below marked
+# nil-punning are the same case.
+clojure.core-test.subs 1 0
+clojure.core-test.transient 2 0
 clojure.core-test.vec 1 0
+# nil-punning
+clojure.string-test.capitalize 1 0
+# nil-punning
+clojure.string-test.ends-with-qmark 1 0
+# nil-punning
+clojure.string-test.escape 1 0
+# nil-punning
+clojure.string-test.lower-case 1 0
+# nil-punning
+clojure.string-test.reverse 1 0
+# nil-punning
+clojure.string-test.starts-with-qmark 1 0
+# nil-punning
+clojure.string-test.upper-case 1 0

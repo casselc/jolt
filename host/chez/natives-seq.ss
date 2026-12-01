@@ -28,73 +28,100 @@
 ;; inputs]) — a multi-collection sequence/transduce, or medley's sequence-padded
 ;; calling (f acc i1 i2 …) — via a trailing variadic clause, so the single-input
 ;; hot path stays allocation-free while (rf result (apply f inputs)) still works.
+;; A transducer and the reducing fn it makes are the fns the reference's map,
+;; filter, ... return, so they carry those fns' JVM class names (Clojure 1.12.6's
+;; AOT-compiled clojure.core, where the numbers are fixed): Chez names a closure
+;; after the identifier it is bound to, and fn-form-registry.ss maps each name to
+;; itself as the class (class (map inc)) reports.
+(define-syntax jvm-class-named
+  (syntax-rules () ((_ name e) (let ((name e)) name))))
 (define (td-map f)
-  (lambda (rf)
-    (case-lambda
-      (() (jolt-invoke rf))
-      ((acc) (jolt-invoke1 rf acc))
-      ((acc x) (jolt-invoke2 rf acc (jolt-invoke1 f x)))
-      ((acc . xs) (jolt-invoke2 rf acc (apply jolt-invoke f xs))))))
+  (jvm-class-named clojure.core$map$fn__5950
+    (lambda (rf)
+      (jvm-class-named clojure.core$map$fn__5950$fn__5951
+        (case-lambda
+          (() (jolt-invoke rf))
+          ((acc) (jolt-invoke1 rf acc))
+          ((acc x) (jolt-invoke2 rf acc (jolt-invoke1 f x)))
+          ((acc . xs) (jolt-invoke2 rf acc (apply jolt-invoke f xs))))))))
 (define (td-filter pred)
-  (lambda (rf)
-    (case-lambda
-      (() (jolt-invoke rf))
-      ((acc) (jolt-invoke1 rf acc))
-      ((acc x) (if (jolt-truthy? (jolt-invoke1 pred x))
-                   (jolt-invoke2 rf acc x)
-                   acc)))))
+  (jvm-class-named clojure.core$filter$fn__5977
+    (lambda (rf)
+      (jvm-class-named clojure.core$filter$fn__5977$fn__5978
+        (case-lambda
+          (() (jolt-invoke rf))
+          ((acc) (jolt-invoke1 rf acc))
+          ((acc x) (if (jolt-truthy? (jolt-invoke1 pred x))
+                       (jolt-invoke2 rf acc x)
+                       acc)))))))
 (define (td-remove pred) (td-filter (lambda (x) (jolt-not (jolt-invoke1 pred x)))))
 (define (td-take n)
-  (lambda (rf)
-    (let ((left n))
-      (case-lambda
-        (() (jolt-invoke rf))
-        ((acc) (jolt-invoke1 rf acc))
-        ((acc x) (if (<= left 0)
-                     (make-jolt-reduced acc)
-                     (let ((r (jolt-invoke2 rf acc x)))
-                       (set! left (- left 1))
-                       (if (<= left 0) (ensure-reduced r) r))))))))
+  (jvm-class-named clojure.core$take$fn__5993
+    (lambda (rf)
+      (let ((left n))
+        (jvm-class-named clojure.core$take$fn__5993$fn__5994
+          (case-lambda
+            (() (jolt-invoke rf))
+            ((acc) (jolt-invoke1 rf acc))
+            ((acc x) (if (<= left 0)
+                         (make-jolt-reduced acc)
+                         (let ((r (jolt-invoke2 rf acc x)))
+                           (set! left (- left 1))
+                           (if (<= left 0) (ensure-reduced r) r))))))))))
 (define (td-drop n)
-  (lambda (rf)
-    (let ((left n))
-      (case-lambda
-        (() (jolt-invoke rf))
-        ((acc) (jolt-invoke1 rf acc))
-        ((acc x) (if (> left 0) (begin (set! left (- left 1)) acc)
-                     (jolt-invoke2 rf acc x)))))))
+  (jvm-class-named clojure.core$drop$fn__6009
+    (lambda (rf)
+      (let ((left n))
+        (jvm-class-named clojure.core$drop$fn__6009$fn__6010
+          (case-lambda
+            (() (jolt-invoke rf))
+            ((acc) (jolt-invoke1 rf acc))
+            ((acc x) (if (> left 0) (begin (set! left (- left 1)) acc)
+                         (jolt-invoke2 rf acc x)))))))))
 (define (td-take-while pred)
-  (lambda (rf)
-    (case-lambda
-      (() (jolt-invoke rf))
-      ((acc) (jolt-invoke1 rf acc))
-      ((acc x) (if (jolt-truthy? (jolt-invoke1 pred x))
-                   (jolt-invoke2 rf acc x)
-                   (make-jolt-reduced acc))))))
+  (jvm-class-named clojure.core$take_while$fn__6001
+    (lambda (rf)
+      (jvm-class-named clojure.core$take_while$fn__6001$fn__6002
+        (case-lambda
+          (() (jolt-invoke rf))
+          ((acc) (jolt-invoke1 rf acc))
+          ((acc x) (if (jolt-truthy? (jolt-invoke1 pred x))
+                       (jolt-invoke2 rf acc x)
+                       (make-jolt-reduced acc))))))))
 (define (td-drop-while pred)
-  (lambda (rf)
-    (let ((dropping #t))
-      (case-lambda
-        (() (jolt-invoke rf))
-        ((acc) (jolt-invoke1 rf acc))
-        ((acc x) (begin
-                   (when (and dropping (not (jolt-truthy? (jolt-invoke1 pred x))))
-                     (set! dropping #f))
-                   (if dropping acc (jolt-invoke2 rf acc x))))))))
+  (jvm-class-named clojure.core$drop_while$fn__6024
+    (lambda (rf)
+      (let ((dropping #t))
+        (jvm-class-named clojure.core$drop_while$fn__6024$fn__6025
+          (case-lambda
+            (() (jolt-invoke rf))
+            ((acc) (jolt-invoke1 rf acc))
+            ((acc x) (begin
+                       (when (and dropping (not (jolt-truthy? (jolt-invoke1 pred x))))
+                         (set! dropping #f))
+                       (if dropping acc (jolt-invoke2 rf acc x))))))))))
 ;; (mapcat f) transducer: map f, then splice (cat) f's result into rf, honoring a
-;; mid-splice `reduced`.
+;; mid-splice `reduced`. The JVM's is (comp (map f) cat), so like map's its step
+;; takes several inputs: (sequence (mapcat list) [1 2] [3 4]) is (1 3 2 4) -- and
+;; its classes are comp's fn and map's reducing fn.
 (define (td-mapcat f)
-  (lambda (rf)
-    (case-lambda
-      (() (jolt-invoke rf))
-      ((acc) (jolt-invoke1 rf acc))
-      ((acc x) (let loop ((acc acc)
-                          (xs (seq->list (jolt-seq (jolt-invoke1 f x)))))
-                 (if (or (null? xs) (jolt-reduced? acc)) acc
-                     (loop (jolt-invoke2 rf acc (car xs)) (cdr xs))))))))
+  (jvm-class-named clojure.core$comp$fn__5895
+    (lambda (rf)
+      (define (splice acc r)
+        (let loop ((acc acc) (xs (seq->list (jolt-seq r))))
+          (if (or (null? xs) (jolt-reduced? acc)) acc
+              (loop (jolt-invoke2 rf acc (car xs)) (cdr xs)))))
+      (jvm-class-named clojure.core$map$fn__5950$fn__5951
+        (case-lambda
+          (() (jolt-invoke rf))
+          ((acc) (jolt-invoke1 rf acc))
+          ((acc x) (splice acc (jolt-invoke1 f x)))
+          ((acc x . xs) (splice acc (apply jolt-invoke f x xs))))))))
 
 ;; (into to xform from): transduce `from` through `xform` with conj as the rf.
 (define (into-xform to xform from)
+  (if (htable-sorted? to) (sorted-into to xform from) (into-xform-conj to xform from)))
+(define (into-xform-conj to xform from)
   ;; conj onto a nil accumulator starts a list, as (conj nil x) does — into nil
   ;; is (reduce conj nil from) on the JVM, and an empty source leaves nil.
   (let* ((conj-rf (lambda a (if (fx=? (length a) 1) (car a)   ; completion = identity
@@ -102,23 +129,68 @@
          (xrf (jolt-invoke xform conj-rf))
          ;; into-fold, not reduce-seq: an IReduce(Init) source drives its own
          ;; reduce here too (seq.ss).
-         (res (into-fold xrf to from)))
-    (jolt-invoke xrf res)))
+         (res (jolt-invoke xrf (into-fold xrf to from))))
+    ;; jolt-conj1 carries no meta; the JVM's into keeps to's (with-meta on the
+    ;; transient path, conj's own carry otherwise), as jolt-into does
+    (if (jolt-nil? to) res (meta-carry-conj to res))))
+
+;; A native vector (including an RRB slice tagged as a SubVector) has its
+;; own logical count and leaves. Only the predicate and mapper call out.
+;; Either callback can capture a continuation, so the output so far must stay
+;; immutable: resuming one sees it as it was at capture time, even after
+;; completion. An immutable list gives that at one cons per kept element, where
+;; a persistent pvec-conj per element copied the 32-slot tail every time. The
+;; vector is built once, at the end, from the list.
+;; Mapper results, even Reduced values, are elements of the output.
+(define (vector-filter-map-finish to kept n)
+  (if (fxzero? n)
+      to
+      (let ((buf (make-vector n)))
+        (let fill ((k (fx- n 1)) (xs kept))
+          (if (pair? xs)
+              (begin (vector-set! buf k (car xs)) (fill (fx- k 1) (cdr xs)))))
+        (let ((built (make-pvec buf)))
+          (if (fxzero? (pvec-cnt to)) built (pvec-catvec to built))))))
+(define (jolt-vector-filter-map to pred mapper from)
+  (let ((end (pvec-cnt from)))
+    (let walk ((i 0) (kept '()) (n 0))
+      (if (fx=? i end)
+          (meta-carry-conj to (vector-filter-map-finish to kept n))
+          (let*-values (((leaf offset) (pv-leaf-for from i))
+                        ((stop) (fxmin (vector-length leaf) (fx+ offset (fx- end i)))))
+            (let step ((j offset) (kept kept) (n n))
+              (if (fx<? j stop)
+                  (let ((x (vector-ref leaf j)))
+                    (if (jolt-truthy? (jolt-invoke1 pred x))
+                        (step (fx+ j 1) (cons (jolt-invoke1 mapper x) kept) (fx+ n 1))
+                        (step (fx+ j 1) kept n)))
+                  (walk (fx+ i (fx- stop offset)) kept n))))))))
 
 ;; mapcat: (mapcat f) -> transducer; (mapcat f coll & colls) -> map f across the
 ;; colls (stops at shortest), then concat the results.
 (define (jolt-mapcat f . colls)
   (if (null? colls)
       (td-mapcat f)
-      ;; lazily concat the per-element results — no seq->list, so mapcat over an
-      ;; infinite source stays lazy; the outer lazy-seq node defers the first
-      ;; element so a side-effecting f does not fire at construction (LazySeq).
-      (jolt-make-lazy-src lz-mapcat f colls)))
+      ;; clojure.core/mapcat is (apply concat (apply map f colls)), and that apply
+      ;; realizes the mapped seq four elements in (a chunked source, its first
+      ;; chunk) before concat returns — so a bad f or a non-seqable coll throws at
+      ;; the call. The rest is concatenated lazily, so an infinite source stays
+      ;; lazy; each element's f result is computed once, in the mapped seq.
+      (let ((m (apply jolt-map f colls)))
+        (let loop ((s (jolt-seq m)) (i 1))
+          (when (and (not (jolt-nil? s)) (fx<? i 4))
+            (loop (jolt-next s) (fx+ i 1))))
+        (jolt-make-lazy-src lz-mapcat-seq m jolt-nil))))
 
 ;; take-while / drop-while: 1-arg -> transducer; 2-arg -> a seq over the coll.
 (define lz-mapcat
   (register-lazy-src! 'mapcat
     (lambda (f colls) (jolt-seq (lazy-concat-seq (apply jolt-map f colls))))))
+;; the source jolt-mapcat builds now: the already-mapped seq. 'mapcat stays
+;; registered so an image dumped with one still restores.
+(define lz-mapcat-seq
+  (register-lazy-src! 'mapcat-seq
+    (lambda (m _) (jolt-seq (lazy-concat-seq m)))))
 (define lz-take-while-top
   (register-lazy-src! 'take-while-top
     (lambda (pred coll) (jolt-seq (take-while-seq pred (jolt-seq coll))))))
@@ -131,7 +203,7 @@
 (define (take-while-seq pred s)
   (if (jolt-nil? s) jolt-empty-list
       (let ((x (seq-first s)))
-        (if (jolt-truthy? (jolt-invoke pred x))
+        (if (jolt-truthy? (jolt-invoke1 pred x))
             (cseq-lazy x (make-lazy-src lz-take-while pred s))
             jolt-empty-list))))
 (define jolt-take-while
@@ -140,7 +212,7 @@
     ((pred coll) (jolt-make-lazy-src lz-take-while-top pred coll))))
 (define (drop-while-seq pred coll)
   (let loop ((s (jolt-seq coll)))
-    (if (and (not (jolt-nil? s)) (jolt-truthy? (jolt-invoke pred (seq-first s))))
+    (if (and (not (jolt-nil? s)) (jolt-truthy? (jolt-invoke1 pred (seq-first s))))
         (loop (jolt-seq (seq-more s)))
         (if (jolt-nil? s) jolt-empty-list s))))
 (define jolt-drop-while
@@ -209,16 +281,29 @@
 ;; sorted-map-by / sorted-set-by cannot drift apart on which values they accept.
 ;; iface-method + record-method-dispatch live in records.ss (loaded later);
 ;; resolved at call time.
-;; A host-shim Comparator object (String/CASE_INSENSITIVE_ORDER) keeps its
-;; `compare` in the jhost method table, not the deftype/reify one. The java host
-;; layer (host-static.ss, loaded later) set!s this to look there; the Gambit
-;; boot, which has no jhost, keeps the #f default.
+;; A host-shim Comparator object (String/CASE_INSENSITIVE_ORDER,
+;; Comparator/reverseOrder) keeps its `compare` in the jhost method table, not
+;; the deftype/reify one. The java layer (java/jutil-colls.ss, loaded later on
+;; both targets) set!s this to look there.
 (define jhost-compare-method? (lambda (x) #f))
 (define (jolt-comparator-fn cmp)
   (if (or (iface-method cmp "compare" #f) (jhost-compare-method? cmp))
       (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b)))
-      (lambda (a b) (jolt-invoke cmp a b))))
+      (lambda (a b) (jolt-invoke2 cmp a b))))
 (def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
+;; A comparator as a 3-way procedure, with AFunction.compare's reading of its
+;; answer: a number is the order, a boolean is a less-than predicate (true is
+;; -1, else ask the other way round). What sorted-map-by / sorted-set-by and a
+;; java.util.TreeMap hold as their tree's comparator.
+(define (jolt-comparator->cmp c)
+  (let ((f (jolt-comparator-fn c)))
+    (lambda (a b)
+      (let ((r (f a b)))
+        (cond ((number? r) r)
+              ((jolt-truthy? r) -1)
+              ((jolt-truthy? (f b a)) 1)
+              (else 0))))))
+(def-var! "jolt.host" "comparator->cmp" jolt-comparator->cmp)
 
 ;; sort: (sort coll) uses compare; (sort cmp coll) uses cmp, whose result may be
 ;; a 3-way number (<0 / 0 / >0) OR a boolean (a Clojure-style less-than pred).
@@ -283,6 +368,8 @@
 (def-var! "clojure.core" "reduce-kv" jolt-reduce-kv)
 (def-var! "clojure.core" "take-while" jolt-take-while)
 (def-var! "clojure.core" "drop-while" jolt-drop-while)
+(def-var! "clojure.core" "nthrest" jolt-nthrest)
+(def-var! "clojure.core" "nthnext" jolt-nthnext)
 (def-var! "clojure.core" "partition" jolt-partition)
 (def-var! "clojure.core" "sort" jolt-sort)
 (def-var! "clojure.core" "identical?" jolt-identical?-fn)
@@ -305,7 +392,8 @@
 (define (vec->rseq v i)
   (if (fx<? i 0)
       jolt-nil
-      (cseq-lazy/k (pvec-nth-d v i jolt-nil) (make-lazy-src lz-vec-rseq v i) sk-rseq)))
+      ;; counted (cseqn): an RSeq's count() is i+1
+      (make-cseqn (pvec-nth-d v i jolt-nil) (make-lazy-src lz-vec-rseq v i) sk-rseq jolt-nil (fx+ i 1))))
 (define (jolt-rseq coll)
   (cond
     ((pvec? coll)
@@ -313,13 +401,12 @@
        (if (fx=? n 0) jolt-nil (vec->rseq coll (fx- n 1)))))
     ;; a sorted coll's descending seq is still a PersistentTreeMap$Seq on the JVM
     ;; (the same class with ascending=false), not an RSeq — that one is the vector's.
-    ((htable-sorted? coll)
-     (list->cseq/k (reverse (seq->list (jolt-seq coll)))
-                   (if (htable-sorted-set? coll) sk-key-seq sk-treemap-seq)))
+    ;; The :rseq op is the lazy walk run right to left (host-table.ss).
+    ((htable-sorted? coll) (sc-call coll kw-op-rseq))
     ;; a deftype/record implementing clojure.lang.Reversible (rseq) — e.g.
     ;; data.priority-map — drives rseq through its own method.
-    ((and (jrec? coll) (find-method-any-protocol (jrec-tag coll) "rseq"))
-     => (lambda (f) (jolt-invoke f coll)))
+    ((and (jrec? coll) (find-method-any-protocol (jrec-rtag coll) "rseq"))
+     => (lambda (f) (jolt-invoke1 f coll)))
     (else (jolt-cast-throw coll "clojure.lang.Reversible"))))
 (def-var! "clojure.core" "rseq" jolt-rseq)
 
@@ -328,17 +415,26 @@
 ;; The -int variants are INT-width: they wrap at 32 bits, not 64. Aliasing them to
 ;; the long ops let a value climb past 2^31 and then blow up at the next (int x) —
 ;; instaparse's hash mixing (unchecked-multiply-int in a loop) is exactly that
-;; shape. jolt-unchecked-int does the wrap-and-sign-fold, so each -int op is its
-;; long counterpart folded back to 32 bits, which is what the JVM's int overflow is.
-(let ((d! (lambda (n v) (def-var! "clojure.core" n v)))
-      (as-int (lambda (f) (lambda args (jolt-unchecked-int (apply f args))))))
-  (d! "unchecked-add" jolt-unchecked-add)        (d! "unchecked-add-int" (as-int jolt-unchecked-add))
-  (d! "unchecked-subtract" jolt-unchecked-sub)   (d! "unchecked-subtract-int" (as-int jolt-unchecked-sub))
-  (d! "unchecked-multiply" jolt-unchecked-mul)   (d! "unchecked-multiply-int" (as-int jolt-unchecked-mul))
-  (d! "unchecked-negate" jolt-uncneg)            (d! "unchecked-negate-int" (as-int jolt-uncneg))
-  (d! "unchecked-inc" jolt-uncinc)               (d! "unchecked-inc-int" (as-int jolt-uncinc))
-  (d! "unchecked-dec" jolt-uncdec)               (d! "unchecked-dec-int" (as-int jolt-uncdec))
-  ;; quotient/remainder of two ints is already in range; the fold is a no-op except
-  ;; at Integer/MIN_VALUE / -1, where the JVM also wraps back to MIN_VALUE.
-  (d! "unchecked-divide-int" (as-int jolt-unchecked-div))
-  (d! "unchecked-remainder-int" (as-int jolt-unchecked-rem)))
+;; shape. Each is a fixed-arity helper from seq.ss, which op_registry.clj lowers to.
+(let ((d! (lambda (n v) (def-var! "clojure.core" n v))))
+  (d! "unchecked-add" jolt-uncadd2)             (d! "unchecked-add-int" jolt-uncaddi2)
+  (d! "unchecked-subtract" jolt-uncsub2)        (d! "unchecked-subtract-int" jolt-uncsubi2)
+  (d! "unchecked-multiply" jolt-uncmul2)        (d! "unchecked-multiply-int" jolt-uncmuli2)
+  (d! "unchecked-negate" jolt-uncneg)            (d! "unchecked-negate-int" jolt-uncnegi)
+  (d! "unchecked-inc" jolt-uncinc)               (d! "unchecked-inc-int" jolt-uncinci)
+  (d! "unchecked-dec" jolt-uncdec)               (d! "unchecked-dec-int" jolt-uncdeci)
+  (d! "unchecked-divide-int" jolt-uncdivi2)
+  (d! "unchecked-remainder-int" jolt-uncremi2))
+;; The -int ops cast their operands with RT.intCast's range check, as the JVM
+;; compiler does by default. Under *unchecked-math* the analyzer rewrites a call
+;; to one of these twins instead, which wrap each operand (uncheckedIntCast).
+;; Private, like doseq's __chunk-* walk: the rewrite is their only caller.
+(let ((d! (lambda (n v) (def-var! "clojure.core" n v))))
+  (d! "__unchecked-add-int" jolt-uncaddi2w)       (d! "__unchecked-subtract-int" jolt-uncsubi2w)
+  (d! "__unchecked-multiply-int" jolt-uncmuli2w)  (d! "__unchecked-divide-int" jolt-uncdivi2w)
+  (d! "__unchecked-remainder-int" jolt-uncremi2w) (d! "__unchecked-inc-int" jolt-uncinciw)
+  (d! "__unchecked-dec-int" jolt-uncdeciw)        (d! "__unchecked-negate-int" jolt-uncnegiw))
+(for-each (lambda (n) (set-var-meta! "clojure.core" n (jolt-hash-map (keyword #f "private") #t)))
+  '("__unchecked-add-int" "__unchecked-subtract-int" "__unchecked-multiply-int"
+    "__unchecked-divide-int" "__unchecked-remainder-int"
+    "__unchecked-inc-int" "__unchecked-dec-int" "__unchecked-negate-int"))

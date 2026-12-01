@@ -83,19 +83,23 @@
       f (fib/spawn (fn [] @p))]
   (check-eq "timed join times out" (fib/join f 50 :timed-out) :timed-out)
   (deliver p :finally)
-  (check-eq "timed join after deliver" (fib/join f 1000 :timed-out) :finally))
+  (check-eq "timed join after deliver" (fib/join f 10000 :timed-out) :finally))
 
+;; The waits below are hang caps, not timings: a callback that never runs, or a
+;; fiber that never parks, fails at the cap either way, while a correct one
+;; answers in microseconds. They were 1s, which one loaded scheduler delay could
+;; cross; 10s costs nothing when the answer comes.
 ;; monitor!: success hands the callback nil
 (let [got (promise)
       f (fib/spawn (fn [] :ok))]
   (fib/monitor! f (fn [err] (deliver got [:cb err])))
-  (check-eq "monitor on success" (deref got 1000 :cb-never-ran) [:cb nil]))
+  (check-eq "monitor on success" (deref got 10000 :cb-never-ran) [:cb nil]))
 
 ;; monitor!: a death hands it the error
 (let [got (promise)
       f (fib/spawn (fn [] (throw (ex-info "dead-fiber" {}))))]
   (fib/monitor! f (fn [err] (deliver got (ex-message err))))
-  (check-eq "monitor on death" (deref got 1000 :cb-never-ran) "dead-fiber"))
+  (check-eq "monitor on death" (deref got 10000 :cb-never-ran) "dead-fiber"))
 
 ;; monitor! on an already-finished fiber fires inline (no register-vs-die race)
 (let [f (fib/spawn (fn [] :early))]
@@ -116,7 +120,7 @@
 (let [p (promise)
       f (fib/spawn (fn [] @p))]
   (loop [tries 0]
-    (when (and (not= :parked (fib/state f)) (< tries 200))
+    (when (and (not= :parked (fib/state f)) (< tries 2000))
       (Thread/sleep 5)
       (recur (inc tries))))
   (check-eq "deref parks the fiber" (fib/state f) :parked)
@@ -134,6 +138,48 @@
       f (fib/spawn (fn [] (a/<!! ch)))]
   (a/>!! ch :through-the-channel)
   (check-eq "channel take inside spawn" (fib/join f) :through-the-channel))
+
+;; fibers lists every fiber that hasn't finished, whoever spawned it (jolt#1606):
+;; one from spawn, one from io-thread (which never goes through spawn), one in a
+;; named pool, and the caller's own; and none of them once they've finished.
+(let [gate (a/chan)
+      p (fib/pool {:name :listing :size 1})
+      spawned (fib/spawn (fn [] (a/<!! gate)))
+      pooled (fib/spawn (fn [] (a/<!! gate)) {:pool p})
+      io-self (promise)
+      io-ch (a/io-thread (deliver io-self (fib/current-fiber)) (a/<!! gate))
+      io-fib (a/<!! (a/io-thread (fib/current-fiber)))   ; a finished one
+      inner (fib/join (fib/spawn (fn [] (let [me (fib/current-fiber)]
+                                          (boolean (some #(identical? me %) (fib/fibers)))))))
+      listed? (fn [f] (boolean (some #(identical? f %) (fib/fibers))))]
+  (check-eq "fibers returns a vector" (vector? (fib/fibers)) true)
+  (check-eq "fibers lists a spawned fiber" (listed? spawned) true)
+  (check-eq "fibers lists a pool's fiber" (listed? pooled) true)
+  (check-eq "fibers lists the caller's own" inner true)
+  (check-eq "fibers lists an io-thread body" (listed? @io-self) true)
+  ;; its channel has the value before the fiber finishes, so join first
+  (fib/join io-fib)
+  (check-eq "a finished io-thread fiber is not listed" (listed? io-fib) false)
+  (a/close! gate)
+  (fib/join spawned) (fib/join pooled) (a/<!! io-ch)
+  (check-eq "finished fibers drop out"
+            [(listed? spawned) (listed? pooled)] [false false])
+  (fib/shutdown! p))
+
+;; enough finished fibers to set off the registry's lazy prune (it runs once the
+;; finishes since the last one pass 4096): a fiber still parked survives it, and
+;; none of the finished ones are listed after it.
+(let [gate (a/chan)
+      parked (fib/spawn (fn [] (a/<!! gate)))
+      done (mapv (fn [_] (fib/spawn (fn [] :ok))) (range 5000))]
+  (run! fib/join done)
+  (fib/join (fib/spawn (fn [] :after)))   ; a spawn past the threshold prunes
+  (let [listed (set (fib/fibers))]
+    (check-eq "a parked fiber survives the prune" (contains? listed parked) true)
+    (check-eq "no finished fiber is listed after the prune"
+              (some #(contains? listed %) done) nil))
+  (a/close! gate)
+  (fib/join parked))
 
 ;; the knobs
 (check-eq "carrier-count is positive" (pos? (fib/carrier-count)) true)

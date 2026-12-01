@@ -96,7 +96,9 @@
        (jolt-throw (jolt-ex-info
                      (string-append "jolt.ffi/load-library: cannot load "
                                     (if (null? (cdr cands)) "" "any of ")
-                                    (ffi-join-candidates cands))
+                                    (ffi-join-candidates cands)
+                                    (let ((note (ffi-load-failure-note cands)))
+                                      (if note (string-append " — " note) "")))
                      (jolt-hash-map (jolt-keyword "candidates")
                                     (make-pvec (list->vector cands))))))
       ((jolt-ffi-load-native (car cs)) (car cs))
@@ -121,6 +123,54 @@
 (define (ffi-library-map path)
   (jolt-hash-map (jolt-keyword "path") path))
 
+;; --- Android / Termux: the prefix the OS loader does not search ---------------
+;; A jolt process on Android is launched by /system/bin/linker64, whose default
+;; search path is /system/lib64 and friends -- never the Termux prefix. So a bare
+;; soname does one of two things there, and both are wrong: the versioned name
+;; ($PREFIX/lib/libssl.so.3) is "not found" because nothing looks in the prefix,
+;; and the unversioned one (libssl.so) binds ANDROID'S library of that name.
+;; /system/lib64/libssl.so is BoringSSL: it exports SSL_new but not SSL_ctrl, and
+;; its SSL_CTX layout is not OpenSSL 3's, so a TLS binding that resolves through
+;; it fails at the first call -- or, when the real OpenSSL is also loaded, picks
+;; one library for some symbols and the other for the rest and faults. Both
+;; jolt-lang/crypto and jolt-lang/http-client name those sonames bare, which is
+;; the right thing to write everywhere else.
+;;
+;; So: detect the prefix, and give a BARE name a second try under $PREFIX/lib
+;; after the OS search has had its turn. Fallback ordering is what makes this
+;; safe -- a name that legitimately resolves in /system/lib64 is untouched -- and
+;; it is also what makes it work: the versioned candidates a per-OS spec lists
+;; first exist only in the prefix, so they are the ones that now resolve, ahead
+;; of the unversioned BoringSSL one.
+;;
+;; Detection is by environment, which is how Termux identifies itself: PREFIX is
+;; its install root and TERMUX_VERSION/ANDROID_ROOT say which OS it is on. The
+;; env is also what makes it testable from an ordinary host.
+(define (ffi-getenv name) (guard (e (#t #f)) (getenv name)))
+(define (ffi-termux-lib-dir)
+  (let ((prefix (ffi-getenv "PREFIX")))
+    (and prefix
+         (not (string=? prefix ""))
+         (or (ffi-getenv "TERMUX_VERSION") (ffi-getenv "ANDROID_ROOT"))
+         (string-append prefix "/lib"))))
+
+;; A name with no directory separator -- what dlopen resolves through the OS
+;; search path rather than opening directly.
+(define (ffi-bare-soname? name)
+  (let ((n (string-length name)))
+    (let loop ((i 0))
+      (cond ((fx=? i n) #t)
+            ((or (char=? (string-ref name i) #\/) (char=? (string-ref name i) #\\)) #f)
+            (else (loop (fx+ i 1)))))))
+
+;; The paths jolt-ffi-load-native tries for one name, in order: the name as
+;; given, then the Android fallback above when it applies. One list so the
+;; ordering is data a test can read rather than control flow inside the loader.
+(define (ffi-native-candidates path)
+  (cons path
+        (let ((d (and (ffi-bare-soname? path) (ffi-termux-lib-dir))))
+          (if d (list (string-append d "/" path)) '()))))
+
 ;; (load-system-library "z") -> libz.dylib, libz.so, or z.dll, whichever this
 ;; platform spells it. Answers the same library map as load-library.
 ;;
@@ -131,11 +181,15 @@
 ;; version numbers instead would miss libz.so.1.2.13 and every soname above the
 ;; guess, so this reads the directories rather than inventing names.
 (define (ffi-so-search-dirs)
-  ;; LD_LIBRARY_PATH first (it wins for the loader too), then the standard
-  ;; prefixes, then Debian/Ubuntu multiarch subdirectories, discovered by
-  ;; listing rather than by naming a triple this build cannot know.
+  ;; LD_LIBRARY_PATH first (it wins for the loader too), then the Termux prefix
+  ;; on Android (where it plays the part /usr/lib plays elsewhere and the OS
+  ;; loader never looks), then the standard prefixes, then Debian/Ubuntu
+  ;; multiarch subdirectories, discovered by listing rather than by naming a
+  ;; triple this build cannot know.
   (let* ((env (or (guard (e (#t #f)) (getenv "LD_LIBRARY_PATH")) ""))
          (from-env (if (string=? env "") '() (ffi-split-colons env)))
+         (from-env (let ((d (ffi-termux-lib-dir)))
+                     (if d (append from-env (list d)) from-env)))
          (roots '("/usr/local/lib" "/usr/lib" "/lib" "/usr/lib64" "/lib64"))
          (multi (apply append
                        (map (lambda (root)
@@ -145,18 +199,22 @@
                             '("/usr/lib" "/lib")))))
     (append from-env roots multi)))
 
-(define (ffi-split-colons str)
+(define (ffi-split-char str ch)
   (let loop ((cs (string->list str)) (cur '()) (acc '()))
     (cond
       ((null? cs)
        (reverse (if (null? cur) acc (cons (list->string (reverse cur)) acc))))
-      ((char=? (car cs) #\:)
+      ((char=? (car cs) ch)
        (loop (cdr cs) '() (if (null? cur) acc (cons (list->string (reverse cur)) acc))))
       (else (loop (cdr cs) (cons (car cs) cur) acc)))))
 
+(define (ffi-split-colons str) (ffi-split-char str #\:))
+
+;; sorted, so which library a search settles on does not hang on the
+;; filesystem's directory order
 (define (ffi-dir-entries dir)
   (guard (e (#t '()))
-    (map (lambda (e) (if (pair? e) (car e) e)) (directory-list dir))))
+    (sort string<? (map (lambda (e) (if (pair? e) (car e) e)) (directory-list dir)))))
 
 (define (ffi-multiarch-dir? name)
   (let ((n (string-length name)))
@@ -177,14 +235,7 @@
   (map (lambda (part) (or (string->number part) -1))
        (ffi-split-dots (substring name (+ 1 (string-length base)) (string-length name)))))
 
-(define (ffi-split-dots str)
-  (let loop ((cs (string->list str)) (cur '()) (acc '()))
-    (cond
-      ((null? cs)
-       (reverse (if (null? cur) acc (cons (list->string (reverse cur)) acc))))
-      ((char=? (car cs) #\.)
-       (loop (cdr cs) '() (if (null? cur) acc (cons (list->string (reverse cur)) acc))))
-      (else (loop (cdr cs) (cons (car cs) cur) acc)))))
+(define (ffi-split-dots str) (ffi-split-char str #\.))
 
 (define (ffi-version>? a b)
   (cond ((and (null? a) (null? b)) #f)
@@ -207,15 +258,92 @@
                                     hits))))
                 (ffi-so-search-dirs)))))
 
+;; --- Windows: the soversion lives in the FILENAME ---------------------------
+;; The Unix glob above exists because a distro may ship libz.so.1 and no libz.so.
+;; Windows has the same gap in a different spelling: OpenSSL's own builds — Git
+;; for Windows', which is what jolt's docs tell a Windows user to install — are
+;; named libcrypto-3-x64.dll and libssl-3-x64.dll, so neither "crypto.dll" nor
+;; "libcrypto.dll" names a file that exists, however completely the DLL is on
+;; the loader's search path. Enumerate the directories the loader searches and
+;; take the versioned spellings, newest first.
+(define (ffi-ends-with-ci? str suffix)
+  (let ((n (string-length str)) (m (string-length suffix)))
+    (and (>= n m) (string-ci=? (substring str (- n m) n) suffix))))
+
+;; <base> followed by a version separator: libcrypto-3-x64.dll is libcrypto's,
+;; libcryptohelper.dll is not. "libcrypto.dll" is deliberately NOT matched — it
+;; is one of the conventional names tried first, and listing it twice only makes
+;; the diagnostic harder to read.
+(define (ffi-dll-variant-of? entry base)
+  (and (> (string-length entry) (string-length base))
+       (string-ci=? (substring entry 0 (string-length base)) base)
+       (memv (string-ref entry (string-length base)) '(#\- #\_))
+       #t))
+
+(define (ffi-dll-variant? entry name)
+  (and (ffi-ends-with-ci? entry ".dll")
+       (or (ffi-dll-variant-of? entry name)
+           (ffi-dll-variant-of? entry (string-append "lib" name)))))
+
+;; The loader's search directories that a process can enumerate: its own
+;; executable's directory (first in the standard Windows search order) and PATH,
+;; which is where Git for Windows puts its DLLs. The system directories are
+;; deliberately absent — a bare name already reaches them, and the versioned
+;; OpenSSL builds are never there.
+;;
+;; The executable is asked of Windows itself (io.ss win32-exe-path): (command-line)'s
+;; first element is argv[0] as TYPED — plain "jolt" when jolt.exe is found on
+;; PATH, which has no directory in it — and under `scheme --script` it is the
+;; script. Either way the folder holding jolt.exe went unsearched, and a DLL
+;; copied beside it was not found by the one lookup that could find it
+;; (jolt-lang/jolt#1127).
+(define (ffi-exe-dir)
+  (guard (e (#t #f))
+    (let* ((argv (command-line))
+           (exe (or (win32-exe-path) (and (pair? argv) (car argv)))))
+      (and (string? exe)
+           (let loop ((i (- (string-length exe) 1)))
+             (cond ((< i 0) #f)
+                   ((or (char=? (string-ref exe i) #\/) (char=? (string-ref exe i) #\\))
+                    (substring exe 0 (max i 1)))
+                   (else (loop (- i 1)))))))))
+
+(define (ffi-dll-search-dirs)
+  (let* ((path (or (ffi-getenv "PATH") ""))
+         (dirs (if (string=? path "") '() (ffi-split-char path #\;)))
+         (exe (ffi-exe-dir)))
+    (if exe (cons exe dirs) dirs)))
+
+;; Newest first by plain descending name order: the version is embedded in the
+;; filename with no agreed grammar (libcrypto-3-x64.dll, libcrypto-1_1-x64.dll),
+;; so a string sort is the only ordering that is both total and deterministic —
+;; and it does put 3 ahead of 1_1, which is the case that matters.
+(define (ffi-versioned-dlls name)
+  (apply append
+         (map (lambda (dir)
+                (map (lambda (e) (string-append dir "/" e))
+                     (list-sort (lambda (x y) (string-ci>? x y))
+                                (filter (lambda (e) (ffi-dll-variant? e name))
+                                        (ffi-dir-entries dir)))))
+              (ffi-dll-search-dirs))))
+
+;; The platform's conventional spellings of a bare library NAME, as data: what
+;; load-system-library tries, and what load-natives! falls back to for a
+;; :jolt/native spec that declares no candidates for the running platform
+;; (jolt-lang/jolt#989) — where the candidate list was empty, nothing was
+;; dlopen'd at all, and the failure still read "not found".
+(define (ffi-system-library-candidates n)
+  (case (sa-os-family)
+    ((macos)   (list (string-append "lib" n ".dylib") (string-append n ".dylib")))
+    ((windows) (append (list (string-append n ".dll") (string-append "lib" n ".dll"))
+                       (ffi-versioned-dlls n)))
+    (else      (let ((base (string-append "lib" n ".so")))
+                 (cons base (ffi-versioned-sonames base))))))
+
 (define (ffi-load-system-library name)
-  (let ((n (ffi-str-arg "load-system-library name" name)))
-    (ffi-library-map
-     (ffi-load-candidates
-      (case (sa-os-family)
-        ((macos)   (list (string-append "lib" n ".dylib") (string-append n ".dylib")))
-        ((windows) (list (string-append n ".dll") (string-append "lib" n ".dll")))
-        (else      (let ((base (string-append "lib" n ".so")))
-                     (cons base (ffi-versioned-sonames base)))))))))
+  (ffi-library-map
+   (ffi-load-candidates
+    (ffi-system-library-candidates (ffi-str-arg "load-system-library name" name)))))
 
 ;; Loadable without mutating resolution state: probe with a LOCAL dlopen through
 ;; the scoped loader (registering the handle — a probe that succeeds will be
@@ -272,22 +400,104 @@
 (define (jolt-ffi-load-native path)
   (cond
     ((eq? (sa-os-family) 'windows)
-     (guard (e (#t #f)) (sa-load-shared-object path) #t))
+     (guard (e (#t (ffi-note-load-failure! path (ffi-condition-text e)) #f))
+       (sa-load-shared-object path) #t))
     ((not ffi-dlopen) #f)
     (else
      (jolt-with-mutex ffi-native-mu
        (cond
          ((hashtable-ref ffi-native-paths path #f) #t)   ; already loaded
          (else
-          (let ((h (ffi-dlopen path ffi-rtld-flags)))
-             (cond
-              ((and h (integer? h) (positive? h))
-               (hashtable-set! ffi-native-paths path #t)
-               (vector-set! ffi-native-handles 0
-                            (append (or (vector-ref ffi-native-handles 0) '())
-                                    (list (cons path h))))
-               h)
-              (else #f)))))))))
+          ;; Each candidate in turn; the one that opens is what the registry
+          ;; records, so a duplicate-symbol report names the file that actually
+          ;; backs the handle and not the soname that was asked for. The name as
+          ;; asked is marked loaded too, so a second request for it is the same
+          ;; no-op it has always been.
+          (let loop ((cs (ffi-native-candidates path)))
+            (if (null? cs)
+                #f
+                (let ((h (ffi-dlopen (car cs) ffi-rtld-flags)))
+                  (cond
+                   ((and h (integer? h) (positive? h))
+                    (hashtable-set! ffi-native-paths path #t)
+                    (hashtable-set! ffi-native-paths (car cs) #t)
+                    (vector-set! ffi-native-handles 0
+                                 (append (or (vector-ref ffi-native-handles 0) '())
+                                         (list (cons (car cs) h))))
+                    h)
+                   (else
+                    (ffi-note-load-failure! (car cs) (and ffi-dlerror (ffi-dlerror)))
+                    (loop (cdr cs)))))))))))))
+
+;; --- why a library that is THERE did not load -------------------------------
+;; A candidate that fails is not necessarily missing. On Windows the usual case
+;; is a DLL sitting right beside jolt.exe whose own dependency (libcrypto beside
+;; libssl, the VC++ runtime beside either) cannot be found — LoadLibrary fails
+;; the file that exists, and "not found — tried [libssl-3-x64.dll]" sent the
+;; user looking for a file they could see (jolt-lang/jolt#1127). The loader's
+;; own reason is kept per candidate at the failure, so a report can name the
+;; file it found and why it did not load without loading anything again.
+(define ffi-dlerror (jolt-foreign-proc-safe "dlerror" '() 'string))
+(define ffi-native-failures (make-hashtable string-hash equal?))  ; path -> reason or #f
+
+(define (ffi-note-load-failure! path reason)
+  (jolt-with-mutex ffi-native-mu
+    (hashtable-set! ffi-native-failures path reason)))
+
+(define (ffi-condition-text e)
+  (ffi-trim-right
+   (guard (_ (#t (call-with-string-output-port (lambda (p) (display-condition e p)))))
+     (if (and (message-condition? e) (irritants-condition? e))
+         (apply format (condition-message e) (condition-irritants e))
+         (call-with-string-output-port (lambda (p) (display-condition e p)))))))
+
+;; FormatMessage ends Windows' reason with CRLF.
+(define (ffi-trim-right s)
+  (let loop ((n (string-length s)))
+    (if (and (> n 0) (char-whitespace? (string-ref s (- n 1))))
+        (loop (- n 1))
+        (substring s 0 n))))
+
+;; Where the loader would find NAME on disk, or #f. A name with a directory in
+;; it is opened as given; a bare one is looked up in the directories the loader
+;; searches that this process can list (ffi-dll-search-dirs on Windows: the
+;; executable's directory and PATH). Anything this cannot see stays reported as
+;; not found, which is what it was before.
+(define (ffi-native-locate name)
+  (define (exists? p) (guard (e (#t #f)) (file-exists? p)))
+  (if (not (ffi-bare-soname? name))
+      (and (exists? name) name)
+      (let loop ((ds (if (eq? (sa-os-family) 'windows)
+                         (ffi-dll-search-dirs)
+                         (ffi-so-search-dirs))))
+        (cond ((null? ds) #f)
+              ((exists? (string-append (car ds) "/" name)) (string-append (car ds) "/" name))
+              (else (loop (cdr ds)))))))
+
+;; One sentence per candidate that exists but did not load, or #f when every
+;; candidate is simply absent.
+(define (ffi-load-failure-note cands)
+  (let loop ((cs cands) (acc '()))
+    (if (null? cs)
+        (and (pair? acc)
+             (let join ((xs (reverse acc)) (out ""))
+               (if (null? xs)
+                   out
+                   (join (cdr xs) (if (string=? out "") (car xs)
+                                      (string-append out "; " (car xs)))))))
+        (let ((at (ffi-native-locate (car cs)))
+              (why (jolt-with-mutex ffi-native-mu
+                     (hashtable-ref ffi-native-failures (car cs) #f))))
+          (loop (cdr cs)
+                (if at
+                    (cons (string-append
+                           at " is there but did not load"
+                           (if why (string-append ": " why) "")
+                           (if (eq? (sa-os-family) 'windows)
+                               " (a DLL it depends on is missing or not on PATH — Windows reports that as the module not being found)"
+                               ""))
+                          acc)
+                    acc))))))
 ;; Every declared native through which `sym` RESOLVES, as (path . address) in
 ;; declaration order. Walking all of them rather than stopping at the first is
 ;; what makes the duplicate below visible; it costs one dlsym per declared
@@ -340,6 +550,10 @@
 ;; resolution is correct and always was. A raise would turn those into a
 ;; regression; silence is what the issue is about.
 ;;
+;; Reported under JOLT_WARNINGS (rt.ss jolt-warnings?): the error port is the
+;; program's, so the runtime writes there only when asked (#1292). The
+;; jolt.ffi/defining-libraries answers the same question without it.
+;;
 ;; Once per symbol, not once per call. The emitted binding caches its address,
 ;; so a repeat would only appear if a caller resolved the same name again — and
 ;; a warning that repeats is a warning that gets filtered out.
@@ -354,7 +568,7 @@
     (cond ((hashtable-ref ffi-dup-reported sym #f) #f)
           (else (hashtable-set! ffi-dup-reported sym #t) #t))))
 (define (ffi-report-duplicate! sym defs)
-  (when (ffi-dup-claim! sym)
+  (when (and (jolt-warnings?) (ffi-dup-claim! sym))
     (let ((p (current-error-port)))
       (display (string-append
                  "jolt.ffi: duplicate native symbol " sym " — defined by "
@@ -375,7 +589,11 @@
 ;; the address (positive integer) of the first hit, or #f when no handle has it
 ;; — the emitter then falls back to global name resolution. #f on Windows (no
 ;; registered handles).
-(define (jolt-ffi-dlsym-native sym)
+;;
+;; This is the probe: it looks only at what is loaded, and is what
+;; ffi/find-symbol and ffi/dlsym-native answer with. A binding's first call goes
+;; through jolt-ffi-dlsym-native below, which may also load pending libraries.
+(define (ffi-dlsym-loaded sym)
   (let ((rs (jolt-ffi-native-resolvers sym)))
     (cond
       ((null? rs) #f)
@@ -386,6 +604,53 @@
          (let ((defs (jolt-ffi-native-definers sym)))
            (when (pair? (cdr defs)) (ffi-report-duplicate! sym defs))))
        (cdar rs)))))
+
+;; The address a defcfn's first call binds SYM to, or #f for the emitter's
+;; global-name fallback.
+;;
+;; A symbol nothing loaded defines may be in a dependency's library that has not
+;; loaded yet: those load on the first require of one of the dependency's
+;; namespaces (loader.ss ldr-natives-for-file!), and an app can bind a library a
+;; dependency ships without requiring any of them. So before answering #f, a
+;; symbol the process cannot resolve globally either loads the pending ones and
+;; looks again. A libc symbol resolves globally and never gets this far, and a
+;; probe (ffi-dlsym-loaded) never does: only a call that would otherwise fail
+;; with "no entry" pays for opening the pending libraries.
+;;
+;; When the symbol is still missing and a pending library failed to load on the
+;; way, the call fails here naming that library, rather than with Chez's bare
+;; "no entry", which said nothing of the library a built binary could not open.
+;;
+;; The pending table is the loader's, reached by name: gates load this file
+;; without loader.ss, and there nothing is pending.
+(define (jolt-ffi-dlsym-native sym)
+  (or (ffi-dlsym-loaded sym)
+      (and (not (sa-foreign-entry? sym))
+           (let ((load-all (sa-baked-global 'ldr-natives-load-all!)))
+             (and load-all
+                  (begin (load-all) #t)
+                  (or (ffi-dlsym-loaded sym)
+                      (let* ((failures (sa-baked-global 'ldr-natives-fallback-failures))
+                             (msgs (if failures (failures) '())))
+                        (when (and (pair? msgs) (not (sa-foreign-entry? sym)))
+                          (error 'foreign-procedure "~a"
+                                 (apply string-append
+                                        "no entry for \"" sym "\" — a dependency's native library that may define it did not load: "
+                                        (let loop ((ms msgs))
+                                          (cond ((null? ms) '())
+                                                ((null? (cdr ms)) (list (car ms)))
+                                                (else (cons (car ms) (cons "; " (loop (cdr ms))))))))))
+                        #f)))))))
+
+;; jolt.ffi/pointer-fn: the address a call through a C function pointer jumps
+;; to (backend ffi-pointer-procedure-expr emits this ahead of each call). A NULL
+;; pointer, or jolt nil standing for one, raises here rather than letting the
+;; call branch to address zero and take the process down with it.
+(define (jolt-ffi-function-pointer ptr)
+  (let ((address (if (jolt-nil? ptr) 0 (jnum->exact ptr))))
+    (if (eqv? address 0)
+        (throw-jvm 'NullPointerException "jolt.ffi: null C function pointer")
+        address)))
 
 ;; jolt.ffi/defining-libraries: one declared native per DISTINCT definition of
 ;; `sym`, in declaration order — the diagnostic to reach for when a native call
@@ -405,7 +670,29 @@
 ;; Exact scalar widths use native byte order. Signed and unsigned names at one
 ;; width expose the same stored bits; wire byte order remains an explicit codec
 ;; or htons/ntohs concern.
+;;
+;; A type keyword is resolved by name once and remembered by identity after:
+;; the name chain below is a few dozen string compares by the time it reaches
+;; :double, and it runs on every read-array, write-array and scalar access. The
+;; memo is an immutable alist, replaced whole under a mutex and read without one
+;; (a reader sees the old list or the new, both complete). Keywords are interned,
+;; so the type names a program uses are a handful of objects; the cap keeps a
+;; non-interned keyword, or a program minting type keywords, from growing it.
+(define ffi-type-memo '())
+(define ffi-type-memo-count 0)
+(define ffi-type-memo-mu (make-mutex))
 (define (ffi-type->chez kw)
+  (let ((hit (and (keyword-t? kw) (assq kw ffi-type-memo))))
+    (if hit
+        (cdr hit)
+        (let ((ct (ffi-type-name->chez kw)))
+          (when (and (keyword-t? kw) (fx<? ffi-type-memo-count 64))
+            (jolt-with-mutex ffi-type-memo-mu
+              (unless (assq kw ffi-type-memo)
+                (set! ffi-type-memo (cons (cons kw ct) ffi-type-memo))
+                (set! ffi-type-memo-count (fx+ ffi-type-memo-count 1)))))
+          ct))))
+(define (ffi-type-name->chez kw)
   (let ((n (if (keyword-t? kw) (keyword-t-name kw) (ffi-str-arg "foreign type" kw))))
     (cond
       ((string=? n "int") 'int)
@@ -462,8 +749,8 @@
 ;; `string` position is the single hole in the boundary's type checking, and what
 ;; falls through it lands on precisely the value C reads as "absent": a `when`
 ;; that did not fire, a predicate result, a `boolean` of a missing key, silently
-;; becomes NULL. jolt.ffi has no :bool type, so no false ever belongs here — nil
-;; is how NULL is spelled. Naming the whole non-string set in one jolt-level error
+;; becomes NULL. A boolean belongs in a :bool position, never here — nil is how
+;; NULL is spelled. Naming the whole non-string set in one jolt-level error
 ;; also beats Chez's "invalid foreign-procedure argument #[...]" for the rest.
 ;;
 ;; c->jolt needs no such check: its input comes from Chez, which hands back a
@@ -476,6 +763,24 @@
                                         " — NULL is spelled nil")))))
 (define (jolt-ffi-c->string x) (if x x jolt-nil))
 
+;; A foreign-fn's :string ARGUMENT travels as u8*. Chez's own `string` type copies
+;; into a movable heap bytevector, and a C function that calls back into jolt
+;; (bsearch's comparator, a GTK signal) can see a collection move it while C
+;; still holds the pointer. So the octets go into an immobile bytevector with a
+;; NUL. The emitted call keeps it live until C returns (keep-live in
+;; jolt/backend_scheme/ffi.clj), since C's copy of the address doesn't count as
+;; a reference.
+(define (jolt-ffi-string-arg x)
+  (cond ((string? x)
+         (let* ((bv (string->utf8 x))
+                (n (bytevector-length bv))
+                (out (make-immobile-bytevector (fx+ n 1))))
+           (bytevector-copy! bv 0 out 0 n)
+           (bytevector-u8-set! out n 0)
+           out))
+        ((jolt-nil? x) #f)
+        (else (jolt-ffi-string->c x))))
+
 ;; --- foreign memory ----------------------------------------------------------
 ;; alloc returns a pointer (integer address). The caller frees it. read/write take
 ;; a type keyword and an optional byte offset.
@@ -483,18 +788,12 @@
 ;; ZEROED allocation, in bounded block moves. An arena hands out zeroed memory (as
 ;; babashka.ffi/alloc does), because a struct a caller only partly fills is the
 ;; ordinary case and malloc's leftovers in the rest of it are a C-visible bug
-;; that reproduces only under load. Retain one private read-only zero template,
-;; rather than allocating an equally large managed bytevector for every native
-;; request. The adapter synchronously COPIES it; no caller receives an alias.
-;; Allocator/free ownership and the non-collect-safe copy contract are unchanged.
-(define ffi-zero-block (make-bytevector 65536 0))
+;; that reproduces only under load. The fill is in place: a zeroed bytevector to
+;; copy from would put the block's whole size on the heap as garbage, which for a
+;; 64 KB block was most of the 6 us an alloc took.
 (define (ffi-calloc nbytes)
   (let* ((n (jnum->exact nbytes)) (p (sa-foreign-alloc n)))
-    (let loop ((offset 0))
-      (when (< offset n)
-        (let ((chunk (min 65536 (- n offset))))
-          (sa-foreign-bytes-set! (+ p offset) ffi-zero-block chunk)
-          (loop (+ offset chunk)))))
+    (when (> n 0) (sa-foreign-zero! p n))
     p))
 (define (ffi-free ptr) (sa-foreign-free (jnum->exact ptr)) jolt-nil)
 ;; --- :bool <-> a one-byte C boolean -----------------------------------------
@@ -503,8 +802,31 @@
 ;; foreign-callable, and these accessors. jolt TRUTHINESS decides the byte, so
 ;; nil and false send 0 and every other value sends 1 — a C predicate reads back
 ;; as true/false rather than as the truthy number 0.
-(define (jolt-ffi-bool->c v) (if (or (jolt-nil? v) (eq? v #f)) 0 1))
+;;
+;; A number is the exception, and it is rejected. 0 is truthy, so a C-style
+;; `(if on? 1 0)` or a literal 0 for false would otherwise send true with no
+;; error, the same silent wrong value that `false` in a :string position is.
+(define (jolt-ffi-bool->c v)
+  (cond ((or (jolt-nil? v) (eq? v #f)) 0)
+        ((jolt-number? v)
+         (throw-jvm 'IllegalArgumentException
+                    (string-append "jolt.ffi: :bool got the number " (jolt-pr-str v)
+                                   ", and 0 is truthy, so pass true or false")))
+        (else 1)))
 (define (jolt-ffi-c->bool raw) (not (eqv? (jnum->exact raw) 0)))
+;; --- :float/:double <- a java.lang.Float -------------------------------------
+;; (float x) answers a java.lang.Float, a jfloat record, and a Chez float or
+;; double position takes only a flonum: passing one raised "invalid
+;; foreign-procedure argument". Every place a jolt value crosses into C as a
+;; float or double unboxes it here, as jolt-double does — an argument, a
+;; callable's result, a write, a bare :& tail. Any other value passes through
+;; unchanged, so a wrong one still meets Chez's own check.
+(define (jolt-ffi-float->c x) (if (jfloat? x) (jfloat-fl x) x))
+;; The other direction: a C float reaches Clojure on the JVM as a
+;; java.lang.Float, so a :float result, a read of :float and a :float callback
+;; argument box the flonum Chez hands over (make-jfloat; it is already single
+;; precision, and the emitter calls the constructor itself). A :double stays a
+;; double.
 ;; read/write take the type, then the OFFSET LAST — the babashka.ffi order, so
 ;; (write p t v) and (write p t v offset) are one binding in both APIs. The jolt
 ;; wrapper in stdlib/jolt/ffi.clj supplies the offset and resolves a layout or a
@@ -516,18 +838,24 @@
     ((ptr ty off) (ffi-read* ptr ty off))))
 (define (ffi-read* ptr ty off)
   (let ((ct (ffi-type->chez ty)))
-    (if (eq? ct 'jolt-bool)
-        (jolt-ffi-c->bool (sa-foreign-ref 'unsigned-8 (jnum->exact ptr) (jnum->exact off)))
-        (sa-foreign-ref ct (jnum->exact ptr) (jnum->exact off)))))
+    (cond
+      ((eq? ct 'jolt-bool)
+       (jolt-ffi-c->bool (sa-foreign-ref 'unsigned-8 (jnum->exact ptr) (jnum->exact off))))
+      ((eq? ct 'float)
+       (make-jfloat (sa-foreign-ref 'float (jnum->exact ptr) (jnum->exact off))))
+      (else (sa-foreign-ref ct (jnum->exact ptr) (jnum->exact off))))))
 (define ffi-write
   (case-lambda
     ((ptr ty val) (ffi-write* ptr ty val 0))
     ((ptr ty val off) (ffi-write* ptr ty val off))))
 (define (ffi-write* ptr ty val off)
   (let ((ct (ffi-type->chez ty)))
-    (if (eq? ct 'jolt-bool)
-        (sa-foreign-set! 'unsigned-8 (jnum->exact ptr) (jnum->exact off) (jolt-ffi-bool->c val))
-        (sa-foreign-set! ct (jnum->exact ptr) (jnum->exact off) val)))
+    (cond
+      ((eq? ct 'jolt-bool)
+       (sa-foreign-set! 'unsigned-8 (jnum->exact ptr) (jnum->exact off) (jolt-ffi-bool->c val)))
+      ((memq ct '(float double))
+       (sa-foreign-set! ct (jnum->exact ptr) (jnum->exact off) (jolt-ffi-float->c val)))
+      (else (sa-foreign-set! ct (jnum->exact ptr) (jnum->exact off) val))))
   jolt-nil)
 ;; sizeof a foreign type (for laying out structs / arrays).
 (define (ffi-sizeof ty) (sa-foreign-sizeof (ffi-chez-width (ffi-type->chez ty))))
@@ -564,6 +892,13 @@
     n))
 (def-var! "jolt.ffi" "read-bytes" ffi-read-bytes)
 (def-var! "jolt.ffi" "write-bytes" ffi-write-bytes)
+;; …and under the reserved __ names, for the same reason as __read-array below:
+;; stdlib/jolt/ffi.clj DEFINES read-bytes and write-bytes over these — to carry
+;; the :doc/:arglists the Scheme side cannot attach, and so that write-bytes can
+;; route a byte-array argument to the raw block move instead of rendering it
+;; with `str` — so each needs a name its own definition has not taken.
+(def-var! "jolt.ffi" "__read-bytes" ffi-read-bytes)
+(def-var! "jolt.ffi" "__write-bytes" ffi-write-bytes)
 
 ;; --- byte-array buffer I/O (binary-faithful) --------------------------------
 ;; Move raw bytes between a jolt byte-array (jolt-array kind 'byte) and foreign
@@ -576,22 +911,41 @@
 ;; memory is unsigned octets and a byte-array element is a signed byte — the same
 ;; fold ja-bv->bytes! / ja-bytes->bv! (natives-array.ss) own for every other
 ;; raw-byte seam, and a straight block move now that both sides are bytevectors.
+;; A negative count is the JVM's NegativeArraySizeException, as (byte-array -1)
+;; is, rather than the bytevector constructor's own complaint.
+(define (ffi-check-array-count n)
+  (when (< n 0) (throw-jvm 'NegativeArraySizeException (number->string n))))
 (define (ffi-read-array ptr n)
-  (let* ((n (jnum->exact n)) (p (jnum->exact ptr)) (bv (make-bytevector n)))
+  (let* ((n (jnum->exact n)) (p (jnum->exact ptr))
+         (bv (begin (ffi-check-array-count n) (make-bytevector n))))
     (sa-foreign-bytes-ref! p bv n)
     (na-bv->bytearray bv)))
 
 ;; (read-into! ptr arr off n) -> n. Copy n bytes at ptr into arr starting at off
 ;; (the java.io.InputStream/read argument order). Throws rather than writing out
 ;; of bounds — a short read that silently truncated would corrupt the buffer.
+;; The checks shared by the two byte moves, made before anything is copied. These
+;; moves can be as small as a byte, so the ordinary case stays in line: a fixnum
+;; needs no conversion, and one that is not a number at all reaches the range
+;; error as it is rather than jnum->exact's complaint about it.
+(define-syntax ffi-byte-index
+  (syntax-rules ()
+    ((_ x) (cond ((fixnum? x) x) ((number? x) (jnum->exact x)) (else x)))))
+(define (ffi-byte-range-error who arr off n)
+  (if (and (jolt-array? arr) (eq? (jolt-array-kind arr) 'byte))
+      (ffi-typed-range-error who off n (ja-len arr))
+      (jolt-throw (jolt-ex-info (string-append "jolt.ffi/" who ": expected a byte-array")
+                                (jolt-hash-map (jolt-keyword "array") arr)))))
+(define-syntax ffi-check-byte-range
+  (syntax-rules ()
+    ((_ who arr off n)
+     (unless (and (jolt-array? arr) (eq? (jolt-array-kind arr) 'byte)
+                  (ffi-typed-range-ok? off n (ja-len arr)))
+       (ffi-byte-range-error who arr off n)))))
+
 (define (ffi-read-into! ptr arr off n)
-  (let* ((n (jnum->exact n)) (off (jnum->exact off)) (p (jnum->exact ptr))
-         (cap (ja-len arr)))
-    (when (or (< off 0) (< n 0) (> (+ off n) cap))
-      (jolt-throw (jolt-ex-info "jolt.ffi/read-into!: range outside the byte-array"
-                                (jolt-hash-map (jolt-keyword "offset") off
-                                               (jolt-keyword "length") n
-                                               (jolt-keyword "capacity") cap))))
+  (let* ((n (ffi-byte-index n)) (off (ffi-byte-index off)) (p (jnum->exact ptr)))
+    (ffi-check-byte-range "read-into!" arr off n)
     (let ((bv (make-bytevector n)))
       (sa-foreign-bytes-ref! p bv n)
       (ja-bv->bytes! bv 0 arr off n)
@@ -599,23 +953,19 @@
 
 (define ffi-write-array
   (case-lambda
-    ((ptr arr) (ffi-write-array ptr arr 0 (ja-len arr)))
+    ((ptr arr) (ffi-write-array ptr arr 0 (if (jolt-array? arr) (ja-len arr) 0)))
     ((ptr arr off n)
-     (let* ((n (jnum->exact n)) (off (jnum->exact off)) (p (jnum->exact ptr))
-            (cap (ja-len arr)))
-       (when (or (< off 0) (< n 0) (> (+ off n) cap))
-         (jolt-throw (jolt-ex-info "jolt.ffi/write-array: range outside the byte-array"
-                                   (jolt-hash-map (jolt-keyword "offset") off
-                                                  (jolt-keyword "length") n
-                                                  (jolt-keyword "capacity") cap))))
+     (let* ((n (ffi-byte-index n)) (off (ffi-byte-index off)) (p (jnum->exact ptr)))
+       (ffi-check-byte-range "write-array" arr off n)
        (let ((backing (jolt-array-vec arr)))
          (if (and (eq? (jolt-array-kind arr) 'byte)
-                  (bytevector? backing) (= off 0) (= n cap))
-             ;; The adapter copies synchronously: Chez's ordinary (NOT
+                  (bytevector? backing) (= off 0) (= n (bytevector-length backing)))
+             ;; Fork-only: a whole byte-array write skips the staging copy. The
+             ;; adapter copies synchronously: Chez's ordinary (NOT
              ;; __collect_safe) u8* memcpy keeps this managed backing live and
              ;; immovable during the call. No source pointer escapes, and the
              ;; destination owns its copy when we return. Slices/old backings
-             ;; keep the original staging path and all checks above.
+             ;; keep the staging path and all checks above.
              (sa-foreign-bytes-set! p backing n)
              (let ((bv (make-bytevector n)))
                (ja-bytes->bv! arr off bv 0 n)
@@ -625,11 +975,197 @@
 (def-var! "jolt.ffi" "read-into!" ffi-read-into!)
 (def-var! "jolt.ffi" "write-array" ffi-write-array)
 ;; …and under the reserved names, for the same reason as __read/__write below:
-;; stdlib/jolt/ffi.clj defines read-array and write-array over these to add the
-;; typed forms, so it needs a name for the primitive its own definition has not
-;; taken.
+;; stdlib/jolt/ffi.clj defines read-array, write-array and read-into! over these
+;; to add the typed forms, so it needs a name for the primitive its own
+;; definition has not taken.
 (def-var! "jolt.ffi" "__read-array" ffi-read-array)
 (def-var! "jolt.ffi" "__write-array" ffi-write-array)
+(def-var! "jolt.ffi" "__read-into!" ffi-read-into!)
+
+;; --- typed array moves ------------------------------------------------------
+;; The wider widths of read-array / write-array / read-into!: block copies
+;; through a bytevector, decoded into (or encoded out of) the array's own
+;; backing — an flvector for float/double, an fxvector for the integer types.
+;; The per-element alternative, a foreign-ref with a type converted from its
+;; keyword at every element, is ~125ns an element against 1-3ns for this. `type`
+;; is the carrier's :read-type (stdlib/jolt/ffi.clj's array-carrier stays the
+;; one place that picks the element type), so it is one of :double :float
+;; :int64 :int32 :int16.
+;;
+;; The host fills or drains an array it is HANDED and never builds one: a fresh
+;; read-array is the carrier's constructor and then this fill, in the stdlib, so
+;; the array's shape and its pinning stay natives-array.ss's business. It takes
+;; the array rather than its backing because a fill can REPLACE the backing: an
+;; :int64 past the fixnum range widens a long-array as aset widens it.
+;;
+;; The arm is picked by the BACKING, not the array's class. :float and :double
+;; each move against either flvector-backed array, as write-array has always
+;; written either from either: a :float widens exactly into a double-array, and
+;; a :double rounds to single into a float-array, the value aset stores there.
+;;
+;; The copy moves at most ffi-typed-chunk-bytes at a time through one reused
+;; bytevector, so a large array costs its own backing and no more: a single
+;; temporary the size of the whole block would double the peak of a 100MB read.
+;; The chunk is all a read-into! or a write-array allocates, so it is kept to a
+;; page: 1KB, 4KB and 64KB chunks measure the same speed to within noise.
+;;
+;; After the range check each float element is moved with the unchecked
+;; adapter primitives (sa-uflvector-*, sa-ubytevector-ieee-*): the check proves
+;; start+n is within the backing, i steps from 0 below k <= per, and the chunk
+;; bytevector is (min n per) elements long. That matters beyond the bounds
+;; checks: through the checked single-float pair every :float element boxed a
+;; 16-byte flonum on its way through (96KB for 6000 of them), and unchecked it
+;; boxes nothing.
+(define ffi-typed-chunk-bytes 4096)
+
+;; Walk n elements of WIDTH bytes through one bytevector BV, a chunk of K of
+;; them at a time starting at element BASE. Per chunk: BEFORE, then BODY once
+;; per element with AT its byte offset in BV and IDX its index in [0, n), then
+;; AFTER. Syntax, so each arm below is one straight loop with no procedure call
+;; per element.
+(define-syntax ffi-typed-chunks
+  (syntax-rules ()
+    ((_ (n width bv base k) (at idx) before body after)
+     (let* ((per (fxquotient ffi-typed-chunk-bytes width))
+            (bv (make-bytevector (fx* (fxmin n per) width))))
+       (let chunk ((base 0))
+         (when (fx< base n)
+           (let ((k (fxmin per (fx- n base))))
+             before
+             (do ((i 0 (sa-ufx+ i 1))) ((sa-ufx=? i k))
+               (let ((at (fx* i width)) (idx (sa-ufx+ base i))) body))
+             after
+             (chunk (fx+ base k)))))))))
+
+;; n elements of WIDTH at p, decoded by BODY (with AT and J, the array index).
+(define-syntax ffi-fill-chunks
+  (syntax-rules ()
+    ((_ p n start width (bv at j) body)
+     (ffi-typed-chunks (n width bv base k) (at idx)
+       (sa-foreign-bytes-ref! (+ p (fx* base width)) bv (fx* k width))
+       (let ((j (sa-ufx+ start idx))) body)
+       (void)))))
+
+;; n elements encoded by BODY (with AT and J) into BV, then stored at p.
+(define-syntax ffi-drain-chunks
+  (syntax-rules ()
+    ((_ p n start width (bv at j) body)
+     (ffi-typed-chunks (n width bv base k) (at idx)
+       (void)
+       (let ((j (sa-ufx+ start idx))) body)
+       (sa-foreign-bytes-set! (+ p (fx* base width)) bv (fx* k width))))))
+
+;; An integer decode. An element that is not a fixnum — an :int64 past 61
+;; bits, or an :int32 past 30 on a 32-bit Chez — goes through ja-set!, which
+;; widens the backing once, exactly as aset does; v follows the backing, so
+;; every element after it goes the same way.
+(define-syntax ffi-fill-ints!
+  (syntax-rules ()
+    ((_ p arr v n start width ref)
+     (ffi-fill-chunks p n start width (bv at j)
+       (let ((x (ref bv at)))
+         (if (and (fixnum? x) (fxvector? v))
+             (fxvector-set! v j x)
+             (begin (ja-set! arr j x) (set! v (jolt-array-vec arr)))))))))
+
+(define (ffi-typed-range-ok? start n cap)
+  (and (fixnum? start) (fixnum? n) (fx>= start 0) (fx>= n 0) (fx<= n (fx- cap start))))
+(define (ffi-typed-range-error who start n cap)
+  (jolt-throw (jolt-ex-info (string-append "jolt.ffi/" who ": range outside the array")
+                            (jolt-hash-map (jolt-keyword "index") start
+                                           (jolt-keyword "length") n
+                                           (jolt-keyword "capacity") cap))))
+
+;; (__read-into-typed! ptr type arr start n) -> n, having filled
+;; arr[start, start+n) from n elements of TYPE at ptr. An integer type fills
+;; the array read-array answers for it, since a narrower one could not hold its
+;; values; :float and :double fill either float array. A range outside the
+;; array, or an array that cannot hold the type, throws before anything is read.
+(define (ffi-read-into-typed! ptr type arr start n)
+  (let* ((ct (ffi-type->chez type))
+         (kind (and (jolt-array? arr) (jolt-array-kind arr)))
+         (start (jnum->exact start)) (n (jnum->exact n)))
+    (unless (case ct
+              ((double float) (memq kind '(double float)))
+              ((integer-64) (eq? kind 'long))
+              ((integer-32) (eq? kind 'int))
+              ((integer-16) (eq? kind 'short))
+              (else #f))
+      (jolt-throw (jolt-ex-info "jolt.ffi/read-into!: the array cannot hold elements of this type"
+                                (jolt-hash-map (jolt-keyword "type") type))))
+    (let ((cap (ja-len arr)))
+      (unless (ffi-typed-range-ok? start n cap)
+        (ffi-typed-range-error "read-into!" start n cap)))
+    (let ((p (jnum->exact ptr)) (v (jolt-array-vec arr)))
+      (case ct
+        ((double)
+         (cond
+           ((not (flvector? v))         ; not built by this runtime's constructors
+            (ffi-fill-chunks p n start 8 (bv at j)
+              (ja-set! arr j (let ((x (bytevector-ieee-double-native-ref bv at)))
+                               (if (eq? kind 'float) (flsingle x) x)))))
+           ((eq? kind 'float)
+            (ffi-fill-chunks p n start 8 (bv at j)
+              (sa-uflvector-set! v j (flsingle (sa-ubytevector-ieee-double-native-ref bv at)))))
+           (else
+            (ffi-fill-chunks p n start 8 (bv at j)
+              (sa-uflvector-set! v j (sa-ubytevector-ieee-double-native-ref bv at))))))
+        ((float)
+         (if (flvector? v)
+             (ffi-fill-chunks p n start 4 (bv at j)
+               (sa-uflvector-set! v j (sa-ubytevector-ieee-single-native-ref bv at)))
+             (ffi-fill-chunks p n start 4 (bv at j)
+               (ja-set! arr j (bytevector-ieee-single-native-ref bv at)))))
+        ((integer-64) (ffi-fill-ints! p arr v n start 8 bytevector-s64-native-ref))
+        ((integer-32) (ffi-fill-ints! p arr v n start 4 bytevector-s32-native-ref))
+        ((integer-16) (ffi-fill-ints! p arr v n start 2 bytevector-s16-native-ref))))
+    n))
+
+;; (__write-array-typed ptr type arr start n) -> n, having written
+;; arr[start, start+n), or #f when arr is not a jolt array with an unboxed
+;; backing of the type's family (a vector, a promoted long array, a
+;; double-array written as :int32), which the caller's element loop handles as
+;; it always has. The BITS land as they are, as write-array-element writes
+;; them: an integer keeps its low width*8 bits. The 32-bit mask is a
+;; bitwise-and rather than an fxlogand: #xffffffff is not a fixnum on a 32-bit
+;; Chez.
+(define (ffi-write-array-typed ptr type arr start n)
+  (and (jolt-array? arr)
+       (let* ((ct (ffi-type->chez type)) (v (jolt-array-vec arr))
+              (start (jnum->exact start)) (n (jnum->exact n)))
+         (let ((cap (ja-len arr)))
+           (unless (ffi-typed-range-ok? start n cap)
+             (ffi-typed-range-error "write-array" start n cap)))
+         (let ((p (jnum->exact ptr)))
+           (case ct
+             ((double)
+              (and (flvector? v)
+                   (begin (ffi-drain-chunks p n start 8 (bv at j)
+                            (sa-ubytevector-ieee-double-native-set! bv at (sa-uflvector-ref v j)))
+                          n)))
+             ((float)
+              (and (flvector? v)
+                   (begin (ffi-drain-chunks p n start 4 (bv at j)
+                            (sa-ubytevector-ieee-single-native-set! bv at (sa-uflvector-ref v j)))
+                          n)))
+             ((integer-64)
+              (and (fxvector? v)
+                   (begin (ffi-drain-chunks p n start 8 (bv at j)
+                            (bytevector-s64-native-set! bv at (fxvector-ref v j)))
+                          n)))
+             ((integer-32)
+              (and (fxvector? v)
+                   (begin (ffi-drain-chunks p n start 4 (bv at j)
+                            (bytevector-u32-native-set! bv at (bitwise-and (fxvector-ref v j) #xffffffff)))
+                          n)))
+             ((integer-16)
+              (and (fxvector? v)
+                   (begin (ffi-drain-chunks p n start 2 (bv at j)
+                            (bytevector-u16-native-set! bv at (fxlogand (fxvector-ref v j) #xffff)))
+                          n)))
+             (else #f))))))
+(def-var! "jolt.ffi" "__read-into-typed!" ffi-read-into-typed!)
+(def-var! "jolt.ffi" "__write-array-typed" ffi-write-array-typed)
 
 ;; --- string / bytevector marshaling ------------------------------------------
 ;; A C string result already comes back as a jolt string (the `string` foreign
@@ -675,6 +1211,18 @@
 ;;
 ;; NULL is safe for both callers to free: free(NULL) is a defined no-op, and
 ;; ffi/free reaches it through Chez's foreign-free, which accepts 0.
+;; The octets string->ptr copies for a non-nil value. A BYTE-ARRAY is data and
+;; copies its own octets, the rule write-bytes follows (#1101): rendering it with
+;; `str` allocated the characters of "#object[[B]" in place of its bytes, and the
+;; size accounting above agreed with the wrong copy. Every other value is the
+;; UTF-8 of its `str` form.
+(define (ffi-value-octets s)
+  (if (na-bytes? s)
+      (let* ((n (ja-len s)) (bv (make-bytevector n)))
+        (ja-bytes->bv! s 0 bv 0 n)
+        bv)
+      (string->utf8 (jolt-str-render-one s))))
+
 (define (ffi-string->ptr s)
   (if (jolt-nil? s)
       ffi-null
@@ -682,7 +1230,7 @@
       ;; sa-foreign-set! loop, ~30ns a byte across the boundary — the cost this
       ;; file's buffer-I/O section exists to avoid, on the one path that had
       ;; kept it.
-      (let* ((bv (string->utf8 (jolt-str-render-one s)))
+      (let* ((bv (ffi-value-octets s))
              (n (bytevector-length bv))
              (p (sa-foreign-alloc (+ n 1))))
         ;; free on a mid-copy throw — the caller only ever sees a whole buffer
@@ -691,11 +1239,10 @@
           (sa-foreign-set! 'unsigned-8 p n 0)
           p))))
 
-;; The UTF-8 byte length of a value rendered as a string — what string->ptr just
-;; allocated, so an arena can record the block's size without scanning for the
-;; NUL again.
+;; The octet count string->ptr just copied, less the NUL, so an arena can record
+;; the block's size without scanning for the NUL again.
 (define (ffi-utf8-length s)
-  (if (jolt-nil? s) 0 (bytevector-length (string->utf8 (jolt-str-render-one s)))))
+  (if (jolt-nil? s) 0 (bytevector-length (ffi-value-octets s))))
 
 ;; --- bare :& — per-call variadic tail inference ------------------------------
 ;; babashka.ffi's BARE :& is one binding serving every tail shape: no types
@@ -778,6 +1325,7 @@
     ;; ioctl request), so it answers on the first test rather than the fourth.
     ((fixnum? v) 0)
     ((flonum? v) 1)
+    ((jfloat? v) 1)
     ((string? v) 2)
     ((number? v) (if (and (exact? v) (integer? v)) 0 1))
     ((jolt-nil? v) 0)
@@ -790,7 +1338,7 @@
 
 ;; The Chez foreign type each carrier declares.
 (define (ffi-varargs-carrier-type c)
-  (cond ((fx=? c 0) 'integer-64) ((fx=? c 1) 'double) (else 'string)))
+  (cond ((fx=? c 0) 'integer-64) ((fx=? c 1) 'double) (else 'u8*)))
 
 ;; One fixnum standing for the whole tail shape, folded base-3 from a seed of 1
 ;; so that tails of DIFFERENT LENGTHS cannot collide (0 shapes => 1, one-int =>
@@ -811,7 +1359,7 @@
 ;; SAME list when nothing changed, and a variadic call allocates nothing beyond
 ;; the rest argument the lambda already built.
 (define (ffi-varargs-plain? v)
-  (or (flonum? v) (string? v) (and (number? v) (exact? v) (integer? v))))
+  (or (flonum? v) (and (number? v) (exact? v) (integer? v))))
 
 (define (ffi-varargs-marshal v)
   (cond
@@ -819,7 +1367,8 @@
     ;; are the common ones, and they answer first.
     ((fixnum? v) v)
     ((flonum? v) v)
-    ((string? v) v)
+    ((jfloat? v) (jfloat-fl v))
+    ((string? v) (jolt-ffi-string-arg v))
     ((jolt-nil? v) 0)
     ((eq? v #t) 1)
     ((eq? v #f) 0)
@@ -970,6 +1519,48 @@
   (let ((addr (sa-foreign-callable-entry-point co)))
     (jolt-with-mutex ffi-tbl-mu (hashtable-set! ffi-callable-table addr co))
     addr))
+;; A :collect-safe callable's body runs between these (backend emit-ffi-callable
+;; wraps it): rt.ss jolt-ffi-callbacks-active counts the callbacks in progress
+;; so a stalled collection's report (jolt-report-gc-stall) can say whether one
+;; is among the threads waiting for it. A CAS per entry and exit — several
+;; foreign threads can be inside callbacks at once — and nothing on the
+;; foreign-call side. A callback returns to C by returning (a continuation
+;; cannot cross the foreign frame), so the exit always runs.
+(define (jolt-ffi-callback-enter!)
+  (let retry ()
+    (let ((n (unbox jolt-ffi-callbacks-active)))
+      (unless (box-cas! jolt-ffi-callbacks-active n (fx+ n 1)) (retry)))))
+(define (jolt-ffi-callback-exit!)
+  (let retry ()
+    (let ((n (unbox jolt-ffi-callbacks-active)))
+      (unless (box-cas! jolt-ffi-callbacks-active n (fx- n 1)) (retry)))))
+;; A callback's body runs as a counted-lock region (host/chez/locks.ss), so a
+;; fiber cannot leave the CPU while C frames sit under it. The C function that
+;; called back (qsort, OpenSSL's servername callback, a GTK signal) is on the
+;; carrier thread's stack below the callback, and a fiber's continuation is
+;; captured with that stack. Preempting it there let another fiber call into C
+;; on the same thread and reuse the frames, so the first fiber's return through
+;; them raised `attempt to return to stale foreign context` (40 of 50 fibers
+;; sorting with a Clojure qsort comparator, at the default quantum). With the
+;; count up the preempt handler defers, as it does for any lock (fibers.ss), and
+;; a park inside a callback raises jolt-locks-assert-none!'s error instead of
+;; corrupting the stack. A callback is expected to be short, like a lock region.
+;; The count is per thread, so a callback on a foreign or plain thread costs one
+;; register write each way and changes nothing else. The dynamic-wind drops it
+;; again if the body escapes by a raise.
+;; SYNTAX: (jolt-ffi-callable-body proc (argtype ...)) -> a procedure of as
+;; many arguments, one per argtype.
+(define-syntax jolt-ffi-callable-body
+  (syntax-rules ()
+    ((_ proc (t ...)) (jolt-ffi-callable-body proc (t ...) ()))
+    ((_ proc () (p ...))
+     (let ((f proc))
+       (lambda (p ...)
+         (dynamic-wind
+           (lambda () (jolt-locks-enter!))
+           (lambda () (f p ...))
+           (lambda () (jolt-locks-exit!))))))
+    ((_ proc (t0 t1 ...) (p ...)) (jolt-ffi-callable-body proc (t1 ...) (p ... x)))))
 (define (ffi-free-callable addr)
   (let* ((a (jnum->exact addr))
          (co (jolt-with-mutex ffi-tbl-mu
@@ -1024,7 +1615,17 @@
         (cond
           ((null? cs)
            (unless optional?
-             (error 'jolt-build "required native library not found" cands))
+             ;; the candidates go in the message: a raised list renders as an
+             ;; opaque object once it reaches a jolt error
+             (let ((note (ffi-load-failure-note cands))
+                   (tried (apply string-append
+                                 (let loop ((cs cands))
+                                   (cond ((null? cs) '())
+                                         ((null? (cdr cs)) (list (car cs)))
+                                         (else (cons (car cs) (cons ", " (loop (cdr cs))))))))))
+               (if note
+                   (error 'jolt-build "~a" (string-append "required native library did not load — " note))
+                   (error 'jolt-build "~a" (string-append "required native library not found — tried " tried)))))
            #f)
           ;; RTLD_LOCAL + register; #t when it took (handle or Windows-global).
           ((jolt-ffi-load-native (car cs)) #t)
@@ -1035,13 +1636,45 @@
 ;; natives first (declaration order, per-handle dlsym — the same resolution a
 ;; defcfn gets) and then the process's own symbols, so the answer matches where
 ;; a binding of that name would actually land.
-(define (ffi-find-symbol sym)
-  (let* ((n (ffi-str-arg "symbol" sym))
-         (a (jolt-ffi-dlsym-native n)))
-    (cond
-      (a a)
-      ((guard (e (#t #f)) (sa-foreign-entry? n)) (sa-foreign-entry-address n))
-      (else jolt-nil))))
+;;
+;; (find-symbol lib sym) is babashka.ffi's library-scoped form: lib is the map
+;; load-library answered, and only that library's handle is searched (dlsym on
+;; a handle also searches the library's own dependencies, as bb's lookup does).
+;; A nil lib is the unscoped search. A library jolt holds no handle for — on
+;; Windows every library loads into the process namespace — raises rather than
+;; quietly widening the search to everything.
+(define ffi-find-symbol
+  (case-lambda
+    ((sym)
+     (let* ((n (ffi-str-arg "symbol" sym))
+            (a (ffi-dlsym-loaded n)))
+       (cond
+         (a a)
+         ((guard (e (#t #f)) (sa-foreign-entry? n)) (sa-foreign-entry-address n))
+         (else jolt-nil))))
+    ((lib sym)
+     (if (jolt-nil? lib)
+         (ffi-find-symbol sym)
+         (let* ((n (ffi-str-arg "symbol" sym))
+                (path (and (jolt-map? lib)
+                           (jolt-get-dispatch lib (jolt-keyword "path") jolt-nil)))
+                (h (and (string? path) (ffi-library-handle path))))
+           (unless h
+             (jolt-throw (jolt-ex-info
+                           "jolt.ffi/find-symbol: no handle for this library — pass the map load-library answered for it (on Windows libraries load into the process namespace, so search without one)"
+                           (jolt-hash-map (jolt-keyword "library") lib))))
+           (let ((a (ffi-dlsym h n)))
+             (if (and a (integer? a) (positive? a)) a jolt-nil)))))))
+
+;; The dlopen handle a load-library of PATH registered, or #f. The registry
+;; records the candidate that opened, which may be the Termux-prefixed spelling
+;; of a bare soname, so every candidate of PATH is a match.
+(define (ffi-library-handle path)
+  (let ((names (ffi-native-candidates path)))
+    (let loop ((hs (or (vector-ref ffi-native-handles 0) '())))
+      (cond ((null? hs) #f)
+            ((member (caar hs) names) (cdar hs))
+            (else (loop (cdr hs)))))))
 
 ;; --- automatic arenas: release when the collector reclaims the arena --------
 ;; jolt.ffi/auto-arena hands back an arena nobody closes; its memory is released
@@ -1087,14 +1720,26 @@
     (vector-set! ffi-size-mutexes i (make-mutex))
     (loop (fx+ i 1))))
 
+;; An address is a fixnum on every 64-bit host this file runs on, so the shard
+;; index stays in fixnum arithmetic; a non-fixnum (a bignum handed in by
+;; mistake) still lands in a shard through the generic path.
 (define (ffi-size-shard-index a)
-  (bitwise-and (bitwise-arithmetic-shift-right a 4) (- ffi-size-shard-count 1)))
+  (if (fixnum? a)
+      (fxand (fxsrl a 4) (fx- ffi-size-shard-count 1))
+      (bitwise-and (bitwise-arithmetic-shift-right a 4) (- ffi-size-shard-count 1))))
 
+;; The shard lock is taken by hand rather than through jolt-with-mutex: the body
+;; is one hashtable operation on a fixnum key, which cannot raise or park, so
+;; the dynamic-wind the macro builds bought nothing and cost most of the
+;; operation. Every arena allocation pays this once and every free once more.
 (define (jolt-ffi-remember-size! p n)
   (let* ((a (jnum->exact p))
-         (i (ffi-size-shard-index a)))
-    (jolt-with-mutex (vector-ref ffi-size-mutexes i)
-      (hashtable-set! (vector-ref ffi-size-tables i) a (jnum->exact n)))
+         (n (jnum->exact n))
+         (i (ffi-size-shard-index a))
+         (mu (vector-ref ffi-size-mutexes i)))
+    (jolt-lock! mu)
+    (hashtable-set! (vector-ref ffi-size-tables i) a n)
+    (jolt-unlock! mu)
     p))
 
 (define (jolt-ffi-recorded-size p)
@@ -1102,32 +1747,55 @@
          (i (ffi-size-shard-index a)))
     (hashtable-ref (vector-ref ffi-size-tables i) a 0)))
 
+(define (ffi-forget-size! p)
+  (let* ((a (jnum->exact p))
+         (i (ffi-size-shard-index a))
+         (mu (vector-ref ffi-size-mutexes i)))
+    (jolt-lock! mu)
+    (hashtable-delete! (vector-ref ffi-size-tables i) a)
+    (jolt-unlock! mu)))
+
 ;; Batch, because an arena close forgets its whole group at once and a per-entry
 ;; crossing of the jolt/host boundary is the expensive part, not the delete.
+;; ffi/free and the one-block arena close forget exactly one address and use the
+;; single entry: wrapping it in a vector only to walk it back out was most of
+;; their cost. Two entries rather than one that guesses from the argument's
+;; shape, so a bad pointer (a string, say) reaches jnum->exact as itself.
+(define (jolt-ffi-forget-size! p)
+  (ffi-forget-size! p)
+  jolt-nil)
 (define (jolt-ffi-forget-sizes! ps)
-  (for-each
-    (lambda (p)
-      (let* ((a (jnum->exact p))
-             (i (ffi-size-shard-index a)))
-        (jolt-with-mutex (vector-ref ffi-size-mutexes i)
-          (hashtable-delete! (vector-ref ffi-size-tables i) a))))
-    (seq->list (jolt-seq ps)))
+  (for-each ffi-forget-size! (seq->list (jolt-seq ps)))
   jolt-nil)
 
+;; ffi-auto-live counts the state cells registered with the guardian and not yet
+;; handed back. Every arena creation drains, so the common program that never
+;; makes an automatic arena must not pay the guardian's lock and an empty vector
+;; per creation: at zero there is nothing the guardian could return. Read
+;; without the lock: a stale zero only defers a release to the next drain, and
+;; registration bumps the count before the guardian holds the cell, so a nonzero
+;; count is never missed for a cell the guardian could already return.
 (define ffi-auto-mu (make-mutex))
 (define ffi-auto-guardian (make-guardian))
+(define ffi-auto-live 0)
+(define ffi-auto-none (make-pvec (vector)))
 (define (jolt-ffi-auto-guard! token)
-  (jolt-with-mutex ffi-auto-mu (ffi-auto-guardian token))
+  (jolt-with-mutex ffi-auto-mu
+    (set! ffi-auto-live (fx+ ffi-auto-live 1))
+    (ffi-auto-guardian token))
   token)
 ;; Every state cell the collector has reclaimed since the last drain, as a jolt
 ;; vector. Resurrected by the guardian, so reading each one is safe.
 (define (jolt-ffi-auto-reclaimed)
-  (make-pvec
-   (list->vector
-    (jolt-with-mutex ffi-auto-mu
-      (let loop ((acc '()))
-        (let ((t (ffi-auto-guardian)))
-          (if t (loop (cons t acc)) acc)))))))
+  (if (fx=? ffi-auto-live 0)
+      ffi-auto-none
+      (let ((got (jolt-with-mutex ffi-auto-mu
+                   (let loop ((acc '()) (k 0))
+                     (let ((t (ffi-auto-guardian)))
+                       (if t
+                           (loop (cons t acc) (fx+ k 1))
+                           (begin (set! ffi-auto-live (fx- ffi-auto-live k)) acc)))))))
+        (if (null? got) ffi-auto-none (make-pvec (list->vector got))))))
 
 ;; --- expose under jolt.ffi ---------------------------------------------------
 (def-var! "jolt.ffi" "free-callable" ffi-free-callable)
@@ -1136,8 +1804,33 @@
 (def-var! "jolt.ffi" "loaded?" (lambda (n) (if (ffi-loaded? n) #t #f)))
 (def-var! "jolt.ffi" "load-native" jolt-ffi-load-native)
 (def-var! "jolt.ffi" "defining-libraries" jolt-ffi-defining-libraries)
-(def-var! "jolt.ffi" "dlsym-native" jolt-ffi-dlsym-native)
+;; jolt.ffi/on-gc-stall's native half (rt.ss jolt-gc-stall-set-reporter!): F
+;; nil restores the default report; otherwise F gets the report as a map.
+(def-var! "jolt.ffi" "__gc-stall-reporter!"
+  (lambda (f seconds)
+    (jolt-gc-stall-set-reporter!
+      (and (not (jolt-nil? f))
+           (lambda (secs threads callbacks message)
+             (jolt-invoke1 f (jolt-hash-map (jolt-keyword "seconds") secs
+                                            (jolt-keyword "threads") threads
+                                            (jolt-keyword "callbacks") callbacks
+                                            (jolt-keyword "message") message))))
+      (and (not (jolt-nil? seconds)) seconds))))
+(def-var! "jolt.ffi" "dlsym-native" ffi-dlsym-loaded)
 (def-var! "jolt.ffi" "load-system-library" ffi-load-system-library)
+;; jolt.main.natives/load-natives! reads it to build the fallback candidates for a spec
+;; that names a library but declares nothing for the running platform (#989).
+(def-var! "jolt.ffi" "system-library-candidates"
+  (lambda (n) (list->cseq (ffi-system-library-candidates
+                           (ffi-str-arg "system-library-candidates name" n)))))
+;; jolt.main.natives/load-natives! appends it to a missing-library report, so a
+;; candidate that is on disk but failed to load is not reported as not found.
+(def-var! "jolt.ffi" "load-failure-note"
+  (lambda (cands)
+    (or (ffi-load-failure-note
+         (map (lambda (c) (ffi-str-arg "load-failure-note candidate" c))
+              (seq->list (jolt-seq cands))))
+        jolt-nil)))
 (def-var! "jolt.ffi" "find-symbol" ffi-find-symbol)
 (def-var! "jolt.ffi" "alloc" ffi-alloc)
 (def-var! "jolt.ffi" "free" ffi-free)
@@ -1155,6 +1848,7 @@
 ;; that also forgets the pointer's recorded size, the same way __read/__write sit
 ;; under the layout-aware read/write.
 (def-var! "jolt.ffi" "__remember-size!" jolt-ffi-remember-size!)
+(def-var! "jolt.ffi" "__forget-size!" jolt-ffi-forget-size!)
 (def-var! "jolt.ffi" "__forget-sizes!" jolt-ffi-forget-sizes!)
 (def-var! "jolt.ffi" "__size" jolt-ffi-recorded-size)
 (def-var! "jolt.ffi" "__free" ffi-free)
@@ -1173,3 +1867,95 @@
 (def-var! "jolt.ffi" "__string->ptr" ffi-string->ptr)
 (def-var! "jolt.ffi" "__utf8-length" ffi-utf8-length)
 (def-var! "jolt.ffi" "__byte-buffer" ffi-byte-buffer)
+
+;; --- foreign calls: arguments past the registers -------------------------------
+;; (jolt.ffi/stack-args-correct?) answers whether this Chez puts foreign-procedure
+;; arguments past the argument registers where C reads them. Chez 10.4.1 doesn't
+;; always (cisco/ChezScheme#1091, merged into Chez main 2026-11-05 and in no
+;; release yet). jolt carries the repair as chez-patches 0006 (arm64) and 0007
+;; (x86_64), but a jolt built over a Chez without them (one passed in as CHEZ=,
+;; or a distro's) runs without them, and neither `jolt --version` nor
+;; (scheme-version) differs. So this asks the code generator itself, once per process:
+;;
+;; - arm64: a struct over 16 bytes on the stack, then an int. Chez 10.4.1 can't
+;;   compile that ("unexpected Triv") and the repaired back end can. The other
+;;   arm64 repair, Apple packing a small non-HFA struct like a scalar, came in
+;;   the same change, so this one signature answers for both.
+;; - x86_64: a char, a struct of three chars and a char on the stack, through a
+;;   foreign-callable, so no C library is needed. Chez 10.4.1 stores the
+;;   struct's last piece as a full word, which overwrites the start of the next
+;;   slot, and the callee reads the final char as 0.
+;;
+;; #t or #f, or nil where this jolt can't tell: another machine, a pb build, or
+;; a binary without the compiler (petite can't build the probe). A Chez release
+;; that has #1091 answers #t with no patch at all, so the answer outlives
+;; 0006/0007 and #1526.
+(define (ffi-probe-compiles? form) (guard (e (#t #f)) (eval form) #t))
+
+(define (ffi-stack-args-arm64)
+  (cond
+    ((not (ffi-probe-compiles?
+           '(foreign-procedure 0 (int int int int int int int int integer-64 int) integer-64)))
+     jolt-nil)
+    (else
+     (ffi-probe-compiles?
+      '(let ()
+         (define-ftype jolt-probe-s24 (struct (a integer-64) (b integer-64) (c integer-64)))
+         (foreign-procedure 0 (int int int int int int int int (& jolt-probe-s24) int) integer-64))))))
+
+(define (ffi-stack-args-x86-64)
+  (guard (e (#t jolt-nil))
+    ((eval
+      '(lambda ()
+         (define-ftype jolt-probe-c3 (struct (a integer-8) (b integer-8) (c integer-8)))
+         (let* ((cb (foreign-callable
+                     (lambda (a b c d e f g h i s j)
+                       (and (= i 9) (= j 44)
+                            (= (ftype-ref jolt-probe-c3 (a) s) 41)
+                            (= (ftype-ref jolt-probe-c3 (b) s) 42)
+                            (= (ftype-ref jolt-probe-c3 (c) s) 43)))
+                     (int int int int int int int int integer-8 (& jolt-probe-c3) integer-8)
+                     boolean))
+                (_ (lock-object cb))
+                (call (foreign-procedure (foreign-callable-entry-point cb)
+                        (int int int int int int int int integer-8 (& jolt-probe-c3) integer-8)
+                        boolean))
+                (p (foreign-alloc 3)))
+           (foreign-set! 'integer-8 p 0 41)
+           (foreign-set! 'integer-8 p 1 42)
+           (foreign-set! 'integer-8 p 2 43)
+           (let ((ok (call 1 2 3 4 5 6 7 8 9 (make-ftype-pointer jolt-probe-c3 p) 44)))
+             (foreign-free p)
+             (unlock-object cb)
+             ok)))))))
+
+(define ffi-stack-args-answer 'unprobed)
+(define (ffi-stack-args-correct?)
+  (when (eq? ffi-stack-args-answer 'unprobed)
+    (set! ffi-stack-args-answer
+      (case (sa-arch-for-tag (sa-host-tag))
+        ((arm64) (ffi-stack-args-arm64))
+        ((x86-64) (ffi-stack-args-x86-64))
+        (else jolt-nil))))
+  ffi-stack-args-answer)
+(def-var! "jolt.ffi" "stack-args-correct?" ffi-stack-args-correct?)
+
+;; The native-region JIT's name resolver (java/natives-array.ss jolt-mir-find!):
+;; the C entry point of a callable answering the address of a C name, or 0.
+;; jolt_mir.c asks it for a name the process's global scope lacks. It looks
+;; where a defcfn binding of the name would land: each library ffi/load-library
+;; or :jolt/native opened (RTLD_LOCAL, so invisible to a global dlsym), in
+;; declaration order, then Chez's own foreign-entry (the objects Chez loaded).
+;; Made here because sa-foreign-callable expands to jolt-ffi-callable-body
+;; above. It lives as long as the process: MIR keeps no pointer to it past a
+;; compile, but every compile passes it.
+(define (jolt-mir-resolver-entry)
+  (let ((resolver (sa-foreign-callable
+                   (lambda (name)
+                     (let ((rs (jolt-ffi-native-resolvers name)))
+                       (cond ((pair? rs) (cdar rs))
+                             ((sa-foreign-entry? name) (sa-foreign-entry-address name))
+                             (else 0))))
+                   (string) uptr)))
+    (sa-lock-object resolver)
+    (sa-foreign-callable-entry-point resolver)))

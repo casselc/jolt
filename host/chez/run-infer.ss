@@ -170,12 +170,16 @@
 ;; every type predicate false — the case table used to fold them the other way
 ;; because it assumed every concrete type is non-nil. These rows fail pre-remint
 ;; (the baked seed still has the old case table) and pass once the seed is reminted.
-(let ((pred-on (var-deref "jolt.passes.types" "pred-on"))
-      (t-nil (keyword #f "nil")))
+;; The third argument answers whether a struct's type tag is a defrecord; no
+;; struct reaches it here.
+(let* ((pred-on0 (var-deref "jolt.passes.types" "pred-on"))
+       (pred-on (lambda (p t) (pred-on0 p t (lambda (tag) #f))))
+       (t-nil (keyword #f "nil")))
   (gate-check "nil? on :nil folds true"      (pred-on "nil?"    t-nil) #t)
   (gate-check "some? on :nil folds false"    (pred-on "some?"   t-nil) #f)
   (gate-check "number? on :nil folds false"  (pred-on "number?" t-nil) #f)
-  (gate-check "record? on :nil folds false"  (pred-on "record?" t-nil) #f))
+  (gate-check "record? on :nil folds false"  (pred-on "record?" t-nil) #f)
+  (gate-check "seq? on :nil folds false"     (pred-on "seq?"    t-nil) #f))
 
 ;; --- loop/fn-self bindings shadow in the inference tenv ----------------------
 ;; A loop var (or a (fn f [] …) self-name) that rebinds a record-typed outer
@@ -190,10 +194,76 @@
                                 (keyword #f "type")   "user.P")))
 (gate-check "record local still num-op diag (unshadowed)"
        (diags "(let [p (->P 1.0 2.0)] (+ p 1))" #f) 1)
+;; (the loop's p is a number: a leaked outer record type would be the diag. A
+;; vector init is no longer a clean control -- the loop var is typed now, and
+;; (+ [3 4] 1) is a genuine diag.)
 (gate-check "loop var shadows record local (no diag)"
-       (diags "(let [p (->P 1.0 2.0)] (loop [p [3 4]] (+ p 1)))" #f) 0)
+       (diags "(let [p (->P 1.0 2.0)] (loop [p 3] (+ p 1)))" #f) 0)
 (gate-check "fn self-name shadows record local (no diag)"
        (diags "(let [f (->P 1.0 2.0)] ((fn f [] (+ f 1))))" #f) 0)
+;; A loop var is the JOIN of its init and every recur that targets the loop: a
+;; record every recur passes stays that record (so (+ p 1) is the record diag),
+;; and one recur passing something else widens it (no diag).
+(gate-check "loop var that stays a record is typed (diag)"
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur (->P 2.0 3.0) (inc i)) (+ p 1)))" #f) 1)
+(gate-check "loop var a recur widens is not (no diag)"
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur [i] (inc i)) (+ p 1)))" #f) 0)
+(gate-check "a recur in a nested loop does not feed the outer one"
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (do (loop [p [1] j 0] (if (< j 1) (recur [2] (inc j)) p)) (recur (->P 2.0 3.0) (inc i))) (+ p 1)))" #f) 1)
+(gate-check "a recur in a nested fn does not feed the outer loop"
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (do ((fn [p] (if p (recur nil) p)) 1) (recur (->P 2.0 3.0) (inc i))) (+ p 1)))" #f) 1)
+;; Loop inits bind in order, as let's do: q's init reads the loop's p, not an
+;; outer p. Inferring every init in the outer env typed it from the wrong local.
+(gate-check "a loop init sees the earlier loop binding"
+       (diags "(let [p 1] (loop [p (->P 1.0 2.0) q (+ p 1)] q))" #f) 1)
+;; --- case-based narrowing (jolt-3h7.1): a type test types the local it tests
+;; in the guarded branch, and every conjunct of an and-chain does.
+(define (ret-of s)
+  (jolt-nth (infer-body U (anode (string-append "(let [x (first q) y (second q)] " s ")")) (jolt-hash-map)) 0))
+(gate-check "string? narrows the then-branch" (ret-of "(if (string? x) x \"\")") (kw "str"))
+(gate-check "keyword? narrows the then-branch" (ret-of "(if (keyword? x) x :k)") (kw "kw"))
+(gate-check "number? narrows the then-branch" (ret-of "(if (number? x) x 0)") (kw "num"))
+(gate-check "double? narrows to :double" (ret-of "(if (double? x) (* x x) 0.0)") (kw "double"))
+(gate-check "an and-chain narrows each conjunct" (ret-of "(if (and (double? x) (double? y)) (+ x y) 0.0)") (kw "double"))
+(gate-check "float? narrows nothing" (ret-of "(if (float? x) x 0.0)") (kw "any"))
+(gate-check "the else branch is not narrowed" (ret-of "(if (string? x) \"\" x)") (kw "any"))
+;; A 1-arg + * min max answers its argument, number or not ((+ nil) is nil, as on
+;; the JVM): typing it :num folded (nil? y) over y = (+ x) to false in a build.
+(gate-check "(+ x) has x's type, not :num" (ret-of "(+ x)") (kw "any"))
+(gate-check "(min x) has x's type" (ret-of "(min x)") (kw "any"))
+(gate-check "(+ x 1) is still a number" (ret-of "(+ x 1)") (kw "num"))
+(gate-check "(+ s) over a proven string keeps :str" (ret-of "(let [s (str x)] (+ s))") (kw "str"))
+(gate-check "a 1-arg min of a string is no checker error" (diags "(min \"s\")" #t) 0)
+(gate-check "a 2-arg min of a string still is" (diags "(min \"s\" 1)" #t) 1)
+
+;; --- diagnostic levels: :error only for a call that can never succeed ----------
+;; "e/w/l" counts of :error / :warn / :lint diagnostics check-form gives src.
+(define (lv src)
+  (let ((ds (check-form U (anode src) #f)))
+    (let loop ((i 0) (e 0) (w 0) (l 0))
+      (if (= i (jolt-count ds))
+          (format "~a/~a/~a" e w l)
+          (let ((k (jolt-get (jolt-nth ds i) (kw "level") jolt-nil)))
+            (loop (+ i 1) (if (eq? k (kw "error")) (+ e 1) e)
+                  (if (eq? k (kw "warn")) (+ w 1) w) (if (eq? k (kw "lint")) (+ l 1) l)))))))
+(gate-check "literal string to + is an error"     (lv "(+ \"s\" 1)") "1/0/0")
+(gate-check "count of a keyword is an error"      (lv "(count :a)") "1/0/0")
+(gate-check "calling a string is an error"        (lv "(\"s\" 1)") "1/0/0")
+(gate-check "error inside a never-called fn"      (lv "(fn [] (inc :k))") "1/0/0")
+(gate-check "narrowed by string? then + is an error" (lv "(fn [x] (if (string? x) (+ x 1) 0))") "1/0/0")
+(gate-check "the else branch is not narrowed"     (lv "(fn [x] (if (string? x) 0 (+ x 1)))") "0/0/0")
+(gate-check "inside a catching try it warns"      (lv "(try (count :a) (catch Exception e :x))") "0/1/0")
+(gate-check "a try without catch still errors"    (lv "(try (count :a) (finally 1))") "1/0/0")
+(gate-check "thrown? style assertion warns"       (lv "(try (+ \"s\" 1) (catch ClassCastException e true))") "0/1/0")
+(gate-check "a ^String hint only warns"           (lv "(fn [^String s] (+ s 1))") "0/1/0")
+(gate-check "min beside a maybe-NaN number warns" (lv "(fn [x] (min x \"s\"))") "0/1/0")
+(gate-check "min beside a literal number errors"  (lv "(min \"s\" 1)") "1/0/0")
+(gate-check "min beside a literal NaN warns"      (lv "(min \"s\" ##NaN)") "0/1/0")
+(gate-check "a var's value proves nothing"        (lv "(do (def v \"s\") (+ v 1))") "0/0/0")
+(gate-check "a loop local recur rebinds is no error"
+            (lv "(loop [x \"a\" i 0] (if (< i 1) (recur 1 (inc i)) (+ x 1)))") "0/0/0")
+(gate-check "a dead hint is lint only"            (lv "(fn [^short n] n)") "0/0/1")
+
 (set-record-shapes! U (jolt-hash-map))
 
 (gate-summary "infer")

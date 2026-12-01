@@ -16,32 +16,15 @@
 ;;   1. emit flat.ss = runtime + compiler image (cli.ss load order) + inlined
 ;;      build.ss + every jolt-core/stdlib file as a baked string literal + the
 ;;      jolt launcher.
-;;   2. in-process compile-file + make-boot-file (profile Chez settings), error
-;;      restored around the call (the runtime shadows it; rt.ss/%chez-error).
-;;   3. xxd the jolt boot + petite/scheme boots + stub into C arrays, generate
-;;      main.c, cc-link -> out-path. The launcher reads the petite/scheme/stub
+;;   2. compile-file + make-boot-file in a fresh Chez (profile Chez settings),
+;;      with the stdlib fasls compiling in a second Chez beside it.
+;;   3. .incbin the jolt boot + petite/scheme boots + stub (one generated .S),
+;;      generate main.c, cc-link -> out-path. The launcher reads the petite/scheme/stub
 ;;      arrays via FFI on `build` (jolt-materialize-bundles!).
 
 (import (chezscheme))
 
-(load "host/chez/scheme-adapter-runtime.ss")  ; before rt.ss: macros + top-levels in rt.ss/java/*.ss call sa-*
-(load "host/chez/rt.ss")
-(set-chez-ns! "clojure.core")
-(load "host/chez/seed/prelude.ss")
-(load "host/chez/post-prelude.ss")
-(load "host/chez/post-prelude-str.ss")
-(set-chez-ns! "user")
-(load "host/chez/host-contract.ss")
-(load "host/chez/seed/image.ss")
-(load "host/chez/compile-eval.ss")
-;; cli-core.ss is inlined into the emitted image below, but it also has to be
-;; loaded HERE: it defines jolt.host/run-expr-string, and bld-emit-cli-aot emits
-;; jolt.main in this process — an unresolved jolt.host var would emit as a class
-;; reference and the binary's -e arm would die with "Unknown class jolt.host".
-(load "host/chez/cli-core.ss")
-(load "host/chez/png.ss")
-(load "host/chez/loader.ss")
-(load "host/chez/java/ffi.ss")
+(load "host/chez/build-boot.ss")  ; the runtime, from target/dev/build-boot.so when fresh
 (set-source-roots! ldr-install-roots)
 (load "host/chez/build.ss")   ; bld-* helpers, ei-* (emit-image), dce
 
@@ -77,10 +60,15 @@
 
 (define jb-build (string-append jb-out ".build"))
 (bld-check-toolchain)
-(bld-system (string-append "mkdir -p '" (path-parent jb-out) "' '" jb-build "'"))
+;; a bare output name has no directory part (path-parent answers #f): its
+;; directory is the current one
+(bld-system (string-append "mkdir -p '" (or (path-parent jb-out) ".") "' '" jb-build "'"))
 
 ;; --- 0. compile the launcher stub -------------------------------------------
-(define jb-stub (string-append jb-build "/launcher"))
+;; A Windows linker names its output "<name>.exe" whatever -o says, so the stub
+;; is named that way for a Windows target: a native MSYS2 build only found
+;; "launcher" through MSYS's own .exe lookup, and a cross build has none.
+(define jb-stub (string-append jb-build (if (bld-tgt-nt?) "/launcher.exe" "/launcher")))
 (display "build-jolt: compiling launcher stub\n")
 (bld-system (string-append
   (bld-cc) " " (bld-arch-flag) " -O2 -I'" (bld-csv-dir) "' 'host/chez/stub/launcher.c' '"
@@ -93,7 +81,7 @@
 ;; ("jolt/main.clj", "clojure/string.clj") — exactly what resolve-on-roots probes
 ;; — so a built binary can load a namespace with no source on disk.
 ;;
-;; The bytes go into ONE blob (xxd'd into the binary as the C array
+;; The bytes go into ONE blob (linked into the binary as the C array
 ;; jolt_source_blob), each file its own bytevector-compress frame, and flat.ss
 ;; gets only the index. Compressed because the blob is read lazily — a namespace
 ;; that loads from source, which the boot path never does — so the ratio is free
@@ -178,11 +166,28 @@
       (when (and path (not (hashtable-ref seen path #f)))
         (hashtable-set! seen path #t)
         (set! order (cons path order))
-        (for-each (lambda (l) (walk (bld-load-path l))) (bld-file-lines path))))
+        ;; a (lazy-load "…") file is inlined into a program that names it, so
+        ;; build reads it like any other
+        (for-each (lambda (l) (walk (or (bld-load-path l) (bld-lazy-load-path l))))
+                  (bld-file-lines path))))
     (for-each (lambda (entry) (when (string? entry) (walk (bld-load-path entry))))
               bld-runtime-manifest)
     (for-each (lambda (kv) (walk (bld-load-path (cdr kv)))) bld-tagged-loads)
     (reverse order)))
+
+;; The (lazy-load "…") files of the runtime, in the order rt.ss declares them.
+;; jolt itself carries each one as a fasl in the stdlib blob, named "lazy:PATH"
+;; (lazy-shims.ss lazy-shim-load-code!), compiled beside the stdlib namespaces.
+(define (jb-collect-lazy-paths)
+  (let ((all (jb-collect-load-paths)))
+    (let loop ((ps all) (acc '()))
+      (if (null? ps)
+          (reverse acc)
+          (loop (cdr ps)
+                (append (reverse (filter values (map bld-lazy-load-path (bld-file-lines (car ps))))) acc))))))
+(define (jb-lazy-fasl-name path) (string-append "lazy:" path))
+(define (jb-lazy-fasl-name? name)
+  (and (> (string-length name) 5) (string=? (substring name 0 5) "lazy:")))
 
 (define (jb-emit-runtime-embeds out)
   (for-each (lambda (path) (jb-blob-add! path (read-file-string path)))
@@ -225,28 +230,33 @@
         (\"csv/libkernel.a\" \"jolt_libkernel_a\" \"jolt_libkernel_a_len\")
         (\"csv/liblz4.a\" \"jolt_liblz4_a\" \"jolt_liblz4_a_len\")
         (\"csv/libz.a\" \"jolt_libz_a\" \"jolt_libz_a_len\")
-        (\"stub/launcher.c\" \"jolt_launcher_c\" \"jolt_launcher_c_len\")))))
+        (\"stub/launcher.c\" \"jolt_launcher_c\" \"jolt_launcher_c_len\")
+        (\"host/chez/stub/jolt_zlib.h\" \"jolt_zlib_h\" \"jolt_zlib_h_len\")
+        (\"host/chez/stub/jolt_code_region.h\" \"jolt_code_region_h\" \"jolt_code_region_h_len\")
+        (\"host/chez/stub/jolt_host_faults.h\" \"jolt_host_faults_h\" \"jolt_host_faults_h_len\")))))
 
 (suppress-greeting #t)
-;; GC tuning: larger nursery for allocation-heavy workloads. Default 16 MB;
-;; override via JOLT_GC_TRIP_BYTES env (integer bytes).
-(sa-gc-trip-bytes!
-  (let ((trip (getenv \"JOLT_GC_TRIP_BYTES\"))
-        (default (* 16 1024 1024)))
-    (if trip (or (string->number trip) default) default)))
-;; A heap ceiling, matching the JVM's MaxRAMPercentage default. Installed HERE
-;; and not at heap-build: it reads syscalls and the environment, both of which
+;; The collector policy: a nursery sized by the time collection takes (16MB
+;; floor, JOLT_GC_TRIP_BYTES pins it) and a heap ceiling matching the JVM's
+;; MaxRAMPercentage default (rt.ss jolt-install-gc-policy!). Installed HERE and
+;; not at heap-build: it reads syscalls and the environment, both of which
 ;; belong to the running process rather than the build.
-(jolt-install-heap-ceiling!)
+(jolt-install-gc-policy!)
+;; The stack depth limit (rt.ss jolt-install-stack-limit!), for the same reason.
+(jolt-install-stack-limit!)
 
 (scheme-start
   (lambda args
     (jolt-startup-profile-mark! \"heap built (scheme-start entered)\")
+    ;; this process can spawn copies of itself: the async AOT worker's gate
+    ;; (loader.ss aot-worker-capable?)
+    (set! jolt-standalone-binary #t)
     (set-source-roots! " (ldr-install-roots-str) ")
     (jolt-startup-profile-mark! \"source roots + data readers\")
-    ;; JOLT_TRACE at RUNTIME (the env is unset at heap-build), before any app ns
-    ;; compiles, so a `-M:run` traces the app's own code.
-    (jolt-trace-init-from-env!)
+    ;; JOLT_TRACE / a leading --no-trace at RUNTIME (the env is unset at
+    ;; heap-build), before any app ns compiles, so a `-M:run` traces the app's
+    ;; own code.
+    (set! args (jolt-trace-init! args))
     (jolt-stdlib-fasls-attach! '" (jb-stdlib-index-str) ")
     (jolt-startup-profile-mark! \"trace init + fasl index attach\")
     ;; shared dispatch (cli-core.ss, inlined via the runtime manifest): the -e
@@ -275,24 +285,21 @@
 ;; once held the only definition.
 (define jb-bool (lambda (b) (if b "#t" "#f")))
 
-;; Filled by jb-emit-stdlib-fasls! during flat.ss emission: the single blob path
-;; (xxd'd into the binary as jolt_stdlib_fasls in step 3) and the (ns offset
-;; length) index (baked into flat.ss via the launcher's jolt-stdlib-fasls-attach!
-;; call). #f / () until then.
+;; Filled by jb-emit-stdlib-fasls! during flat.ss emission: the namespaces whose
+;; fasls go in the blob, in blob order (baked into flat.ss via the launcher's
+;; jolt-stdlib-fasls-attach! call), and their (name . so) pairs. The blob itself
+;; is assembled after the fasls compile, alongside flat.ss (step 2), and its path
+;; set then. #f / () until then.
 (define jb-stdlib-blob-path #f)
 (define jb-stdlib-index '())
+(define jb-stdlib-sos '())
 
 ;; Render jb-stdlib-index as a Scheme source list for the launcher's attach call:
-;; (("clojure.test" 0 123456) ...). This literal is the only thing baked into
-;; flat.ss for the stdlib fasls — small, regardless of how big the blob is.
+;; ("clojure.test" ...). This literal is the only thing baked into flat.ss for the
+;; stdlib fasls — small, regardless of how big the blob is.
 (define (jb-stdlib-index-str)
   (string-append "("
-    (apply string-append
-      (map (lambda (e)
-             (string-append "(" (ei-str-lit (car e)) " "
-                            (number->string (cadr e)) " "
-                            (number->string (caddr e)) ")"))
-           jb-stdlib-index))
+    (apply string-append (map (lambda (n) (string-append (ei-str-lit n) " ")) jb-stdlib-index))
     ")"))
 
 ;; Parse the manifest into (values embedded-names skip-alist). Skip lines look
@@ -391,28 +398,18 @@
 ;; step, and compile-file's every .scm -> .so. A compile failure here is a BUILD
 ;; FAILURE (not a skip): with the macro environment present there is no
 ;; legitimate reason emitted Scheme should fail to compile.
-(define (jb-compile-stdlib-sos! pairs)
-  (let ((cs (string-append jb-stdlib-dir "/compile-all.ss")))
+;;
+;; This only writes the script; step 2 runs it beside the flat.ss compile.
+(define (jb-stdlib-compile-script) (string-append jb-stdlib-dir "/compile-all.ss"))
+(define (jb-write-stdlib-compile-script! pairs)
+  (let ((cs (jb-stdlib-compile-script)))
     (let ((p (open-output-file cs 'replace)))
       (put-string p
         (string-append
           "(import (chezscheme))\n"
-          ;; runtime preamble — mirror build-jolt.ss's own header (lines 27-43)
-          ;; exactly, so the macro environment matches what emitted the Scheme.
-          "(load \"host/chez/scheme-adapter-runtime.ss\")\n"
-          "(load \"host/chez/rt.ss\")\n"
-          "(set-chez-ns! \"clojure.core\")\n"
-           "(load \"host/chez/seed/prelude.ss\")\n"
-           "(load \"host/chez/post-prelude.ss\")\n"
-           "(load \"host/chez/post-prelude-str.ss\")\n"
-           "(set-chez-ns! \"user\")\n"
-          "(load \"host/chez/host-contract.ss\")\n"
-          "(load \"host/chez/seed/image.ss\")\n"
-          "(load \"host/chez/compile-eval.ss\")\n"
-          "(load \"host/chez/cli-core.ss\")\n"
-          "(load \"host/chez/png.ss\")\n"
-          "(load \"host/chez/loader.ss\")\n"
-          "(load \"host/chez/java/ffi.ss\")\n"
+          ;; runtime preamble — the same build-boot.ss build-jolt.ss loads, so
+          ;; the macro environment matches what emitted the Scheme.
+          "(load \"host/chez/build-boot.ss\")\n"
           (if (bld-cross?) (string-append "(load " (ei-str-lit (bld-xpatch)) ")\n") "")
           ;; per-profile flags, mirrored from the flat.ss compile step.
           "(optimize-level " (if jb-release? "2" "0") ")\n"
@@ -422,12 +419,19 @@
           "(fasl-compressed " (jb-bool jb-release?) ")\n"
           (apply string-append
             (map (lambda (sp)
-                   (string-append "(compile-file "
-                     (ei-str-lit (car sp)) " "
-                     (ei-str-lit (cdr sp)) ")\n"))
+                   (if (pair? (car sp))
+                       ;; a lazy host shim: its definition forms first, then the
+                       ;; rest, the order lazy-shims.ss lazy-shim-hoist gives a
+                       ;; source load (see the note there, burinc/jolt#24)
+                       (string-append "(let ((op (open-file-output-port "
+                         (ei-str-lit (cdr sp)) " (file-options no-fail))))"
+                         " (compile-to-port (lazy-shim-hoisted-forms "
+                         (ei-str-lit (cadr (car sp))) ") op) (close-port op))\n")
+                       (string-append "(compile-file "
+                         (ei-str-lit (car sp)) " "
+                         (ei-str-lit (cdr sp)) ")\n")))
                  pairs))))
-      (close-port p))
-    (bld-system (string-append bld-chez " --script '" cs "'"))))
+      (close-port p))))
 
 ;; Capture one ns's emitted Scheme to its .scm. aot-capture-load evaluates the
 ;; FILE through the normal load loop while teeing the per-form Scheme — the SAME
@@ -448,7 +452,9 @@
   (let ((captured-or-skip
           (guard (e (else
                       (let ((msg (guard (_ (#t "(unprintable)"))
-                                  (let ((m ((var-deref "jolt.host" "condition-message") e)))
+                                  ;; the throw a load's CompilerException wraps
+                                  (let ((m ((var-deref "jolt.host" "condition-message")
+                                            (jolt-load-wrap-origin e))))
                                     (and (string? m) m)))))
                         (display (string-append "build-jolt: stdlib-fasl FAILED " name ": " msg "\n")
                                  (current-error-port))
@@ -468,8 +474,9 @@
          (close-port outp))
        'ok))))
 
-;; Capture (aot-capture-load) every candidate ns to its own fasl, then ONE batch
-;; compile. Returns two values: (name . so) that captured OK (in load order) and
+;; Capture (aot-capture-load) every candidate ns to its own .scm, and write the
+;; ONE batch compile script for them. Returns two values: (name . so) that
+;; captured OK (in load order) and
 ;; (name . reason) that were skipped. A manifest-declared skip is never
 ;; load-attempted. A load exception is a skip with a reason; an empty capture is
 ;; a build failure (see jb-capture-stdlib-scm!).
@@ -498,49 +505,70 @@
                      (set! skips (cons (cons name (cdr r)) skips))))))))
         (jb-stdlib-candidates))
       (set-ns-loaded-hook! (lambda (name file) #f)))
-    ;; ONE batch compile with the runtime preamble loaded (see jb-compile-stdlib-sos!).
-    ;; A failure here is a BUILD FAILURE — captured Scheme must compile once the
-    ;; macro environment is present.
-    (jb-compile-stdlib-sos! (reverse to-compile))
-    (values (reverse order) (reverse skips))))
-
-;; Compile the stdlib fasls (jb-compile-stdlib-fasls!, unchanged), concatenate
-;; them into ONE blob file, and record an index of (ns offset length) into
-;; jb-stdlib-index. The blob is xxd'd into the binary as the C array
-;; jolt_stdlib_fasls (step 3, below); the index — small — is the ONLY thing baked
-;; into flat.ss for the stdlib, via the launcher's jolt-stdlib-fasls-attach! call.
-;; Putting the multi-MB fasl bytes into flat.ss as boot-image literals regresses
-;; startup (the hard floor), and ei-bytes-lit corrupts them anyway — it round-
-;; trips through utf8->string, which arbitrary binary does not survive. Runs the
-;; manifest drift check. Called inside the flat.ss emit block, before the
-;; launcher (which renders jb-stdlib-index) and before step 3 (which xxd's the
-;; blob).
-(define (jb-emit-stdlib-fasls! out)
-  (define-values (embedded skips) (jb-compile-stdlib-fasls!))
-  (jb-stdlib-manifest-check! (append (map car embedded) (map car skips)))
-  (set! jb-stdlib-blob-path (string-append jb-build "/stdlib_fasls.blob"))
-  (let ((outp (open-file-output-port jb-stdlib-blob-path (file-options no-fail) (buffer-mode block)))
-        (index '())
-        (total 0))
+    ;; the lazy host shims compile from their own source: they are Scheme already
     (for-each
-      (lambda (nf)
-        (let* ((name (car nf)) (bv (read-file-bytes (cdr nf))) (len (bytevector-length bv)))
-          (put-bytevector outp bv)
-          (set! index (cons (list name total len) index))
-          (set! total (+ total len))))
-      embedded)
-    ;; Empty blob (every candidate skipped): keep the C array non-degenerate so
-    ;; the symbol is well-defined and the link is unconditional. The index stays
-    ;; empty, so nothing derefs it — behavior is exactly today's source path.
-    (when (fx=? total 0)
-      (put-bytevector outp (bytevector 0)))
-    (close-port outp)
-    (set! jb-stdlib-index (reverse index)))
+      (lambda (path)
+        (let ((so (string-append jb-stdlib-dir "/" (jb-sanitize (jb-lazy-fasl-name path)) ".so")))
+          (set! order (cons (cons (jb-lazy-fasl-name path) so) order))
+          (set! to-compile (cons (cons (list 'lazy path) so) to-compile))))
+      (jb-collect-lazy-paths))
+    (jb-write-stdlib-compile-script! (reverse to-compile))
+    (values (reverse order) (reverse skips)
+            ;; the captured Scheme is what the fasls are compiled from, so its
+            ;; hash stands in for their bytes in the runtime fingerprint
+            (aot-content-hash
+              (apply string-append
+                (map (lambda (sp) (read-file-string (if (pair? (car sp)) (cadr (car sp)) (car sp))))
+                     (reverse to-compile)))))))
+
+;; Capture the stdlib namespaces (jb-compile-stdlib-fasls!) and record which go
+;; in the blob. The blob is linked into the binary as the C array
+;; jolt_stdlib_fasls (step 3, below); the names — small — are the ONLY thing
+;; baked into flat.ss for the stdlib, via the launcher's jolt-stdlib-fasls-attach!
+;; call. Putting the multi-MB fasl bytes into flat.ss as boot-image literals
+;; regresses startup (the hard floor), and ei-bytes-lit corrupts them anyway — it
+;; round-trips through utf8->string, which arbitrary binary does not survive.
+;; Runs the manifest drift check. Called inside the flat.ss emit block, before
+;; the launcher (which renders jb-stdlib-index).
+;;
+;; The fasls compile in step 2, in parallel with flat.ss; nothing in flat.ss
+;; depends on their bytes. The fingerprint step hashes flat.ss, so the hash of
+;; the Scheme they compile from goes in here, and a stdlib change still moves it.
+(define (jb-emit-stdlib-fasls! out)
+  (define-values (embedded skips scm-hash) (jb-compile-stdlib-fasls!))
+  (jb-stdlib-manifest-check! (append (filter (lambda (n) (not (jb-lazy-fasl-name? n))) (map car embedded))
+                                     (map car skips)))
+  (set! jb-stdlib-index (map car embedded))
+  (set! jb-stdlib-sos embedded)
   (put-string out "\n;; === embedded stdlib fasls (per-namespace, in one C-array blob) ===\n")
+  (put-string out (string-append ";; stdlib scheme hash " (number->string scm-hash 16) "\n"))
   (for-each
     (lambda (s)
       (display (string-append "build-jolt: stdlib-fasl skip " (car s) " — " (cdr s) "\n")))
     skips))
+
+;; Concatenate the compiled stdlib fasls into ONE blob file behind a table of
+;; (offset, length) pairs, little-endian u64s, one per jb-stdlib-sos entry
+;; (java/io.ss jolt-stdlib-fasl-fetch reads it).
+(define (jb-write-stdlib-blob!)
+  (set! jb-stdlib-blob-path (string-append jb-build "/stdlib_fasls.blob"))
+  (let* ((bvs (map (lambda (nf) (read-file-bytes (cdr nf))) jb-stdlib-sos))
+         (table (make-bytevector (* 16 (length bvs))))
+         (outp (open-file-output-port jb-stdlib-blob-path (file-options no-fail) (buffer-mode block))))
+    (let loop ((bvs bvs) (i 0) (offset (bytevector-length table)))
+      (when (pair? bvs)
+        (let ((len (bytevector-length (car bvs))))
+          (bytevector-u64-set! table (* 16 i) offset (endianness little))
+          (bytevector-u64-set! table (+ (* 16 i) 8) len (endianness little))
+          (loop (cdr bvs) (fx+ i 1) (+ offset len)))))
+    (put-bytevector outp table)
+    (for-each (lambda (bv) (put-bytevector outp bv)) bvs)
+    ;; Empty blob (every candidate skipped): keep the C array non-degenerate so
+    ;; the symbol is well-defined and the link is unconditional. The index stays
+    ;; empty, so nothing derefs it — behavior is exactly today's source path.
+    (when (null? bvs)
+      (put-bytevector outp (bytevector 0)))
+    (close-port outp)))
 
 (define jb-stdlib-dir (string-append jb-build "/stdlib"))
 
@@ -576,7 +604,8 @@
 ;; Filesystem-safe form of an ns name for per-ns .scm/.so under the build dir.
 (define (jb-sanitize name)
   (list->string
-    (map (lambda (c) (cond ((char=? c #\.) #\_) ((char=? c #\/) #\_) (else c)))
+    ;; ':' too: a lazy shim's entry is "lazy:PATH", and Windows refuses a ':' in a name
+    (map (lambda (c) (cond ((char=? c #\.) #\_) ((char=? c #\/) #\_) ((char=? c #\:) #\_) (else c)))
          (string->list name))))
 
 (display "build-jolt: emitting flat source\n")
@@ -588,7 +617,10 @@
   (put-string out (string-append ";; === baked version ===\n(define jolt-baked-version-early "
                                  (ei-str-lit jb-version) ")\n"))
   ;; full runtime + compiler image: keep the compiler (jolt evals at runtime).
+  ;; Its lazy host shims stay lazy, read from the embedded fasls (lazy-shims.ss).
+  (set! bld-lazy-shims-mode 'binary)
   (bld-emit-runtime out #f #f)
+  (set! bld-lazy-shims-mode 'source)
   ;; The build subsystem (build.ss + emit-image.ss + dce.ss, fully inlined) and the
   ;; runtime .ss source embeds it reads are needed ONLY by `jolt build`. As eager
   ;; top-level forms they cost ~45ms at EVERY startup (build.ss defines ~18ms, the
@@ -685,6 +717,95 @@
 ;; Chez process gives both at once — exactly the legacy build-with-cc pass. The
 ;; in-process compile in build.ss/build-self-contained is for the distributed
 ;; jolt building (non-eval) apps, where no Chez is available.
+;; --- the build-boot image (build-boot.ss) ----------------------------------
+;; On a miss, write the image's source and input list here and answer the command
+;; that compiles it, which step 2 runs beside the flat.ss compile: ~6s against
+;; flat.ss's ~9s, so it costs no wall time, and the next build boots in ~0.4s
+;; instead of ~4.8s. #f on a hit, or when the image cannot be cached.
+;;
+;; Order is what keeps a stale image from reading as fresh. The old image goes
+;; first; the input list is hashed BEFORE the compile reads the files, so an edit
+;; landing in between leaves the image newer than its list (read as stale, the
+;; safe way round); and the image only appears, by rename, once its compile has
+;; succeeded. A failed compile leaves no image and the next build falls back to
+;; source.
+(define jb-build-boot-dir "target/dev")
+(define (jb-build-boot-lines)
+  ;; the literal block in build-boot.ss, minus comments and blank lines
+  (let loop ((ls (bld-file-lines "host/chez/build-boot.ss")) (in? #f) (acc '()))
+    (if (null? ls)
+        (error 'build-jolt "no build-boot loads block in host/chez/build-boot.ss")
+        (let* ((l (car ls))
+               (t (let trim ((i 0))
+                    (if (and (< i (string-length l)) (memv (string-ref l i) '(#\space #\tab)))
+                        (trim (+ i 1))
+                        (substring l i (string-length l))))))
+          (cond ((string=? t ";; build-boot loads begin") (loop (cdr ls) #t acc))
+                ((string=? t ";; build-boot loads end") (reverse acc))
+                ((or (not in?) (string=? t "") (char=? (string-ref t 0) #\;)) (loop (cdr ls) in? acc))
+                (else (loop (cdr ls) in? (cons t acc))))))))
+(define (jb-prepare-build-boot!)
+  (and (build-boot-cacheable?)
+       (not (gate-boot-image-fresh? build-boot-so build-boot-inputs))
+       (let* ((lines (jb-build-boot-lines))
+              (pid (number->string (get-process-id)))
+              ;; per-process like the rest: make -j builds release and debug at once
+              (src (string-append jb-build-boot-dir "/build-boot-image." pid ".ss"))
+              (so-tmp (string-append build-boot-so "." pid ".tmp"))
+              (cs (string-append jb-build-boot-dir "/build-boot-compile." pid ".ss")))
+         (bld-system (string-append "mkdir -p '" jb-build-boot-dir "'"))
+         (when (file-exists? build-boot-so) (delete-file build-boot-so))
+         ;; the transitive load closure, and build-boot.ss itself: a load added to
+         ;; its block changes the image without touching any loaded file
+         (let ((seen (make-hashtable string-hash string=?)) (order '()))
+           (define (walk path)
+             (when (and path (not (hashtable-ref seen path #f)))
+               (hashtable-set! seen path #t)
+               (set! order (cons path order))
+               (for-each (lambda (l) (walk (bld-load-path l))) (bld-file-lines path))))
+           (for-each (lambda (l) (walk (bld-load-path l))) lines)
+           ;; hashed, not walked: its other load is the image itself
+           (set! order (cons "host/chez/build-boot.ss" order))
+           ;; the Chez the image is compiled for: another install, or the same
+           ;; version rebuilt with a different kernel, has other boot files
+           (for-each (lambda (b)
+                       (let ((p (string-append bld-host-csv-dir "/" b)))
+                         (when (file-exists? p) (set! order (cons p order)))))
+                     '("petite.boot" "scheme.boot"))
+           (let* ((tmp (string-append build-boot-inputs "." pid ".tmp"))
+                  (out (open-output-file tmp 'replace)))
+             (for-each (lambda (p) (put-string out (string-append (gate-boot-hash-string p) " " p "\n")))
+                       (reverse order))
+             (close-port out)
+             (when (file-exists? build-boot-inputs) (delete-file build-boot-inputs))
+             ;; make -j runs release and debug builds at once, and on Windows a
+             ;; rename onto a name the other just wrote raises (MoveFile does not
+             ;; replace). Both hashed the same sources, so its file stands.
+             (guard (e (#t (when (file-exists? tmp) (delete-file tmp))))
+               (rename-file tmp build-boot-inputs))))
+         (let ((out (open-output-file src 'replace)))
+           (for-each (lambda (l) (bld-inline-line l out 0)) lines)
+           (close-port out))
+         ;; compiled like make-gateboot's gate.so, in a fresh Chez so `error` and
+         ;; the other primitives the runtime shadows bind to the kernel's
+         (let ((p (open-output-file cs 'replace)))
+           (put-string p
+             (string-append
+               "(import (chezscheme))\n"
+               "(optimize-level 2)\n"
+               "(generate-inspector-information #f)\n"
+               "(generate-procedure-source-information #f)\n"
+               "(debug-on-exception #f)\n"
+               "(fasl-compressed #t)\n"
+               "(compile-file " (ei-str-lit src) " " (ei-str-lit so-tmp) ")\n"
+               ;; as for the inputs above: the other build's image stands
+               "(guard (e (#t (delete-file " (ei-str-lit so-tmp) ")))"
+               " (rename-file " (ei-str-lit so-tmp) " " (ei-str-lit build-boot-so) "))\n"
+               "(delete-file " (ei-str-lit src) ")\n"
+               "(delete-file " (ei-str-lit cs) ")\n"))
+           (close-port p))
+         (string-append bld-chez " --script '" cs "'"))))
+
 (define jb-flat-so (string-append jb-build "/flat.so"))
 (define jb-boot (string-append jb-build "/jolt.boot"))
 ;; the vfasl form of jb-boot — what actually gets embedded (see the conversion
@@ -728,20 +849,102 @@
         ;; does — $fasl-to-vfasl lays the image out for a specific machine.
         "(vfasl-convert-file " (ei-str-lit jb-boot) " " (ei-str-lit jb-vboot) " '())\n"))
     (close-port p))
-  (bld-system (string-append bld-chez " --script '" cs "'"))
+  ;; The stdlib fasls compile in a second Chez beside this one: each process
+  ;; spends most of its time alone on one core (the stdlib batch loads the whole
+  ;; runtime preamble first), and neither reads the other's output. Both run to
+  ;; the end before either failure is reported; the stdlib log is shown after.
+  ;; A build-boot image compile (on a miss) is the third: waited for so it does
+  ;; not outlive the build, but only a cache, so its failure is a warning.
+  (let ((log (string-append jb-stdlib-dir "/compile-all.log"))
+        (boot-cmd (jb-prepare-build-boot!))
+        (boot-log (string-append jb-build-boot-dir "/build-boot.log")))
+    (bld-system (string-append
+      "( " (if boot-cmd (string-append boot-cmd " > '" boot-log "' 2>&1 & b=$!; ") "")
+      bld-chez " --script '" (jb-stdlib-compile-script) "' > '" log "' 2>&1 & s=$!; "
+      bld-chez " --script '" cs "'; f=$?; wait $s; g=$?; cat '" log "'; "
+      (if boot-cmd
+          (string-append "wait $b || echo \"build-jolt: warning: build-boot image not written, see "
+                         boot-log "\"; ")
+          "")
+      "[ $f -eq 0 ] && [ $g -eq 0 ] )")))
+  (jb-write-stdlib-blob!)
   ;; …and re-run just that conversion under gzip if the image it produced is over
   ;; Chez's LZ4 fasl ceiling (build.ss). jolt's own image is nowhere near it, but
   ;; nothing here bounds it, and the failure mode is a binary that dies in
   ;; Sbuild_heap rather than one that boots slowly.
   (bld-vfasl-regzip! jb-build jb-boot jb-vboot))
 
-;; --- 3. embed boots/stub as C arrays + cc-link ------------------------------
-;; xxd a file into header H and rename its symbol to NAME / NAME_len.
+;; --- 3. embed boots/stub + cc-link -------------------------------------------
+;; Each embedded file becomes a symbol NAME (its bytes) and NAME_len (an unsigned
+;; int). The bytes go in through `.incbin` in one generated assembly file rather
+;; than as `xxd -i` C arrays: those were ~190MB of hex text that cc spent ~11s
+;; parsing on every build, plus ~5s of xxd and sed. The assembler copies the file
+;; as-is. Header H only declares the array and defines the length, so main.c and
+;; the runtime's foreign-entry lookups see the same two symbols as before.
+;;
+;; The array is const: nothing writes it, and in writable data the boot
+;; prefetch's madvise made every page a private dirty copy (14MB a process on
+;; macOS); read-only, the pages stay clean and shared with every other jolt
+;; running.
+(define jb-incbins '())   ; (name . path), emitted into jb-embed-s at link time
+(define jb-embed-s (string-append jb-build "/jolt_embed.S"))
 (define (jb-c-array file h name)
-  (bld-system (string-append "xxd -i '" file "' > '" h "'"))
-  (bld-system (string-append
-    "sed -i.bak -E 's/unsigned char [A-Za-z0-9_]+\\[\\]/unsigned char " name "[]/; "
-    "s/unsigned int [A-Za-z0-9_]+_len/unsigned int " name "_len/' '" h "'")))
+  (let ((n (call-with-port (open-file-input-port file) port-length)))
+    (if (= n 0)
+        (jb-empty-c-array h name)
+        (let ((p (open-output-file h 'replace)))
+          (put-string p (string-append
+            "extern const unsigned char " name "[];\n"
+            "unsigned int " name "_len = " (number->string n) ";\n"))
+          (close-port p)
+          (set! jb-incbins (cons (cons name file) jb-incbins))))))
+
+;; The assembly for jb-incbins. It goes through the C preprocessor (.S), so the
+;; object format is the compiler's target, not this build host's: a cross build
+;; gets the target's section names and symbol prefix for free. The file's
+;; position is not part of its identity, so .incbin takes the path as given,
+;; relative to the cc's working directory (the repo root, like every other path
+;; in the link line); backslashes would be escapes inside the string.
+(define (jb-write-embed-s!)
+  (let ((p (open-output-file jb-embed-s 'replace)))
+    (put-string p (string-append
+      "/* generated by host/chez/build-jolt.ss */\n"
+      "#ifndef __USER_LABEL_PREFIX__\n"
+      "#define __USER_LABEL_PREFIX__\n"
+      "#endif\n"
+      "#define JOLT_CAT2(a, b) a##b\n"
+      "#define JOLT_CAT(a, b) JOLT_CAT2(a, b)\n"
+      "#define JOLT_SYM(n) JOLT_CAT(__USER_LABEL_PREFIX__, n)\n"
+      "#if defined(__APPLE__)\n"
+      "#define JOLT_RODATA .section __TEXT,__const\n"
+      "#define JOLT_OBJECT(s, n)\n"
+      "#elif defined(_WIN32)\n"
+      "#define JOLT_RODATA .section .rdata,\"dr\"\n"
+      "#define JOLT_OBJECT(s, n)\n"
+      "#else\n"
+      "#define JOLT_RODATA .section .rodata\n"
+      "#define JOLT_OBJECT(s, n) .type s, %object; .size s, n\n"
+      "#endif\n"
+      "JOLT_RODATA\n"))
+    (for-each
+      (lambda (e)
+        (let ((sym (string-append "JOLT_SYM(" (car e) ")"))
+              (n (call-with-port (open-file-input-port (cdr e)) port-length))
+              (path (list->string (map (lambda (c) (if (char=? c #\\) #\/ c))
+                                       (string->list (cdr e))))))
+          (put-string p (string-append
+            ".globl " sym "\n"
+            ".balign 16\n"
+            "JOLT_OBJECT(" sym ", " (number->string n) ")\n"
+            sym ":\n"
+            ".incbin " (ei-str-lit path) "\n"))))
+      (reverse jb-incbins))
+    ;; ELF linkers read a missing note as a request for an executable stack.
+    (put-string p (string-append
+      "#if !defined(__APPLE__) && !defined(_WIN32)\n"
+      ".section .note.GNU-stack,\"\",%progbits\n"
+      "#endif\n"))
+    (close-port p)))
 
 ;; The same header for a file that is not there: main.c's #include and the symbol
 ;; still have to exist, and a zero length is how jolt-materialize-bundles! tells
@@ -750,7 +953,7 @@
 (define (jb-empty-c-array h name)
   (let ((p (open-output-file h 'replace)))
     (put-string p (string-append
-      "unsigned char " name "[] = { 0x00 };\n"
+      "const unsigned char " name "[] = { 0x00 };\n"
       "unsigned int " name "_len = 0;\n"))
     (close-port p)))
 
@@ -784,6 +987,14 @@
           (jb-empty-c-array header sym))))
   '("lz4" "z"))
 (jb-c-array "host/chez/stub/launcher.c" (string-append jb-build "/launcherc_data.h") "jolt_launcher_c")
+;; The zlib registration header, for the C files `jolt build` generates or
+;; relinks from this binary with no checkout on disk (build.ss
+;; bld-write-zlib-header!).
+(jb-c-array "host/chez/stub/jolt_zlib.h" (string-append jb-build "/joltzlibh_data.h") "jolt_zlib_h")
+;; The library stub's code-region header (build.ss bld-write-code-region-header!).
+(jb-c-array "host/chez/stub/jolt_code_region.h" (string-append jb-build "/joltcoderegionh_data.h") "jolt_code_region_h")
+;; The library stub's host-fault header (build.ss bld-write-host-faults-header!).
+(jb-c-array "host/chez/stub/jolt_host_faults.h" (string-append jb-build "/jolthostfaultsh_data.h") "jolt_host_faults_h")
 ;; The embedded stdlib fasl blob (one concatenated .so per install-owned ns).
 ;; jb-emit-stdlib-fasls! wrote it during flat.ss emission; it is absent only when
 ;; that step never ran, which never happens in a real build. A 1-byte placeholder
@@ -795,11 +1006,74 @@
 ;; (jb-emit-source-embeds). Always written by that step, so no absent-file arm.
 (jb-c-array jb-source-blob-path (string-append jb-build "/source_blob_data.h") "jolt_source_blob")
 
+;; --- the native-region JIT -----------------------------------------------------
+;; MIR (vendor/mir) and jolt's shim over it (host/chez/stub/jolt_mir.c), linked
+;; into jolt so a native region runs as native code in the REPL and under jolt
+;; run (stdlib/jolt/native, host/chez/java/natives-array.ss). Nothing calls into
+;; it until a region's call site loads. Each object is rebuilt only when its
+;; source, or any C file or header MIR's sources include (jb-mir-deps-mtime), is
+;; newer: mir.c and the rest #include the per-machine .c files and mir.h, whose
+;; structs the shim reads, so a submodule bump touching only those must not link
+;; a stale object. A machine MIR has no code generator for, or JOLT_NO_MIR=1,
+;; leaves it out: regions then raise there unless a jolt build linked them.
+(define jb-mir-sources
+  '("vendor/mir/mir.c" "vendor/mir/mir-gen.c" "vendor/mir/c2mir/c2mir.c" "host/chez/stub/jolt_mir.c"))
+(define (jb-mir-machine?)
+  (let ((m (bld-eff-machine)))
+    (or (bld-contains? m "a6") (bld-contains? m "arm64") (bld-contains? m "rv64")
+        (bld-contains? m "ppc64le"))))
+(define (jb-mir-deps-mtime)
+  ;; vendor/mir/*.[ch], c2mir/*.[ch] and c2mir/<machine>/*.[ch]: what the three
+  ;; library sources #include (not MIR's tests, which are most of the tree)
+  (define (c-or-h? f)
+    (let ((n (string-length f)))
+      (and (> n 2) (char=? (string-ref f (- n 2)) #\.)
+           (memv (string-ref f (- n 1)) '(#\c #\h)))))
+  (define (newest dir)
+    (fold-left (lambda (m f)
+                 (let ((full (string-append dir "/" f)))
+                   (cond ((file-directory? full) m)
+                         ((c-or-h? f) (max m (sa-file-mtime-ms full)))
+                         (else m))))
+               0 (directory-list dir)))
+  (apply max (newest "vendor/mir") (newest "vendor/mir/c2mir")
+         (map (lambda (d) (newest (string-append "vendor/mir/c2mir/" d)))
+              (filter (lambda (d) (file-directory? (string-append "vendor/mir/c2mir/" d)))
+                      (directory-list "vendor/mir/c2mir")))))
+(define jb-mir-objects
+  (cond
+    ((bld-env-override "JOLT_NO_MIR")
+     (display "build-jolt: JOLT_NO_MIR set, linking no native-region JIT\n") '())
+    ((not (jb-mir-machine?))
+     (display (string-append "build-jolt: MIR has no code generator for " (bld-eff-machine)
+                             ", linking no native-region JIT\n"))
+     '())
+    ((not (file-exists? "vendor/mir/c2mir/c2mir.c"))
+     (error 'build-jolt "vendor/mir is empty: run git submodule update --init vendor/mir (or set JOLT_NO_MIR=1)"))
+    (else
+     (let ((dir (string-append jb-build "/mir")) (deps (jb-mir-deps-mtime)))
+       (bld-system (string-append "mkdir -p '" dir "'"))
+       (map (lambda (src)
+              (let* ((file (path-last src))
+                     (base (substring file 0 (- (string-length file) 2)))
+                     (o (string-append dir "/" base ".o")))
+                (unless (and (file-exists? o)
+                             (<= (max deps (sa-file-mtime-ms src)) (sa-file-mtime-ms o)))
+                  (display (string-append "build-jolt: compiling " src "\n"))
+                  (bld-system (string-append
+                               (bld-cc) " " (bld-arch-flag)
+                               " -O2 -DNDEBUG -std=gnu11 -fsigned-char -w -Wno-psabi -Ivendor/mir -c '"
+                               src "' -o '" o "'")))
+                o))
+            jb-mir-sources)))))
+
+(jb-write-embed-s!)
 (define jb-main-c (string-append jb-build "/main.c"))
 (let ((mc (open-output-file jb-main-c 'replace)))
   (put-string mc
     (string-append
       "#include \"scheme.h\"\n"
+      "#include \"jolt_zlib.h\"\n"
       "#include \"boot_data.h\"\n"
       "#include \"petite_data.h\"\n"
       "#include \"scheme_data.h\"\n"
@@ -809,6 +1083,9 @@
       "#include \"lz4_data.h\"\n"
       "#include \"z_data.h\"\n"
       "#include \"launcherc_data.h\"\n"
+      "#include \"joltzlibh_data.h\"\n"
+      "#include \"joltcoderegionh_data.h\"\n"
+      "#include \"jolthostfaultsh_data.h\"\n"
       "#include \"stdlib_fasls_data.h\"\n"
       "#include \"source_blob_data.h\"\n"
       (bld-boot-prefetch-defn)
@@ -817,8 +1094,8 @@
       ;; init and the runtime image top levels instead of stalling behind them.
       (bld-boot-prefetch-call)
       "  Sscheme_init(0);\n"
-      "  Sregister_boot_file_bytes(\"jolt\", jolt_boot, jolt_boot_len);\n"
-      "  Sbuild_heap(0, 0);\n"
+      "  Sregister_boot_file_bytes(\"jolt\", (void *)jolt_boot, jolt_boot_len);\n"
+      "  Sbuild_heap(0, jolt_register_zlib);\n"
       "  int status = Sscheme_start(argc, (const char **)argv);\n"
       "  Sscheme_deinit();\n  return status;\n}\n"))
   (close-port mc))
@@ -829,6 +1106,8 @@
 (bld-system (string-append
   ;; the embedded jolt_* arrays must be foreign-entry-visible at runtime:
   ;; -rdynamic on ELF; on Windows an exe needs an export table (GetProcAddress).
-  (bld-cc) " " (bld-arch-flag) " -O2 " (if (bld-tgt-nt?) "-Wl,--export-all-symbols " "-rdynamic ") "-I'" (bld-csv-dir) "' -I'" jb-build "' '" jb-main-c "' '"
-  (bld-csv-dir) "/libkernel.a' -o '" jb-out "' " (bld-link-libs)))
+  (bld-cc) " " (bld-arch-flag) " -O2 " (if (bld-tgt-nt?) "-Wl,--export-all-symbols " "-rdynamic ") "-I'" (bld-csv-dir) "' -I'" jb-build "' -I'host/chez/stub' '" jb-main-c "' '" jb-embed-s "' '"
+  (bld-csv-dir) "/libkernel.a' "
+  (apply string-append (map (lambda (o) (string-append "'" o "' ")) jb-mir-objects))
+  "-o '" jb-out "' " (bld-link-libs)))
 (display (string-append "build-jolt: wrote " jb-out "\n"))

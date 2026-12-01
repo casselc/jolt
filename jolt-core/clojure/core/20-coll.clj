@@ -1,3 +1,8 @@
+;;   Portions of this file are from Clojure's src/clj/clojure/core.clj,
+;;   Copyright (c) Rich Hickey. All rights reserved.
+;;   The use and distribution terms for that software are covered by the
+;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
+
 ;; clojure.core — collection tier. Pure, eager fns expressed as compositions of
 ;; already-frozen core primitives (reduce/assoc/get/conj/filter/vec/count/>=).
 ;; No host internals, no laziness, no macros — so they compile cleanly and stay
@@ -45,15 +50,29 @@
 ;; println/prn append the newline. Defined this early because printf and the
 ;; print-str family below call them. (print-method as a real multimethod is a
 ;; separate project.)
-(defn pr-str [& xs]
-  (loop [out "" s (seq xs) first? true]
-    (if s
-      (recur (str out (if first? "" " ") (__pr-str1 (first s))) (next s) false)
-      out)))
+;; One value, the common call, renders straight through: the variadic loop's
+;; seq walk and string copies cost about as much as rendering a small value.
+(defn pr-str
+  ([] "")
+  ([x] (__pr-str1 x))
+  ([x & more]
+   (loop [out (__pr-str1 x) s (seq more)]
+     (if s
+       (recur (str out " " (__pr-str1 (first s))) (next s))
+       out))))
 
-(defn pr [& xs] (__write (apply pr-str xs)) nil)
+;; Each argument is its own write, and the space between two is an
+;; (.append *out* \space) — the calls the reference's pr makes, which a Writer
+;; bound to *out* sees one by one. The newline is an append too.
+(defn pr [& xs]
+  (loop [s (seq xs)]
+    (when s
+      (__pr-out (first s))
+      (let [n (next s)]
+        (when n (__append \space) (recur n)))))
+  nil)
 
-(defn prn [& xs] (apply pr xs) (__write "\n") (when *flush-on-newline* (flush)) nil)
+(defn prn [& xs] (apply pr xs) (__append "\n") (when *flush-on-newline* (flush)) nil)
 
 ;; print renders each arg non-readably (strings/chars unquoted) like str — except
 ;; nil, which prints as "nil" (str yields ""). Only the top-level arg needs the
@@ -61,19 +80,22 @@
 ;; printer.
 ;; print renders non-readably (__print1): a nested string is raw, unlike str/pr
 ;; which quote it. (print ["x"]) => [x], (str ["x"]) => ["x"].
+;; Written piece by piece like pr; a character is appended, as the reference's
+;; print-method for Character does when not printing readably (*print-dup*
+;; makes it readable, so __print-out takes it then).
 (defn print [& xs]
-  (__write (loop [out "" s (seq xs) first? true]
-             (if s
-               (let [x (first s)
-                     r (__print1 x)]
-                 (recur (str out (if first? "" " ") r) (next s) false))
-               out)))
+  (loop [s (seq xs)]
+    (when s
+      (let [x (first s)]
+        (if (and (char? x) (not *print-dup*)) (__append x) (__print-out x)))
+      (let [n (next s)]
+        (when n (__append \space) (recur n)))))
   nil)
 
 ;; *flush-on-newline* is true by default, as on the JVM: a line-terminated write
 ;; reaches the writer under *out* rather than sitting in its buffer. That is what
 ;; makes (println …) through an OutputStreamWriter arrive at the stream beneath it.
-(defn println [& xs] (apply print xs) (__write "\n") (when *flush-on-newline* (flush)) nil)
+(defn println [& xs] (apply print xs) (__append "\n") (when *flush-on-newline* (flush)) nil)
 
 ;; Transient accumulation (canonical JVM form): assoc! into a native-backed
 ;; scratch table per element, then persistent! bulk-builds the HAMT once —
@@ -93,7 +115,9 @@
 ;; place (no second map rebuild). A bucket's FIRST element is stored as a cheap
 ;; persistent [x]; only the second element promotes it to a transient — so an
 ;; all-singletons grouping pays no transient alloc, while any bucket that
-;; actually grows rides the O(1) push.
+;; actually grows rides the O(1) push. A key not equal to itself (##NaN) misses
+;; on every lookup, so each occurrence gets its own [x] entry, as on the JVM;
+;; the freeze pass misses on it too (nil), and its bucket is already persistent.
 (defn group-by [f coll]
   (let [tm (transient {})
         ks (reduce (fn [ks x]
@@ -107,7 +131,7 @@
                    (transient []) coll)]
     (reduce (fn [_ k]
               (let [b (get tm k)]
-                (if (vector? b) nil (assoc! tm k (persistent! b)))))
+                (if (or (nil? b) (vector? b)) nil (assoc! tm k (persistent! b)))))
             nil (persistent! ks))
     (persistent! tm)))
 
@@ -151,8 +175,62 @@
 (defn juxt [& fs]
   (fn [& args] (mapv (fn [f] (apply f args)) fs)))
 
-(defn every-pred [& preds]
-  (fn [& xs] (every? (fn [p] (every? p xs)) preds)))
+;; The reference's every-pred and some-fn test predicates in a fixed order: for
+;; the leading arities each predicate over every argument, (p1 x) (p1 y) (p2 x)
+;; (p2 y); for the rest args each argument over every predicate. every-pa? and
+;; some-pa are those and/or chains over a predicate list and an argument list,
+;; in that order and short-circuiting where they do. some-pa answers as the or
+;; does: the first truthy value, or else the last falsy one (false stays false).
+(defn- every-pa? [ps args]
+  (every? (fn [p] (every? p args)) ps))
+(defn- some-pa [ps args]
+  (loop [ps (seq ps) r nil]
+    (if ps
+      (let [p (first ps)
+            v (loop [as (seq args) r r]
+                (if as
+                  (let [v (p (first as))] (if v v (recur (next as) v)))
+                  r))]
+        (if v v (recur (next ps) v)))
+      r)))
+
+;; The reference's every-pred, arity for arity: at least one predicate, each
+;; returned fn named ep1/ep2/ep3/epn (its class, clojure.core$every_pred$ep1__N),
+;; and the predicates tested in the same order.
+(defn every-pred
+  ([p]
+     (fn ep1
+       ([] true)
+       ([x] (boolean (p x)))
+       ([x y] (every-pa? [p] [x y]))
+       ([x y z] (every-pa? [p] [x y z]))
+       ([x y z & args] (boolean (and (ep1 x y z)
+                                     (every? p args))))))
+  ([p1 p2]
+     (fn ep2
+       ([] true)
+       ([x] (every-pa? [p1 p2] [x]))
+       ([x y] (every-pa? [p1 p2] [x y]))
+       ([x y z] (every-pa? [p1 p2] [x y z]))
+       ([x y z & args] (boolean (and (ep2 x y z)
+                                     (every? #(every-pa? [p1 p2] [%]) args))))))
+  ([p1 p2 p3]
+     (fn ep3
+       ([] true)
+       ([x] (every-pa? [p1 p2 p3] [x]))
+       ([x y] (every-pa? [p1 p2 p3] [x y]))
+       ([x y z] (every-pa? [p1 p2 p3] [x y z]))
+       ([x y z & args] (boolean (and (ep3 x y z)
+                                     (every? #(every-pa? [p1 p2 p3] [%]) args))))))
+  ([p1 p2 p3 & ps]
+     (let [ps (cons p1 (cons p2 (cons p3 ps)))]
+       (fn epn
+         ([] true)
+         ([x] (every? #(% x) ps))
+         ([x y] (every-pa? ps [x y]))
+         ([x y z] (every-pa? ps [x y z]))
+         ([x y z & args] (boolean (and (epn x y z)
+                                       (every? #(every? % args) ps))))))))
 
 ;; Expressed over reduce+reduced (like every?) so a chunked source drives reduce's
 ;; index loop. Returns the first truthy (pred x), or nil; reduced short-circuits on
@@ -160,43 +238,43 @@
 (defn some [pred coll]
   (reduce (fn [_ x] (let [v (pred x)] (if v (reduced v) nil))) nil coll))
 
-;; Reference arities: at least one predicate ((some-fn) is an arity error), and
-;; the returned fn chains with or — a no-match result is the last predicate's
-;; own falsy value (false stays false, not nil).
+;; The reference's some-fn, arity for arity: each returned fn named
+;; sp1/sp2/sp3/spn (its class, clojure.core$some_fn$sp1__N), the predicates tested
+;; in the same order, and a no-match result the last predicate's own falsy value.
 (defn some-fn
   ([p]
-   (fn sp1
-     ([] nil)
-     ([x] (p x))
-     ([x y] (or (p x) (p y)))
-     ([x y z] (or (p x) (p y) (p z)))
-     ([x y z & args] (or (sp1 x y z)
-                         (some p args)))))
-  ([p1 p2]
-   (fn sp2
-     ([] nil)
-     ([x] (or (p1 x) (p2 x)))
-     ([x y] (or (p1 x) (p1 y) (p2 x) (p2 y)))
-     ([x y z] (or (p1 x) (p1 y) (p1 z) (p2 x) (p2 y) (p2 z)))
-     ([x y z & args] (or (sp2 x y z)
-                         (some (fn [q] (or (p1 q) (p2 q))) args)))))
-  ([p1 p2 p3]
-   (fn sp3
-     ([] nil)
-     ([x] (or (p1 x) (p2 x) (p3 x)))
-     ([x y] (or (p1 x) (p2 x) (p3 x) (p1 y) (p2 y) (p3 y)))
-     ([x y z] (or (p1 x) (p2 x) (p3 x) (p1 y) (p2 y) (p3 y) (p1 z) (p2 z) (p3 z)))
-     ([x y z & args] (or (sp3 x y z)
-                         (some (fn [q] (or (p1 q) (p2 q) (p3 q))) args)))))
-  ([p1 p2 p3 & ps]
-   (let [ps (cons p1 (cons p2 (cons p3 ps)))]
-     (fn spn
+     (fn sp1
        ([] nil)
-       ([x] (some (fn [p] (p x)) ps))
-       ([x y] (or (spn x) (spn y)))
-       ([x y z] (or (spn x) (spn y) (spn z)))
-       ([x y z & args] (or (spn x y z)
-                           (some (fn [p] (some p args)) ps)))))))
+       ([x] (p x))
+       ([x y] (some-pa [p] [x y]))
+       ([x y z] (some-pa [p] [x y z]))
+       ([x y z & args] (or (sp1 x y z)
+                           (some p args)))))
+  ([p1 p2]
+     (fn sp2
+       ([] nil)
+       ([x] (some-pa [p1 p2] [x]))
+       ([x y] (some-pa [p1 p2] [x y]))
+       ([x y z] (some-pa [p1 p2] [x y z]))
+       ([x y z & args] (or (sp2 x y z)
+                           (some #(some-pa [p1 p2] [%]) args)))))
+  ([p1 p2 p3]
+     (fn sp3
+       ([] nil)
+       ([x] (some-pa [p1 p2 p3] [x]))
+       ([x y] (some-pa [p1 p2 p3] [x y]))
+       ([x y z] (some-pa [p1 p2 p3] [x y z]))
+       ([x y z & args] (or (sp3 x y z)
+                           (some #(some-pa [p1 p2 p3] [%]) args)))))
+  ([p1 p2 p3 & ps]
+     (let [ps (cons p1 (cons p2 (cons p3 ps)))]
+       (fn spn
+         ([] nil)
+         ([x] (some #(% x) ps))
+         ([x y] (some #(some-pa [%] [x y]) ps))
+         ([x y z] (some #(some-pa [%] [x y z]) ps))
+         ([x y z & args] (or (spn x y z)
+                             (some #(some % args) ps)))))))
 
 (defn not-any? [pred coll] (not (some pred coll)))
 
@@ -233,6 +311,8 @@
 ;; (rest list), (seq coll), (map …) are seqs but not lists. Not extended like
 ;; map?/set?/seq?, so it migrates cleanly.
 (defn list? [x] (if (jolt.host/list? x) true false))
+;; int? (22-coll), counted? (below) and interpose (40-lazy) are defined later.
+(declare int? counted? interpose)
 (defn nat-int? [x] (and (int? x) (>= x 0)))
 (defn neg-int? [x] (and (int? x) (neg? x)))
 (defn pos-int? [x] (and (int? x) (pos? x)))
@@ -263,19 +343,16 @@
 
 ;; A vector input maps to a vector (eager); any other coll to a lazy seq — JVM
 ;; replace is type-preserving, not vector-always.
-(defn replace [smap coll]
-  (if (vector? coll)
-    (mapv (fn [x] (get smap x x)) coll)
-    (map (fn [x] (get smap x x)) coll)))
-
-(defn nthnext [coll n]
-  (loop [n n xs (seq coll)]
-    (if (and xs (pos? n))
-      (recur (dec n) (next xs))
-      xs)))
+(defn replace
+  ;; the transducer arity, as the reference's: map over the lookup
+  ([smap] (map (fn [x] (get smap x x))))
+  ([smap coll]
+   (if (vector? coll)
+     (mapv (fn [x] (get smap x x)) coll)
+     (map (fn [x] (get smap x x)) coll))))
 
 (defn bounded-count [n coll]
-  (if (counted? coll)
+  (if (jolt.host/counted? coll)
     (count coll)
     (loop [i 0 s (seq coll)]
       (if (and s (< i n)) (recur (inc i) (next s)) i))))
@@ -287,21 +364,10 @@
   ([f] (completing f identity))
   ([f cf] (fn ([] (f)) ([x] (cf x)) ([x y] (f x y)))))
 
-;; Matches Clojure exactly: n<=0 returns coll unchanged; for n>0 the walk yields
-;; (seq xs), and an exhausted/nil walk falls back to () via (or ... ()) — so
-;; (nthrest nil 100) is () (not nil), while (nthrest nil 0) is nil.
-(defn nthrest [coll n]
-  (if (pos? n)
-    (or (loop [n n xs coll]
-          (let [s (and (pos? n) (seq xs))]
-            (if s (recur (dec n) (rest s)) (seq xs))))
-        (list))
-    coll))
-
 (defn abs [x] (if (neg? x) (- 0 x) x))
 
 (defn NaN? [x]
-  (if (number? x) (not (= x x)) (throw (ClassCastException. "NaN? requires a number"))))
+  (if (number? x) (not (== x x)) (throw (ClassCastException. "NaN? requires a number"))))
 
 ;; No distinct host object / undefined types on Jolt.
 (defn object? [x] false)
@@ -508,7 +574,6 @@
 (defn tagged-literal? [x]     (= (get x :jolt/type) :jolt/tagged-literal))
 (defn record? [x]             (some? (get x :jolt/deftype)))
 (defn uuid? [x]               (= (get x :jolt/type) :jolt/uuid))
-(defn inst? [x]               (= (get x :jolt/type) :jolt/inst))
 (defn char? [x]               (= (get x :jolt/type) :jolt/char))
 
 ;; their realization slot; promises/atoms always-realized), error otherwise.

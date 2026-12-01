@@ -1,362 +1,202 @@
+;;   Portions of this file are from ClojureScript's src/main/cljs/cljs/core.cljs,
+;;   Copyright (c) Rich Hickey. All rights reserved.
+;;   The use and distribution terms for that software are covered by the
+;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
+
 ;; clojure.core — sorted collections tier.
 ;;
 ;; A sorted-map / sorted-set is a tagged host table
 ;;   {:jolt/type :jolt/sorted-map|:jolt/sorted-set
-;;    :tree      RB-NODE | nil   ; a red-black tree, comparator-ordered
+;;    :tree      NODE | nil      ; a persistent B+tree, comparator-ordered
 ;;    :cnt       N               ; element count (O(1))
 ;;    :cmp       FN-or-nil       ; 3-way comparator; nil = natural order (compare)
 ;;    :ops       {op-kw fn}}     ; this tier's implementations, attached to the value
 ;;
-;; The tree is a left-leaning-free red-black tree — Rich Hickey's algorithm,
-;; ported from the ClojureScript PersistentTreeMap (cljs.core: tree-map-add /
-;; balance-left / balance-right / tree-map-append / balance-*-del). assoc / get /
-;; dissoc / contains are O(log n). cljs uses BlackNode/RedNode
-;; deftypes, but this tier loads before 30-macros (no deftype), so a node is a
-;; plain vector [color k v left right] (color :red/:black; left/right node|nil)
-;; and the methods become functions — the algorithm is identical.
+;; The tree is a persistent B+tree kept by the host (host-table.ss, "the
+;; B+tree"), where a node is a Scheme vector of up to 16 entries (a leaf) or 32
+;; children. assoc / get / dissoc / contains are O(log n).
 ;;
 ;; A sorted-SET stores its elements as keys with a nil value; its ops project the
 ;; key. ALL the semantics live here in Clojure; the host keeps only its
-;; dispatch branches (conj/assoc/get/seq/count/…), each a one-line call through
+;; dispatch branches (conj/assoc/seq/count/…), each a one-line call through
 ;; the value's own :ops table, so the ops travel WITH the value (correct across
-;; contexts, forks, and AOT images). The wrapper is minted/read through the host
-;; value primitives jolt.host/tagged-table + ref-put! + ref-get.
-
-;; Raw field read on the wrapper (host primitive). Plain `get` on a sorted coll
-;; IS the comparator lookup — it dispatches back into these ops, so reading
-;; :tree/:cmp/:ops with it would recurse forever.
-(defn- sfield [sc k] (jolt.host/ref-get sc k))
+;; contexts, forks, and AOT images). The two hot lookups, get and contains?,
+;; read the tree directly (host-table.ss), answering what :get / :contains do. The wrapper is the host's sorted record
+;; (host-table.ss), minted by jolt.host/make-sorted and read field by field
+;; through jolt.host/sorted-tree, -cnt, -cmp, -cmp-fn and -ops. Plain `get` on a
+;; sorted coll IS the comparator lookup — it dispatches back into these ops, so
+;; reading a field with it would recurse forever.
 
 ;; Clojure's fn->comparator: a comparator fn may return a number (3-way) or a
-;; boolean less-than predicate. The value may also be a reify/deftype Comparator,
-;; which is not IFn — __comparator-fn is the shared seam that turns either into a
-;; 2-arg compare fn.
-(defn- fn->cmp [f]
-  (let [f (__comparator-fn f)]
-    (fn [a b]
-      (let [r (f a b)]
-        (if (number? r)
-          r
-          (if r -1 (if (f b a) 1 0)))))))
+;; boolean less-than predicate, and may be a reify/deftype Comparator, which is
+;; not IFn. jolt.host/comparator->cmp is that reading as a host procedure, the
+;; same one a java.util.TreeMap holds, so the tree calls it directly.
+(defn- fn->cmp [f] (jolt.host/comparator->cmp f))
 
-(defn- the-cmp [sc] (or (sfield sc :cmp) compare))
+(defn- the-cmp [sc] (or (jolt.host/sorted-cmp sc) compare))
 
-;; --- red-black tree nodes: [color key val left right] -----------------------
-(defn- nd-key [n] (nth n 1))
-(defn- nd-val [n] (nth n 2))
-(defn- nd-left [n] (nth n 3))
-(defn- nd-right [n] (nth n 4))
-(defn- red? [n] (and n (identical? :red (nth n 0))))
-(defn- black? [n] (and n (identical? :black (nth n 0))))
-(defn- mk-red [k v l r] [:red k v l r])
-(defn- mk-black [k v l r] [:black k v l r])
-;; BlackNode.blacken = self; RedNode.blacken = a black copy.
-(defn- blacken [n] (if (red? n) [:black (nd-key n) (nd-val n) (nd-left n) (nd-right n)] n))
-;; BlackNode.redden = a red copy; RedNode.redden = invariant violation (never hit
-;; on the paths that call it: redden is only applied to a known-black node).
-(defn- redden [n] [:red (nd-key n) (nd-val n) (nd-left n) (nd-right n)])
-;; replace a node's key/val/children KEEPING its color.
-(defn- replace-node [n k v l r] (if (red? n) (mk-red k v l r) (mk-black k v l r)))
-
-;; --- insert balancing (the RedNode/BlackNode .balance-left/.balance-right) ---
-(defn- ins-balance-left [ins parent]
-  (if (red? ins)
-    (let [l (nd-left ins) r (nd-right ins)]
-      (cond
-        (red? l) (mk-red (nd-key ins) (nd-val ins)
-                         (blacken l)
-                         (mk-black (nd-key parent) (nd-val parent) r (nd-right parent)))
-        (red? r) (mk-red (nd-key r) (nd-val r)
-                         (mk-black (nd-key ins) (nd-val ins) l (nd-left r))
-                         (mk-black (nd-key parent) (nd-val parent) (nd-right r) (nd-right parent)))
-        :else (mk-black (nd-key parent) (nd-val parent) ins (nd-right parent))))
-    (mk-black (nd-key parent) (nd-val parent) ins (nd-right parent))))
-
-(defn- ins-balance-right [ins parent]
-  (if (red? ins)
-    (let [l (nd-left ins) r (nd-right ins)]
-      (cond
-        (red? r) (mk-red (nd-key ins) (nd-val ins)
-                         (mk-black (nd-key parent) (nd-val parent) (nd-left parent) l)
-                         (blacken r))
-        (red? l) (mk-red (nd-key l) (nd-val l)
-                         (mk-black (nd-key parent) (nd-val parent) (nd-left parent) (nd-left l))
-                         (mk-black (nd-key ins) (nd-val ins) (nd-right l) r))
-        :else (mk-black (nd-key parent) (nd-val parent) (nd-left parent) ins)))
-    (mk-black (nd-key parent) (nd-val parent) (nd-left parent) ins)))
-
-;; node .add-left / .add-right (parent gains a new left/right subtree `ins`)
-(defn- add-left [parent ins]
-  (if (red? parent)
-    (mk-red (nd-key parent) (nd-val parent) ins (nd-right parent))
-    (ins-balance-left ins parent)))
-(defn- add-right [parent ins]
-  (if (red? parent)
-    (mk-red (nd-key parent) (nd-val parent) (nd-left parent) ins)
-    (ins-balance-right ins parent)))
-
-;; insert k/v into tree in ONE walk: the new tree, or nil when k is already
-;; present, with that node left in the `found` volatile (PersistentTreeMap.add
-;; answers null and fills its found box the same way). The callers used to look
-;; the key up first and then insert, which walked the tree twice for every fresh
-;; key -- twice the comparator calls of the reference, measured exactly (24602
-;; against 12301 for 1024 ascending keys); the corpus pins the count now.
-(defn- tree-ins [cmp tree k v found]
-  (if (nil? tree)
-    (mk-red k v nil nil)
-    (let [c (cmp k (nd-key tree))]
-      (cond
-        (zero? c) (do (vreset! found tree) nil)
-        (neg? c) (let [ins (tree-ins cmp (nd-left tree) k v found)]
-                   (if (nil? ins) nil (add-left tree ins)))
-        :else (let [ins (tree-ins cmp (nd-right tree) k v found)]
-                (if (nil? ins) nil (add-right tree ins)))))))
-
-;; replace the value at an existing key, keeping the tree structure (and the
-;; first-inserted key, like Clojure's PersistentTreeMap).
-(defn- tree-replace [cmp tree k v]
-  (let [c (cmp k (nd-key tree))]
-    (cond
-      (zero? c) (replace-node tree (nd-key tree) v (nd-left tree) (nd-right tree))
-      (neg? c)  (replace-node tree (nd-key tree) (nd-val tree) (tree-replace cmp (nd-left tree) k v) (nd-right tree))
-      :else     (replace-node tree (nd-key tree) (nd-val tree) (nd-left tree) (tree-replace cmp (nd-right tree) k v)))))
-
-(defn- tree-lookup [tree cmp k]
-  (loop [t tree]
-    (if (nil? t)
-      nil
-      (let [c (cmp k (nd-key t))]
-        (cond (zero? c) t
-              (neg? c) (recur (nd-left t))
-              :else (recur (nd-right t)))))))
-
-;; --- delete balancing (cljs standalone balance-left / balance-right / *-del) -
-(defn- balance-left [k v ins right]
-  (if (red? ins)
-    (let [il (nd-left ins) ir (nd-right ins)]
-      (cond
-        (red? il) (mk-red (nd-key ins) (nd-val ins) (blacken il) (mk-black k v ir right))
-        (red? ir) (mk-red (nd-key ir) (nd-val ir)
-                          (mk-black (nd-key ins) (nd-val ins) il (nd-left ir))
-                          (mk-black k v (nd-right ir) right))
-        :else (mk-black k v ins right)))
-    (mk-black k v ins right)))
-
-(defn- balance-right [k v left ins]
-  (if (red? ins)
-    (let [il (nd-left ins) ir (nd-right ins)]
-      (cond
-        (red? ir) (mk-red (nd-key ins) (nd-val ins) (mk-black k v left il) (blacken ir))
-        (red? il) (mk-red (nd-key il) (nd-val il)
-                          (mk-black k v left (nd-left il))
-                          (mk-black (nd-key ins) (nd-val ins) (nd-right il) ir))
-        :else (mk-black k v left ins)))
-    (mk-black k v left ins)))
-
-(defn- balance-left-del [k v del right]
-  (cond
-    (red? del) (mk-red k v (blacken del) right)
-    (black? right) (balance-right k v del (redden right))
-    (and (red? right) (black? (nd-left right)))
-      (mk-red (nd-key (nd-left right)) (nd-val (nd-left right))
-              (mk-black k v del (nd-left (nd-left right)))
-              (balance-right (nd-key right) (nd-val right) (nd-right (nd-left right)) (redden (nd-right right))))
-    :else (throw (ex-info "red-black tree invariant violation" {}))))
-
-(defn- balance-right-del [k v left del]
-  (cond
-    (red? del) (mk-red k v left (blacken del))
-    (black? left) (balance-left k v (redden left) del)
-    (and (red? left) (black? (nd-right left)))
-      (mk-red (nd-key (nd-right left)) (nd-val (nd-right left))
-              (balance-left (nd-key left) (nd-val left) (redden (nd-left left)) (nd-left (nd-right left)))
-              (mk-black k v (nd-right (nd-right left)) del))
-    :else (throw (ex-info "red-black tree invariant violation" {}))))
-
-;; merge two subtrees (the children of a removed node)
-(defn- tree-append [left right]
-  (cond
-    (nil? left) right
-    (nil? right) left
-    (red? left)
-      (if (red? right)
-        (let [app (tree-append (nd-right left) (nd-left right))]
-          (if (red? app)
-            (mk-red (nd-key app) (nd-val app)
-                    (mk-red (nd-key left) (nd-val left) (nd-left left) (nd-left app))
-                    (mk-red (nd-key right) (nd-val right) (nd-right app) (nd-right right)))
-            (mk-red (nd-key left) (nd-val left) (nd-left left)
-                    (mk-red (nd-key right) (nd-val right) app (nd-right right)))))
-        (mk-red (nd-key left) (nd-val left) (nd-left left) (tree-append (nd-right left) right)))
-    (red? right)
-      (mk-red (nd-key right) (nd-val right) (tree-append left (nd-left right)) (nd-right right))
-    :else
-      (let [app (tree-append (nd-right left) (nd-left right))]
-        (if (red? app)
-          (mk-red (nd-key app) (nd-val app)
-                  (mk-black (nd-key left) (nd-val left) (nd-left left) (nd-left app))
-                  (mk-black (nd-key right) (nd-val right) (nd-right app) (nd-right right)))
-          (balance-left-del (nd-key left) (nd-val left) (nd-left left)
-                            (mk-black (nd-key right) (nd-val right) app (nd-right right)))))))
-
-;; remove k from tree, assuming k IS present (the caller checks).
-(defn- tree-del [cmp tree k]
-  (let [c (cmp k (nd-key tree))]
-    (cond
-      (zero? c) (tree-append (nd-left tree) (nd-right tree))
-      (neg? c) (let [del (tree-del cmp (nd-left tree) k)]
-                 (if (black? (nd-left tree))
-                   (balance-left-del (nd-key tree) (nd-val tree) del (nd-right tree))
-                   (mk-red (nd-key tree) (nd-val tree) del (nd-right tree))))
-      :else (let [del (tree-del cmp (nd-right tree) k)]
-              (if (black? (nd-right tree))
-                (balance-right-del (nd-key tree) (nd-val tree) (nd-left tree) del)
-                (mk-red (nd-key tree) (nd-val tree) (nd-left tree) del))))))
-
-;; in-order walk: conj (proj node) for each node, ascending.
-(defn- tree-collect [t proj acc]
-  (if (nil? t)
-    acc
-    (tree-collect (nd-right t) proj
-                  (conj (tree-collect (nd-left t) proj acc) (proj t)))))
-
-;; NOTE the seq below stays EAGER on purpose. A lazy in-order walk (the reference's
-;; stack-based PersistentTreeMap$Seq) makes first/take O(log n) but costs 1.5x on a
-;; FULL walk here, because jolt's per-cell overhead is higher than the JVM's and the
-;; explicit stack allocates per node — measured 108ms -> 164ms over 200k even with
-;; the walk chunked 32 at a time (larger chunks were worse still: 175ms at 128,
-;; 179ms at 512). Routing `first` to the spine walk above gets the headline case
-;; without that trade. Making take/subseq lazy too needs the per-cell cost down
-;; first — bead jolt-r8tz.7.
+;; --- the tree ----------------------------------------------------------------
+;; The tree is the host's (host-table.ss, "the B+tree"): its nodes and the
+;; insert/replace/delete walks over them. What stays here is what each op does
+;; with the result. The
+;; comparator handed to them is the collection's own :cmp, nil for natural
+;; order (Util.compare, as PersistentTreeMap's default comparator is).
+(defn- tree-cmp [sc] (jolt.host/sorted-cmp sc))
 
 (defn- make-sorted [tag tree cnt cmp cmp-fn ops]
-  (-> (jolt.host/tagged-table tag)
-      (jolt.host/ref-put! :tree tree)
-      (jolt.host/ref-put! :cnt cnt)
-      (jolt.host/ref-put! :cmp cmp)
-      (jolt.host/ref-put! :cmp-fn cmp-fn)
-      (jolt.host/ref-put! :ops ops)))
-
-;; entries as a vector (ascending), the materialized form seq/rseq/subseq use.
-(defn- sc-entries [sc proj]
-  (tree-collect (sfield sc :tree) proj []))
-
-;; The leftmost and rightmost nodes of the tree, found by following one spine.
-;; `first` and `peek` used to run the whole tree into a vector and take an end of
-;; it, which is O(n) for a question the shape answers in O(log n) — 190ms against
-;; the reference's 0.4us over 200k entries. Clojure reaches these through
-;; PersistentTreeMap.min()/max(), which are exactly these two walks.
-(defn- nd-leftmost [n] (if-let [l (nd-left n)] (recur l) n))
-(defn- nd-rightmost [n] (if-let [r (nd-right n)] (recur r) n))
+  (jolt.host/make-sorted tag tree cnt cmp cmp-fn ops))
 
 ;; --- sorted-map ops ---------------------------------------------------------
-;; a real map-entry (map-entry? true), so key/val/seq destructuring work like a
-;; regular map's entries.
-(defn- map-entry [t] (jolt.host/map-entry (nd-key t) (nd-val t)))
+;; The tree answers with values (jolt.host/rbt-get, -entry, -assoc, ...), never
+;; with its nodes, so its layout is the host's alone.
+
+(defn- contains-key? [sc k] (jolt.host/rbt-contains? (jolt.host/sorted-tree sc) (tree-cmp sc) k))
 
 (defn- sm-get [sm k not-found]
-  (let [n (tree-lookup (sfield sm :tree) (the-cmp sm) k)]
-    (if (nil? n) not-found (nd-val n))))
+  (jolt.host/rbt-get (jolt.host/sorted-tree sm) (tree-cmp sm) k not-found))
 
-;; Associative.entryAt — the entry carries the node's own key, which is what
+;; Associative.entryAt — the entry carries the stored key, which is what
 ;; clojure.core/find hands back (its metadata is read).
 (defn- sm-entry-at [sm k]
-  (let [n (tree-lookup (sfield sm :tree) (the-cmp sm) k)]
-    (when-not (nil? n) (map-entry n))))
+  (jolt.host/rbt-entry (jolt.host/sorted-tree sm) (tree-cmp sm) k))
 
+;; A present key keeps its first-inserted key and takes the new value, unless the
+;; value is the IDENTICAL object, which leaves the map as it was (found.val() ==
+;; val): `=` kept [1] where the JVM stores the '(1) it was handed.
 (defn- sm-assoc-1 [sm k v]
-  (let [cmp (the-cmp sm) tree (sfield sm :tree)
-        found (volatile! nil)
-        t (tree-ins cmp tree k v found)]
-    (if (nil? t)
-      ;; the key is present: keep its first-inserted key, replace the value
-      (if (= v (nd-val @found))
-        sm
-        (make-sorted :jolt/sorted-map (tree-replace cmp tree k v) (sfield sm :cnt) (sfield sm :cmp) (sfield sm :cmp-fn) (sfield sm :ops)))
-      (make-sorted :jolt/sorted-map (blacken t) (inc (sfield sm :cnt)) (sfield sm :cmp) (sfield sm :cmp-fn) (sfield sm :ops)))))
+  (let [tree (jolt.host/sorted-tree sm)
+        r (jolt.host/rbt-assoc tree (tree-cmp sm) k v)]
+    (if (jolt.host/rbt-present? r)
+      (let [t (jolt.host/rbt-present-tree r)]
+        (if (identical? t tree) sm (jolt.host/sorted-with sm t (jolt.host/sorted-cnt sm))))
+      (jolt.host/sorted-with sm r (inc (jolt.host/sorted-cnt sm))))))
+
+;; Many entries at once (a constructor's arguments, a multi-arg assoc/conj, an
+;; into): KVS is k0 v0 k1 v1 ... (or, KEYS-ONLY, a set's elements), handed to the
+;; tree in one call, which sorts and bulk-loads them when the coll is small
+;; against the batch. Same result as one assoc after another, the SAME coll when
+;; nothing changes.
+(defn- assoc-all [sc kvs keys-only]
+  (let [tree (jolt.host/sorted-tree sc)
+        r (jolt.host/rbt-assoc-all tree (tree-cmp sc) (jolt.host/sorted-cnt sc) kvs keys-only)
+        t (key r)]
+    (if (identical? t tree) sc (jolt.host/sorted-with sc t (val r)))))
+
+;; under this many entries a batch costs more to gather than it saves
+(def ^:private batch-min 8)
+
+(defn- small? [xs n] (and (jolt.host/counted? xs) (< (count xs) n)))
 
 (defn- sm-assoc-many [sm kvs]
   (let [n (count kvs)]
     (when (odd? n)
       (throw (IllegalArgumentException. (str "No value supplied for key: " (nth kvs (dec n))))))
-    (loop [m sm i 0]
-      (if (< i n)
-        (recur (sm-assoc-1 m (nth kvs i) (nth kvs (inc i))) (+ i 2))
-        m))))
+    (if (< n (* 2 batch-min))
+      (loop [m sm i 0]
+        (if (< i n) (recur (sm-assoc-1 m (nth kvs i) (nth kvs (inc i))) (+ i 2)) m))
+      (assoc-all sm kvs false))))
 
 (defn- sm-dissoc-1 [sm k]
-  (let [cmp (the-cmp sm) tree (sfield sm :tree)]
-    (if (nil? (tree-lookup tree cmp k))
-      sm
-      (let [t (tree-del cmp tree k)]
-        (make-sorted :jolt/sorted-map (when t (blacken t)) (dec (sfield sm :cnt)) (sfield sm :cmp) (sfield sm :cmp-fn) (sfield sm :ops))))))
+  (let [tree (jolt.host/sorted-tree sm)
+        t (jolt.host/rbt-without tree (tree-cmp sm) k)]
+    (if (identical? t tree) sm (jolt.host/sorted-with sm t (dec (jolt.host/sorted-cnt sm))))))
 
 (defn- sm-dissoc-many [sm ks] (reduce sm-dissoc-1 sm ks))
 
-;; conj on a map: a [k v] pair (2-vector / map-entry) or a map to merge;
-;; nil is a no-op, as in Clojure.
+;; conj on a map, as APersistentMap.cons: a [k v] pair (2-vector / map-entry),
+;; then anything that seqs into map entries (a map, a seq of entries; nil seqs to
+;; nothing). A vector of any other length is the JVM's named refusal, a value
+;; that does not seq is seq's own IllegalArgumentException, and a seq element
+;; that is not an entry fails the Map$Entry cast.
+(defn- conj-entries [acc x add]
+  (if (vector? x)
+    (throw (IllegalArgumentException. "Vector arg to map conj must be a pair"))
+    (reduce (fn [acc e]
+              ;; a map entry (MapEntry or a TreeMap's), never a plain pair:
+              ;; the JVM casts each element to java.util.Map$Entry
+              (cond (map-entry? e) (add acc (key e) (val e))
+                    :else (entry-cast-throw e)))
+            acc (seq x))))
+
 (defn- sm-conj-1 [sm x]
   (cond
-    (nil? x) sm
-    (map? x) (reduce (fn [m e] (sm-assoc-1 m (first e) (second e))) sm (seq x))
     (and (vector? x) (= 2 (count x))) (sm-assoc-1 sm (nth x 0) (nth x 1))
-    :else (throw (ex-info "conj on a sorted-map requires a [key value] pair or a map" {}))))
+    (map-entry? x) (sm-assoc-1 sm (key x) (val x))
+    :else (conj-entries sm x sm-assoc-1)))
 
-(defn- sm-conj-many [sm xs] (reduce sm-conj-1 sm xs))
+(defn- kvs-add [kvs k v] (conj! (conj! kvs k) v))
+
+;; sm-conj-1's cases, onto a flat k v buffer
+(defn- conj-kvs [kvs x]
+  (cond
+    (and (vector? x) (= 2 (count x))) (kvs-add kvs (nth x 0) (nth x 1))
+    (map-entry? x) (kvs-add kvs (key x) (val x))
+    :else (conj-entries kvs x kvs-add)))
+
+(defn- sm-conj-many [sm xs]
+  (if (small? xs batch-min)
+    (reduce sm-conj-1 sm xs)
+    (assoc-all sm (persistent! (reduce conj-kvs (transient []) xs)) false)))
 
 ;; --- sorted-set ops (elements stored as keys, nil value) --------------------
 (defn- ss-get [ss x not-found]
-  (let [n (tree-lookup (sfield ss :tree) (the-cmp ss) x)]
-    (if (nil? n) not-found (nd-key n))))
+  (jolt.host/rbt-get-key (jolt.host/sorted-tree ss) (tree-cmp ss) x not-found))
 
 ;; One walk. PersistentTreeSet.cons walks twice (contains, then add), so a
-;; counting comparator sees fewer calls here than on the JVM; the set is not
-;; pinned in the corpus for that reason, the map is.
+;; counting comparator sees fewer calls here than on the JVM. A present element
+;; has the identical nil value, so rbt-assoc leaves the tree as it was.
 (defn- ss-conj-1 [ss x]
-  (let [cmp (the-cmp ss) tree (sfield ss :tree)
-        t (tree-ins cmp tree x nil (volatile! nil))]
-    (if (nil? t)
+  (let [r (jolt.host/rbt-assoc (jolt.host/sorted-tree ss) (tree-cmp ss) x nil)]
+    (if (jolt.host/rbt-present? r)
       ss
-      (make-sorted :jolt/sorted-set (blacken t) (inc (sfield ss :cnt)) (sfield ss :cmp) (sfield ss :cmp-fn) (sfield ss :ops)))))
+      (jolt.host/sorted-with ss r (inc (jolt.host/sorted-cnt ss))))))
 
-(defn- ss-conj-many [ss xs] (reduce ss-conj-1 ss xs))
+(defn- ss-conj-many [ss xs]
+  (if (small? xs batch-min) (reduce ss-conj-1 ss xs) (assoc-all ss xs true)))
 
 (defn- ss-disj-1 [ss x]
-  (let [cmp (the-cmp ss) tree (sfield ss :tree)]
-    (if (nil? (tree-lookup tree cmp x))
-      ss
-      (let [t (tree-del cmp tree x)]
-        (make-sorted :jolt/sorted-set (when t (blacken t)) (dec (sfield ss :cnt)) (sfield ss :cmp) (sfield ss :cmp-fn) (sfield ss :ops))))))
+  (let [tree (jolt.host/sorted-tree ss)
+        t (jolt.host/rbt-without tree (tree-cmp ss) x)]
+    (if (identical? t tree) ss (jolt.host/sorted-with ss t (dec (jolt.host/sorted-cnt ss))))))
 
 (defn- ss-disj-many [ss xs] (reduce ss-disj-1 ss xs))
 
 ;; --- the ops tables the host dispatches through ------------------------
 
 (def ^:private sm-ops
-  {:count    (fn [sm] (sfield sm :cnt))
-   :entries  (fn [sm] (sc-entries sm map-entry))
-   :seq      (fn [sm] (seq (sc-entries sm map-entry)))
-   :rseq     (fn [sm] (seq (vec (reverse (sc-entries sm map-entry)))))
-   :first    (fn [sm] (when-let [t (sfield sm :tree)] (map-entry (nd-leftmost t))))
+  {:count    (fn [sm] (jolt.host/sorted-cnt sm))
+   :seq      (fn [sm] (jolt.host/sorted-seq (jolt.host/sorted-tree sm) true 0))
+   :rseq     (fn [sm] (jolt.host/sorted-seq (jolt.host/sorted-tree sm) false 0))
+   :first    (fn [sm] (when-let [t (jolt.host/sorted-tree sm)] (jolt.host/rbt-min-entry t)))
    :get      sm-get
    :entry-at sm-entry-at
-   :contains (fn [sm k] (not (nil? (tree-lookup (sfield sm :tree) (the-cmp sm) k))))
+   :contains contains-key?
    :assoc    sm-assoc-many
+   :assoc1   sm-assoc-1
    :dissoc   sm-dissoc-many
+   :dissoc1  sm-dissoc-1
    :conj     sm-conj-many
-   :empty    (fn [sm] (make-sorted :jolt/sorted-map nil 0 (sfield sm :cmp) (sfield sm :cmp-fn) (sfield sm :ops)))})
+   :conj1    sm-conj-1
+   ;; into's batch, built by the host one element at a time: :conj-kvs folds an
+   ;; element onto a transient k v buffer, :assoc-all takes the finished buffer
+   :conj-kvs  conj-kvs
+   :assoc-all (fn [sm kvs] (assoc-all sm kvs false))
+   :empty    (fn [sm] (jolt.host/sorted-with sm nil 0))})
 
 (def ^:private ss-ops
-  {:count    (fn [ss] (sfield ss :cnt))
-   :entries  (fn [ss] (sc-entries ss nd-key))
-   :seq      (fn [ss] (seq (sc-entries ss nd-key)))
-   :rseq     (fn [ss] (seq (vec (reverse (sc-entries ss nd-key)))))
-   :first    (fn [ss] (when-let [t (sfield ss :tree)] (nd-key (nd-leftmost t))))
+  {:count    (fn [ss] (jolt.host/sorted-cnt ss))
+   :seq      (fn [ss] (jolt.host/sorted-seq (jolt.host/sorted-tree ss) true 1))
+   :rseq     (fn [ss] (jolt.host/sorted-seq (jolt.host/sorted-tree ss) false 1))
+   :first    (fn [ss] (when-let [t (jolt.host/sorted-tree ss)] (jolt.host/rbt-min-key t)))
    :get      ss-get
-   :contains (fn [ss x] (not (nil? (tree-lookup (sfield ss :tree) (the-cmp ss) x))))
+   :contains contains-key?
    :conj     ss-conj-many
+   :conj1    ss-conj-1
+   :conj-kvs  (fn [acc x] (conj! acc x))
+   :assoc-all (fn [ss xs] (assoc-all ss xs true))
    :disj     ss-disj-many
-   :empty    (fn [ss] (make-sorted :jolt/sorted-set nil 0 (sfield ss :cmp) (sfield ss :cmp-fn) (sfield ss :ops)))})
+   :disj1    ss-disj-1
+   :empty    (fn [ss] (jolt.host/sorted-with ss nil 0))})
 
 ;; --- constructors + predicates -----------------------------------------------
 
@@ -372,8 +212,8 @@
 (defn sorted-set-by [comparator & xs]
   (ss-conj-many (make-sorted :jolt/sorted-set nil 0 (fn->cmp comparator) comparator ss-ops) (vec xs)))
 
-(defn sorted-map? [x] (= :jolt/sorted-map (sfield x :jolt/type)))
-(defn sorted-set? [x] (= :jolt/sorted-set (sfield x :jolt/type)))
+(defn sorted-map? [x] (= :map (jolt.host/sorted-kind x)))
+(defn sorted-set? [x] (= :set (jolt.host/sorted-kind x)))
 (defn sorted? [x] (or (sorted-map? x) (sorted-set? x)))
 
 ;; --- subseq / rsubseq ---------------------------------------------------------
@@ -381,84 +221,22 @@
 ;; keep entries whose (cmp entry-key k) satisfies (test _ 0). Returns a seq or
 ;; nil, like Clojure.
 ;;
-;; Walks the red-black tree from the comparator bound (O(log n) seek) then
-;; lazily walks in-order successors (subseq) or predecessors (rsubseq).
+;; clojure.core's own definitions, over Sorted.seqFrom: jolt.host/sorted-seq-from
+;; seeks the bound in O(log n) and hands back the same lazy stack walk seq uses,
+;; so walking on costs amortized O(1) per entry in either direction.
 
-(defn- sc-proj [sc] (if (sorted-map? sc) map-entry nd-key))
+(defn- sc-mode [sc] (if (sorted-map? sc) 0 1))
 
-;; Find the leftmost node whose key satisfies (test (cmp key k) 0).
-(defn- seek-leftmost [tree cmp test k]
-  (letfn [(go [node best]
-            (if node
-              (let [c (cmp (nd-key node) k)]
-                (if (test c 0)
-                  (go (nd-left node) node)
-                  (if (or (identical? test <) (identical? test <=))
-                    (go (nd-left node) best)
-                    (go (nd-right node) best))))
-              best))]
-    (go tree nil)))
+;; clojure.core/mk-bound-fn
+(defn- mk-bound-fn [sc test k]
+  (let [cmp (the-cmp sc) map? (sorted-map? sc)]
+    (fn [e] (test (cmp (if map? (key e) e) k) 0))))
 
-;; Find the rightmost node whose key satisfies (test (cmp key k) 0).
-(defn- seek-rightmost [tree cmp test k]
-  (letfn [(go [node best]
-            (if node
-              (let [c (cmp (nd-key node) k)]
-                (if (test c 0)
-                  (go (nd-right node) node)
-                  (if (or (identical? test <) (identical? test <=))
-                    (go (nd-left node) best)
-                    (go (nd-right node) best))))
-              best))]
-    (go tree nil)))
+(defn- seq-from [sc k asc?]
+  (jolt.host/sorted-seq-from (jolt.host/sorted-tree sc) asc? (sc-mode sc) (the-cmp sc) k))
 
-;; In-order successor: find the next node after `node` in the tree rooted at `root`.
-(defn- inorder-succ [root node cmp]
-  (let [right (nd-right node)]
-    (if right
-      (letfn [(leftmost [n] (if-let [l (nd-left n)] (recur l) n))]
-        (leftmost right))
-      (let [key (nd-key node)]
-        (letfn [(find-anc [n succ]
-                  (if n
-                    (let [c (cmp key (nd-key n))]
-                      (cond (neg? c) (find-anc (nd-left n) n)
-                            (pos? c) (find-anc (nd-right n) succ)
-                            :else succ))
-                    succ))]
-          (find-anc root nil))))))
-
-;; In-order predecessor: find the previous node before `node` in the tree rooted at `root`.
-(defn- inorder-pred [root node cmp]
-  (let [left (nd-left node)]
-    (if left
-      (letfn [(rightmost [n] (if-let [r (nd-right n)] (recur r) n))]
-        (rightmost left))
-      (let [key (nd-key node)]
-        (letfn [(find-anc [n pred]
-                  (if n
-                    (let [c (cmp key (nd-key n))]
-                      (cond (pos? c) (find-anc (nd-right n) n)
-                            (neg? c) (find-anc (nd-left n) pred)
-                            :else pred))
-                    pred))]
-          (find-anc root nil))))))
-
-(defn- subseq-from [root node cmp proj stop-test stop-k]
-  (lazy-seq
-    (when node
-      (let [key (nd-key node)]
-        (when (or (not stop-test) (stop-test (cmp key stop-k) 0))
-          (cons (proj node)
-                (subseq-from root (inorder-succ root node cmp) cmp proj stop-test stop-k)))))))
-
-(defn- rsubseq-from [root node cmp proj stop-test stop-k]
-  (lazy-seq
-    (when node
-      (let [key (nd-key node)]
-        (when (or (not stop-test) (stop-test (cmp key stop-k) 0))
-          (cons (proj node)
-                (rsubseq-from root (inorder-pred root node cmp) cmp proj stop-test stop-k)))))))
+(defn- sc-seq [sc asc?]
+  (jolt.host/sorted-seq (jolt.host/sorted-tree sc) asc? (sc-mode sc)))
 
 (defn- assert-sorted [sc]
   (when-not (sorted? sc)
@@ -467,35 +245,27 @@
 (defn subseq
   ([sc test k]
    (assert-sorted sc)
-   (let [tree (sfield sc :tree)
-         cmp (the-cmp sc)
-         proj (sc-proj sc)
-         start (seek-leftmost tree cmp test k)]
-     (when start
-       (subseq-from tree start cmp proj test k))))
+   (let [include (mk-bound-fn sc test k)]
+     (if (or (identical? test >) (identical? test >=))
+       (when-let [s (seq-from sc k true)]
+         (if (include (first s)) s (next s)))
+       (take-while include (sc-seq sc true)))))
   ([sc start-test start-k end-test end-k]
    (assert-sorted sc)
-   (let [tree (sfield sc :tree)
-         cmp (the-cmp sc)
-         proj (sc-proj sc)
-         start (seek-leftmost tree cmp start-test start-k)]
-     (when start
-       (subseq-from tree start cmp proj end-test end-k)))))
+   (when-let [s (seq-from sc start-k true)]
+     (take-while (mk-bound-fn sc end-test end-k)
+                 (if ((mk-bound-fn sc start-test start-k) (first s)) s (next s))))))
 
 (defn rsubseq
   ([sc test k]
    (assert-sorted sc)
-   (let [tree (sfield sc :tree)
-         cmp (the-cmp sc)
-         proj (sc-proj sc)
-         start (seek-rightmost tree cmp test k)]
-     (when start
-       (rsubseq-from tree start cmp proj test k))))
+   (let [include (mk-bound-fn sc test k)]
+     (if (or (identical? test <) (identical? test <=))
+       (when-let [s (seq-from sc k false)]
+         (if (include (first s)) s (next s)))
+       (take-while include (sc-seq sc false)))))
   ([sc start-test start-k end-test end-k]
    (assert-sorted sc)
-   (let [tree (sfield sc :tree)
-         cmp (the-cmp sc)
-         proj (sc-proj sc)
-         start (seek-rightmost tree cmp end-test end-k)]
-     (when start
-       (rsubseq-from tree start cmp proj start-test start-k)))))
+   (when-let [s (seq-from sc end-k false)]
+     (take-while (mk-bound-fn sc start-test start-k)
+                 (if ((mk-bound-fn sc end-test end-k) (first s)) s (next s))))))

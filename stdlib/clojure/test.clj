@@ -1,3 +1,8 @@
+;;   Portions of this file are from Clojure's src/clj/clojure/test.clj,
+;;   Copyright (c) Rich Hickey. All rights reserved.
+;;   The use and distribution terms for that software are covered by the
+;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
+
 ; Jolt Standard Library: clojure.test
 ;
 ; A practical subset of clojure.test for running real test suites under Jolt:
@@ -12,7 +17,8 @@
 
 (ns clojure.test
   (:require [clojure.string :as str]
-            [clojure.template :as temp]))
+            [clojure.template :as temp]
+            [clojure.stacktrace :as stack]))
 
 ;; --- state -----------------------------------------------------------------
 
@@ -28,6 +34,11 @@
 ;; defspec run through its :test metadata doesn't blow up on an unbound var.
 (def ^:dynamic *testing-vars* (list))
 (def ^:dynamic *report-counters* nil)
+;; The ref run-tests / test-ns bound for the run in progress. A result counts
+;; toward jolt's process-wide tally only while *report-counters* is this ref (or
+;; unbound): a caller that binds *report-counters* to a ref of its own, as
+;; test.check's suite does to capture one test var's results, keeps them private.
+(def ^:dynamic ^:private *run-counters* nil)
 ;; the stack of testing strings, innermost first — bindable like the JVM's
 ;; (test.chuck rebinds it around its property reports).
 (def ^:dynamic *testing-contexts* (list))
@@ -52,8 +63,8 @@
 ;; set-test create nothing.
 (def ^:dynamic *load-tests* true)
 
-;; Accepted for parity and inert here: jolt reports a crash by message, not by
-;; printing a stack trace, so there is no depth to cap.
+;; How many frames the :error report prints under a throwable, nil for all of
+;; them, as the reference's print-cause-trace call takes it.
 (def ^:dynamic *stack-trace-depth* nil)
 
 (defn reset-report! []
@@ -105,8 +116,24 @@
   (when-let [v (resolve '*file*)]
     (when-let [f (deref v)]
       (when (string? f)
-        (let [i (str/last-index-of f "/")]
-          (if i (subs f (inc i)) f))))))
+        ;; the path renders with "\\" on Windows, where "/" may appear too
+        (let [i (max (or (str/last-index-of f "/") -1)
+                     (if (= "\\" java.io.File/separator) (or (str/last-index-of f "\\") -1) -1))]
+          (if (neg? i) f (subs f (inc i))))))))
+
+(defn file-position
+  "Returns a vector [filename line-number] for the nth call up the
+  stack.
+
+  Deprecated in 1.2: The information needed for test reporting is
+  now on :file and :line keys in the result map. Jolt's stack traces
+  may hold fewer frames than the JVM's, and a frame it lacks reads
+  [nil nil]."
+  {:added "1.0"
+   :deprecated "1.2"}
+  [n]
+  (let [s (nth (.getStackTrace (new java.lang.Throwable)) n nil)]
+    [(when s (.getFileName s)) (when s (.getLineNumber s))]))
 
 (defn testing-vars-str
   "Returns a string representation of the current test: the names in
@@ -116,7 +143,7 @@
     (str (reverse (map (fn [v] (or (:name (meta v)) (:name v))) *testing-vars*))
          " (" file ":" line ")")))
 
-(def *initial-report-counters* {:test 0, :pass 0, :fail 0, :error 0})
+(def ^:dynamic *initial-report-counters* {:test 0, :pass 0, :fail 0, :error 0})
 
 ;; The reference's report methods bump *report-counters* and nothing else; jolt's
 ;; also feed a process-wide atom that the harnesses read through n-pass/n-fail/
@@ -125,21 +152,24 @@
 ;; (atom only).
 (defn- bump-counters! [k]
   (when *report-counters*
-    (dosync (commute *report-counters* assoc k (inc (or (@*report-counters* k) 0))))))
+    (dosync (commute *report-counters* update k (fnil inc 0)))))
+
+(defn- global-tally? []
+  (or (nil? *report-counters*) (identical? *report-counters* *run-counters*)))
 
 (defn inc-report-counter
-  "Bump a counter by key. With *report-counters* bound this moves that ref, as
-  the reference does; without one it moves jolt's process-wide tally, which is
-  what a caller outside a run is asking for."
+  "Bump a counter by key: *report-counters* when bound, as the reference does,
+  and jolt's process-wide tally unless the caller bound a ref of its own."
   [k]
-  (if *report-counters*
-    (bump-counters! k)
+  (bump-counters! k)
+  (when (global-tally?)
     (swap! counters update k (fnil inc 0))))
 
-(defn inc-pass! [] (swap! counters update :pass inc))
+(defn inc-pass! [] (when (global-tally?) (swap! counters update :pass inc)))
 (defn fail! [m]
   (let [line (str (ctx-str) (when (or (seq *testing-contexts*) (seq @ctx-stack)) " ") "FAIL: " (report-line m))]
-    (swap! counters (fn [r] (-> r (update :fail inc) (update :fails conj line))))
+    (when (global-tally?)
+      (swap! counters (fn [r] (-> r (update :fail inc) (update :fails conj line)))))
     (with-test-out
       (println "\nFAIL in" (testing-vars-str m))
       (when (seq *testing-contexts*) (println (testing-contexts-str)))
@@ -148,13 +178,18 @@
       (println "  actual:" (pr-str (:actual m))))))
 (defn err! [m]
   (let [line (str (ctx-str) (when (or (seq *testing-contexts*) (seq @ctx-stack)) " ") "ERROR: " (report-line m))]
-    (swap! counters (fn [r] (-> r (update :error inc) (update :fails conj line))))
+    (when (global-tally?)
+      (swap! counters (fn [r] (-> r (update :error inc) (update :fails conj line)))))
     (with-test-out
       (println "\nERROR in" (testing-vars-str m))
       (when (seq *testing-contexts*) (println (testing-contexts-str)))
       (when-let [message (:message m)] (println message))
       (println "expected:" (pr-str (:expected m)))
-      (println "  actual:" (report-value (:actual m))))))
+      (print "  actual: ")
+      (let [actual (:actual m)]
+        (if (instance? Throwable actual)
+          (stack/print-cause-trace actual *stack-trace-depth*)
+          (prn actual))))))
 
 (defn n-pass [] (:pass @counters))
 (defn n-fail [] (:fail @counters))
@@ -162,15 +197,16 @@
 (defn failures [] (:fails @counters))
 
 
-;; clojure.test/report multimethod — present so suites that add reporting
-;; methods (defmethod clojure.test/report :begin-test-var ...) load. The runner
-;; below does its own console output and doesn't dispatch through it.
+;; clojure.test/report multimethod. Every line the runner prints goes through
+;; it, with the reference's methods as the defaults, so a runner that adds or
+;; rebinds methods (kaocha, eftest, CIDER) owns the output.
 ;;
 ;; ^:dynamic like the reference's: a suite that installs its own reporter for the
 ;; duration of a run rebinds this rather than adding methods (test.check's
 ;; clojure-test suite does, and so does every TAP/JUnit reporter).
 (defmulti ^:dynamic report :type)
-(defmethod report :default [_m] nil)
+(defmethod report :default [m]
+  (with-test-out (prn m)))
 
 ;; do-report routes a {:type …} report map through the report multimethod — the
 ;; seam clojure.test assertions emit through. The built-in :pass/:fail/:error
@@ -188,12 +224,20 @@
   the stack for :file/:line; jolt's `is` macro stashes the assertion's position
   (from (meta &form)) in *report-pos*, merged here for :fail/:error reports."
   [m]
-  (let [m (if (or (:file m) (:line m))
-            m
-            (if (and (or (= :fail (:type m)) (= :error (:type m))) *report-pos*)
-              (merge *report-pos* m)
-              m))]
-    (report m)))
+  (report
+   (case (:type m)
+     ;; the reference merges {:file :line} under every :fail and :error, nil when
+     ;; it finds no frame, so a reporter can read both keys off any of them
+     :fail (merge {:file nil :line nil} *report-pos* m)
+     ;; an :error's position is the throwable's top frame, as the reference's
+     (:error) (merge {:file nil :line nil}
+                     (let [a (:actual m)
+                           s (when (instance? Throwable a) (first (.getStackTrace a)))]
+                       (if s
+                         {:file (.getFileName s) :line (.getLineNumber s)}
+                         *report-pos*))
+                     m)
+     m)))
 
 ;; assert-expr is the macro-level extension point: `is` expands a form by calling
 ;; (assert-expr msg form), dispatched on the form's first symbol (or :default /
@@ -214,7 +258,7 @@
        (clojure.test/do-report {:type :fail :message ~msg :form '~form}))
      (catch Throwable e#
        (clojure.test/do-report {:type :error :message ~msg :form '~form
-                                :actual (clojure.test/err-text e#)}))))
+                                :expected '~form :actual e#}))))
 
 ;; The building blocks a library uses when it writes its own assert-expr method:
 ;; assert-predicate for a functional predicate (args evaluated so the report shows
@@ -254,8 +298,7 @@
   `(try ~(assert-expr msg form)
         (catch Throwable t#
           (clojure.test/do-report {:type :error :message ~msg :form '~form
-                                   :expected '~form
-                                   :actual (clojure.test/err-text t#)}))))
+                                   :expected '~form :actual t#}))))
 
 ;; The common pure predicates whose args `is` evaluates so a failure shows the
 ;; actual values — (is (= expected got)) prints `got`, not just the form. A macro
@@ -312,11 +355,31 @@
              ;; (thrown? IllegalArgumentException …) matches an ArityException subclass
              ;; like the JVM; class-match? is the simple-name fallback for a class jolt
              ;; models only by name.
+             ;; The thrown thing on a PASS, nil otherwise. `is`'s own docstring
+             ;; promises the first half -- "then returns the thing thrown" --
+             ;; and the value used to be do-report's instead, a counters map,
+             ;; so the bind-and-assert shape silently stopped asserting:
+             ;;
+             ;;     (let [ex (is (thrown? ExceptionInfo (f)))]
+             ;;       (is (= "..." (ex-message ex))))
+             ;;
+             ;; ex-message of a map is nil, so the inner `is` compared nil to a
+             ;; string and never tested the message (jolt#1091).
+             ;;
+             ;; nil on the non-pass branch is the JVM's answer too, by a route
+             ;; jolt does not share: there the catch names the expected class, so
+             ;; a different exception is not caught here at all -- `is`'s own
+             ;; outer guard takes it, reports :error and answers nil. jolt
+             ;; catches Throwable to report a fail that names the class it got,
+             ;; which is the friendlier report and a divergence that predates
+             ;; this. Returning the exception there would be a NEW one.
              (if (or (clojure.core/instance? ~klass-sym e#)
                      (clojure.test/class-match? e# ~klass))
-               (clojure.test/do-report {:type :pass :message ~msg :expected '~form :actual e#})
-               (clojure.test/do-report {:type :fail :message (str "expected throw of " ~klass " but got " (clojure.core/class e#))
-                                        :expected '~form :actual e#})))))
+               (do (clojure.test/do-report {:type :pass :message ~msg :expected '~form :actual e#})
+                   e#)
+               (do (clojure.test/do-report {:type :fail :message (str "expected throw of " ~klass " but got " (clojure.core/class e#))
+                                            :expected '~form :actual e#})
+                   nil)))))
 
       ;; (is (thrown-with-msg? Class re body...))
       (thrown-form? form "thrown-with-msg?")
@@ -329,15 +392,22 @@
            (clojure.test/do-report {:type :fail :message (str "expected " '~form " to throw")
                                     :expected '~form :actual nil})
            (catch Throwable e#
-             (let [m# (or (clojure.core/ex-message e#) (str e#))]
-               ;; honor the class hierarchy (ExceptionInfo IS a RuntimeException),
-               ;; then fall back to a simple-name match like thrown? does.
-               (if (and (or (clojure.core/instance? ~klass-sym e#)
-                            (clojure.test/class-match? e# ~klass))
-                        (re-find ~re m#))
+             (let [m# (or (clojure.core/ex-message e#) (str e#))
+                   ;; honor the class hierarchy (ExceptionInfo IS a RuntimeException),
+                   ;; then fall back to a simple-name match like thrown? does.
+                   class-ok?# (or (clojure.core/instance? ~klass-sym e#)
+                                  (clojure.test/class-match? e# ~klass))]
+               (if (and class-ok?# (re-find ~re m#))
                  (clojure.test/do-report {:type :pass :message ~msg :expected '~form :actual e#})
                  (clojure.test/do-report {:type :fail :message (str "expected throw of " ~klass " matching " ~re " but got " (clojure.core/class e#) ": " m#)
-                                          :expected '~form :actual e#}))))))
+                                          :expected '~form :actual e#}))
+               ;; the thrown thing whenever the CLASS matched, message or not, and
+               ;; nil otherwise. The JVM's catch names the class and its e# sits
+               ;; after the message test, so a wrong message still answers the
+               ;; exception there; a wrong class never reaches that catch, and
+               ;; `is`'s outer guard answers nil (see thrown? above). #1091
+               ;; reports thrown?; this half had the same defect.
+               (when class-ok?# e#)))))
 
       ;; instance? gets a dedicated report path for a clearer fail message
       ;; (mirrors thrown? above); it is a function now, but keep the explicit form.
@@ -406,7 +476,14 @@
    ;; The reader stamps :line/:column on the form; the file comes from *file*,
    ;; reduced to its base name because that is what the reference prints and what
    ;; tooling matches on (test.check asserts #"\(clojure_test_test\.cljc:\d+\)$").
-   (let [pos (assoc (select-keys (meta &form) [:line])
+   ;;
+   ;; A form with no :line (built by code, or read by read-string, which stamps
+   ;; none) takes the line being compiled, Compiler/LINE: the reference's frame
+   ;; for such a form carries that line too, as eval compiles it at the
+   ;; enclosing position.
+   (let [line (or (:line (meta &form))
+                  (let [l @clojure.lang.Compiler/LINE] (when (pos? l) l)))
+         pos (assoc (if line {:line line} {})
                     :file (source-file-name))]
      `(binding [clojure.test/*report-pos* ~pos]
         (is-impl ~form ~msg)))))
@@ -417,24 +494,61 @@
 
 
 
+;; deftest records itself here. A reload must REPLACE the entry for a namespace's
+;; test name rather than add a second one. clojure.test on the JVM discovers
+;; tests through var metadata, so redefining the var replaces the test; this
+;; registry is a different design and needs the same answer, because
+;; reload-and-run is the whole point of a live image.
+;;
+;; Appending made a reloaded namespace run its tests once more per reload, and
+;; report the extra runs as extra tests. The count going up is the harmless half.
+;; The other half is that a test run twice in one invocation reads as a pass if
+;; EITHER run passed, and the reload loop is exactly where someone is chasing a
+;; flake (jolt#1096).
+;;
+;; A replaced entry keeps its POSITION, so reloading does not reorder a
+;; namespace's tests against each other.
+(defn register-test!
+  "Add the test f as ns-sym/name, replacing any entry already registered under
+  that namespace and name. deftest calls this; a tool that interns test vars
+  itself can too."
+  [ns-sym name f]
+  (swap! registry
+         (fn [r]
+           (let [entry {:name name :ns ns-sym :fn f}
+                 i (first (keep-indexed
+                           (fn [i t] (when (and (= name (:name t)) (= ns-sym (:ns t))) i))
+                           r))]
+             (if i (assoc r i entry) (conj r entry)))))
+  nil)
+
+(defn- def-test-form
+  "The (def ...) deftest and deftest- expand to, shaped like clojure.test's: the
+  var's VALUE runs it as a test through test-var and the body lives in :test.
+  So a test-ns-hook that calls its tests by name, (defn test-ns-hook [] (a) (b)),
+  counts each one, brackets it in begin/end-test-var, and reports an uncaught
+  throw as an :error instead of losing the rest of the run.
+
+  The thunk is a NAMED fn only so the def registers its source: a stack read
+  (test.check's reporter walks one for an assertion's file:line) then maps the
+  body's frame, which lives in the def's metadata, back to this file."
+  [name body extra-meta]
+  `(do
+     (def ~(vary-meta name merge extra-meta {:test `(fn [] ~@body)})
+       (fn ~name [] (clojure.test/test-var (var ~name))))
+     (clojure.test/register-test! (clojure.core/ns-name clojure.core/*ns*)
+                                  '~name (:test (meta (var ~name))))
+     (var ~name)))
+
 (defmacro deftest [name & body]
   (when *load-tests*
-    `(do
-       (defn ~name [] ~@body)
-       ;; the var carries :test metadata like clojure.test's deftest, so tooling
-       ;; that discovers tests by scanning var meta finds it.
-       (alter-meta! (var ~name) assoc :test ~name)
-       (swap! clojure.test/registry conj {:name '~name
-                                          :ns (clojure.core/ns-name clojure.core/*ns*)
-                                          :fn ~name})
-       (var ~name))))
+    (def-test-form name body nil)))
 
 (defmacro deftest-
   "Like deftest but the var is private."
   [name & body]
   (when *load-tests*
-    `(doto (clojure.test/deftest ~name ~@body)
-       (alter-meta! assoc :private true))))
+    (def-test-form name body {:private true})))
 
 ;; with-test attaches a test body as :test metadata on a var-defining form (which
 ;; must return the var), like clojure.test's — schema's tests wrap s/defn this way.
@@ -490,8 +604,6 @@
   (reduce compose-fixtures (fn [f] (f)) fixtures))
 
 (defn- run-one [t]
-  (bump-counters! :test)
-  (swap! counters update :test inc)
   (wrap-fixtures (get @each-fixtures (:ns t) [])
     (fn []
       ;; bind *testing-vars* the way test-var does, so a failure inside a
@@ -499,15 +611,17 @@
       ;; be the real VAR: test.check's reporter reads this stack and treats the
       ;; entries as vars, so a stand-in map fails as "cannot be cast to Named".
       ;; A test whose var no longer resolves leaves the stack alone.
-      (binding [*testing-vars* (let [v (try (ns-resolve (:ns t) (:name t))
-                                            (catch Throwable _ nil))]
-                                 (if v (conj *testing-vars* v) *testing-vars*))]
-        (try
-          ((:fn t))
-          (catch Throwable e
-            (err! {:type :error
-                   :message (str (:name t) " crashed")
-                   :expected nil :actual e})))))))
+      (let [v (try (ns-resolve (:ns t) (:name t)) (catch Throwable _ nil))]
+        (binding [*testing-vars* (if v (conj *testing-vars* v) *testing-vars*)]
+          (when v (do-report {:type :begin-test-var :var v}))
+          (inc-report-counter :test)
+          (try
+            ((:fn t))
+            (catch Throwable e
+              (do-report {:type :error
+                          :message "Uncaught exception, not in assertion."
+                          :expected nil :actual e})))
+          (when v (do-report {:type :end-test-var :var v})))))))
 
 ;; A registered test still counts only while its var carries :test metadata.
 ;; clojure.test discovers tests by scanning vars for that key, so removing it is
@@ -536,73 +650,68 @@
         (fn [] (doseq [t (get by-ns n)] (run-one t))))))
   nil)
 
-;; Tests attached to a namespace's vars via :test metadata but never registered
-;; through deftest — clojure.test discovers tests by scanning ns-interns, so a
-;; suite that interns test vars directly (yamltest-style intern + vary-meta)
-;; must be visible to (run-tests 'ns) too. deftest'd vars also carry :test
-;; meta, so names already in the registry are excluded.
-;; registered-by-ns is (group-by :ns @registry), built ONCE by the caller —
-;; run-all-tests hands every loaded namespace through here, and a fresh
-;; whole-registry scan per namespace was O(namespaces x tests).
-(defn- interned-tests [n registered-by-ns]
-  (let [known (set (map :name (get registered-by-ns n)))]
-    (->> (ns-interns n)
-         (keep (fn [[s v]]
-                 (when-let [t (:test (meta v))]
-                   (when-not (contains? known s)
-                     {:name s :ns n :fn t}))))
-         (sort-by (fn [t] (str (:name t)))))))
-
 (defn run-registered [] (run-selected nil))
 
-;; (run-tests 'ns1 'ns2 …) runs only those namespaces' tests, like clojure.test.
-;; With no args it runs everything registered (a deliberate superset of the
-;; JVM's current-ns default — jolt's harnesses load then run whole suites).
-;; Prints and returns THIS call's summary; the global counters stay cumulative
-;; for the n-pass/n-fail harness API.
-(defn run-tests [& nses]
-  (let [before @counters
-        ns-syms (map (fn [n] (if (symbol? n) n (ns-name n))) nses)
-        ns-set (when (seq ns-syms) (set ns-syms))]
-    (run-selected ns-set)
-    ;; interned (:test meta) tests discovered up front and run inside the same
-    ;; :once fixtures as registered tests, matching JVM test-ns.
-    (let [reg-by-ns (group-by :ns @registry)]
-      (doseq [n ns-syms
-              :let [its (interned-tests n reg-by-ns)]
-              :when (seq its)]
-        (wrap-fixtures (get @once-fixtures n [])
-          (fn [] (doseq [t its] (run-one t))))))
-    (let [r @counters
-          d {:type :summary
-             :test  (- (:test r)  (:test before))
-             :pass  (- (:pass r)  (:pass before))
-             :fail  (- (:fail r)  (:fail before))
-             :error (- (:error r) (:error before))}]
-      (with-test-out
-        (println)
-        (println (str "Ran " (:test d) " tests. "
-                      (:pass d) " assertions passed, "
-                      (:fail d) " failures, " (:error d) " errors.")))
-      d)))
+;; A namespace's test-ns-hook, which test-ns calls instead of testing its vars.
+(defn- ns-hook [ns-sym]
+  (when (find-ns ns-sym)
+    (find-var (symbol (str ns-sym) "test-ns-hook"))))
+
+(declare test-ns)
+
+;; (run-tests 'ns1 'ns2 …) runs only those namespaces' tests, like clojure.test,
+;; and (run-tests) is (run-tests *ns*). run-registered runs everything registered.
+;; The summary is the namespaces' counters summed, as the reference's
+;; (apply merge-with + (map test-ns namespaces)); the process-wide counters stay
+;; cumulative for the n-pass/n-fail harness API. test-ns throws "No namespace: x
+;; found" for one that never loaded, after the namespaces ahead of it have run
+;; and with no summary, as the JVM does.
+(defn run-tests
+  "Runs all tests in the given namespaces; prints results.
+  Defaults to current namespace if none given.  Returns a map
+  summarizing test results."
+  ([] (run-tests *ns*))
+  ([& nses]
+   (let [summary (assoc (apply merge-with + (map test-ns nses))
+                        :type :summary)]
+     (do-report summary)
+     summary)))
+
+;; The reference's report methods, line for line.
+(defmethod report :summary [m]
+  (with-test-out
+    (println "\nRan" (:test m) "tests containing"
+             (+ (:pass m) (:fail m) (:error m)) "assertions.")
+    (println (:fail m) "failures," (:error m) "errors.")))
+
+(defmethod report :begin-test-ns [m]
+  (with-test-out
+    (println "\nTesting" (ns-name (:ns m)))))
+
+;; Ignore these message types:
+(defmethod report :end-test-ns [_m])
+(defmethod report :begin-test-var [_m])
+(defmethod report :end-test-var [_m])
 
 ;; --- var-level API (clojure.test parity) -------------------------------------
 
 
 (defn test-var
   "Run the test attached to var v via its :test metadata, with *testing-vars*
-  bound like clojure.test."
+  bound like clojure.test. An exception escaping the test is reported as an
+  :error through report."
   [v]
   (when-let [t (:test (meta v))]
     (binding [*testing-vars* (conj *testing-vars* v)]
-      (bump-counters! :test)
-      (swap! counters update :test inc)
+      (do-report {:type :begin-test-var :var v})
+      (inc-report-counter :test)
       (try
         (t)
         (catch Throwable e
-          (err! {:type :error
-                 :message (str (:name (meta v)) " crashed")
-                 :expected nil :actual e}))))))
+          (do-report {:type :error
+                      :message "Uncaught exception, not in assertion."
+                      :expected nil :actual e})))
+      (do-report {:type :end-test-var :var v}))))
 
 (defn test-vars
   "Run the vars' :test fns, each namespace group wrapped in its :once fixtures
@@ -615,18 +724,46 @@
       (wrap-fixtures (get @once-fixtures n [])
         (fn []
           (doseq [v vs]
-            (wrap-fixtures (get @each-fixtures n [])
-              (fn [] (test-var v)))))))))
+            ;; only a test var runs inside the :each fixtures, like
+            ;; clojure.test's (when (:test (meta v)) ...)
+            (when (:test (meta v))
+              (wrap-fixtures (get @each-fixtures n [])
+                (fn [] (test-var v))))))))))
 
 (defmacro run-test
-  "Run a single test var: (run-test my-test)."
-  [v]
-  `(clojure.test/test-var (var ~v)))
+  "Runs a single test.
+
+  Because the intent is to run a single test, there is no check for the namespace test-ns-hook."
+  [test-symbol]
+  (let [test-var (resolve test-symbol)]
+    (cond
+      (nil? test-var)
+      (binding [*out* *err*]
+        (println "Unable to resolve" test-symbol "to a test function."))
+
+      (not (-> test-var meta :test))
+      (binding [*out* *err*]
+        (println test-symbol "is not a test."))
+
+      :else
+      `(clojure.test/run-test-var (var ~(symbol (str (ns-name (:ns (meta test-var))))
+                                                (str (:name (meta test-var)))))))))
 
 (defn run-test-var
-  "Run a single test var, given the var itself."
+  "Runs the tests for a single Var, with fixtures executed around the test, and
+  summary output after."
   [v]
-  (test-vars [v]))
+  (let [rc (ref *initial-report-counters*)]
+    (binding [*report-counters* rc
+              *run-counters* rc]
+      (let [ns-obj (-> v meta :ns)
+            summary (do
+                      (do-report {:type :begin-test-ns :ns ns-obj})
+                      (test-vars [v])
+                      (do-report {:type :end-test-ns :ns ns-obj})
+                      (assoc @rc :type :summary))]
+        (do-report summary)
+        summary))))
 
 (defn get-possibly-unbound-var
   "Like var-get but returns nil if the var is unbound."
@@ -654,24 +791,18 @@
 
 (defn test-ns
   "If the namespace defines test-ns-hook, calls that; otherwise tests every var in
-  it. Returns this call's summary counts.
-
-  Unlike the reference this does not bind *report-counters* to a fresh ref —
-  jolt's counters live in one atom and the summary is a before/after delta — so a
-  reporter that pokes at *report-counters* sees the cumulative atom rather than a
-  per-namespace ref."
+  it. Counts go to a ref bound for the call, whose contents are returned."
   [n]
-  (let [before @counters
-        ns-sym (if (symbol? n) n (ns-name n))]
-    (if-let [hook (find-var (symbol (str ns-sym) "test-ns-hook"))]
-      ((var-get hook))
-      (test-all-vars ns-sym))
-    (let [r @counters]
-      {:type :summary
-       :test  (- (:test r)  (:test before))
-       :pass  (- (:pass r)  (:pass before))
-       :fail  (- (:fail r)  (:fail before))
-       :error (- (:error r) (:error before))})))
+  (let [ns-sym (ns-name (the-ns n))
+        rc (ref *initial-report-counters*)]
+    (binding [*report-counters* rc
+              *run-counters* rc]
+      (do-report {:type :begin-test-ns :ns (find-ns ns-sym)})
+      (if-let [hook (ns-hook ns-sym)]
+        ((var-get hook))
+        (test-all-vars ns-sym))
+      (do-report {:type :end-test-ns :ns (find-ns ns-sym)}))
+    @rc))
 
 (defn run-all-tests
   "Runs the tests in every loaded namespace, or in those whose name matches re."

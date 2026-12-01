@@ -1,14 +1,15 @@
 ;; JVM-compatible hash engine for Jolt — Gambit target (native gsi), safe ops.
 ;;
 ;; Safe-ops port of host/chez/hasheq.ss (PSL R10 target-owned file): the SAME
-;; exported 14-procedure surface, the SAME murmur3 constants and algorithm,
+;; exported procedures, the SAME murmur3 constants and algorithm,
 ;; expressed with plain R7RS/Gambit arithmetic (bitwise-and masks, arithmetic-
 ;; shift) instead of Chez's #3% fixnum tricks. Correctness first, tuning never
 ;; (demo target).
 ;;
-;; The 14 exported procedures (the rest of the host calls exactly these):
+;; The exported procedures (the rest of the host calls exactly these):
 ;;   jolt-hasheq                    entry point: fast paths + arms + fallback
-;;   murmur3-hash-long-flat         fixnum hashing (collections.ss key-hash)
+;;   murmur3-hash-long-flat         signed fixnum hash
+;;   murmur3-hash-fixnum-u32        unsigned fixnum hash for HAMT keys
 ;;   murmur3-hash-int               int hashing (java/host-static-methods.ss)
 ;;   murmur3-hash-long              long/bignum-in-range hashing
 ;;   murmur3-hash-unencoded-chars   string-char hashing (host-static-methods)
@@ -45,10 +46,12 @@
 ;; Interpret an unsigned 32-bit value as signed 32-bit (-2^31 .. 2^31-1).
 ;; Input must already be ≤ 32 bits (u32-masked); already-signed values pass
 ;; through unchanged — same semantics as the Chez i32.
+;; Branch-free, as in the Chez build: a hash's sign bit is random, so a test on
+;; it mispredicts half the time, thirty times a long hash.
 (define-syntax i32
   (syntax-rules ()
     ((_ x) (let ((u (u32 x)))
-             (if (>= u #x80000000) (- u #x100000000) u)))))
+             (- (bitwise-xor u #x80000000) #x80000000)))))
 
 ;; 32-bit wrapping multiply via a 16-bit split. Plain arithmetic throughout;
 ;; every intermediate is ≤ 2^48, far inside Gambit's 62-bit fixnum range.
@@ -114,34 +117,48 @@
     h1))
 
 ;; Flat-inlined murmur3-hash-long for fixnums (Java Long.hasheq: two 32-bit
-;; halves, count=8; input 0 → 0).
-(define (murmur3-hash-long-flat input)
+;; halves, count=8; input 0 → 0). Every step is modulo 2^32, where signed and
+;; unsigned agree, so the chain stays unsigned and sign-extends once at the end
+;; (the Chez build's shape).
+(define-syntax mulu32
+  (syntax-rules ()
+    ((_ a b)
+     (let ((a* a) (b* b))
+       (u32 (+ (arithmetic-shift (bitwise-and (* a* (arithmetic-shift b* -16)) #xFFFF) 16)
+               (* a* (bitwise-and b* #xFFFF))))))))
+(define-syntax rotlu32
+  (syntax-rules ()
+    ((_ x n)
+     (let ((x* x))
+       (bitwise-ior (u32 (arithmetic-shift x* n)) (arithmetic-shift x* (- n 32)))))))
+(define-syntax addu32
+  (syntax-rules ()
+    ((_ a b) (u32 (+ a b)))))
+(define murmur3-mixed-high-minus-one
+  (mulu32 (rotlu32 (mulu32 #xffffffff murmur3-C1) 15) murmur3-C2))
+
+;; The HAMT consumes the unsigned hash. Clojure hash sign-extends it below.
+(define (murmur3-hash-fixnum-u32 input)
   (if (= input 0) 0
-      (let* ((low (i32 input))
-             (high (i32 (arithmetic-shift input -32)))
-             ;; --- mixK1(low): mul32(low, C1) ---
-             (k1 (mul32 low murmur3-C1))
-             (k1 (rotl32 k1 15))
-             (k1 (mul32 k1 murmur3-C2))
-             ;; --- mixH1(seed, k1) ---
-             (h1 (bitwise-xor murmur3-seed k1))
-             (h1 (rotl32 h1 13))
-             (h1 (add32 (mul32 h1 5) #xe6546b64))
-             ;; --- mixK1(high) ---
-             (k1 (mul32 high murmur3-C1))
-             (k1 (rotl32 k1 15))
-             (k1 (mul32 k1 murmur3-C2))
-             ;; --- mixH1(h1 from low, k1 from high) ---
-             (h1 (bitwise-xor h1 k1))
-             (h1 (rotl32 h1 13))
-             (h1 (add32 (mul32 h1 5) #xe6546b64))
+      (let* ((low (u32 input))
+             (high (arithmetic-shift input -32))
+             ;; --- mixK1(low), mixH1(seed = 0, k1) ---
+             (k1 (mulu32 (rotlu32 (mulu32 low murmur3-C1) 15) murmur3-C2))
+             (h1 (addu32 (mulu32 (rotlu32 k1 13) 5) #xe6546b64))
+             ;; --- mixK1(high), mixH1(h1, k1) ---
+             (k1 (cond ((= high 0) 0)
+                       ((= high -1) murmur3-mixed-high-minus-one)
+                       (else (mulu32 (rotlu32 (mulu32 (u32 high) murmur3-C1) 15) murmur3-C2))))
+             (h1 (addu32 (mulu32 (rotlu32 (bitwise-xor h1 k1) 13) 5) #xe6546b64))
              ;; --- fmix(h1, 8) ---
              (h1 (bitwise-xor h1 8))
-             (h1 (bitwise-xor h1 (urs32 h1 16)))
-             (h1 (mul32 h1 #x85ebca6b))
-             (h1 (bitwise-xor h1 (urs32 h1 13)))
-             (h1 (mul32 h1 #xc2b2ae35)))
-        (i32 (bitwise-xor h1 (urs32 h1 16))))))
+             (h1 (bitwise-xor h1 (arithmetic-shift h1 -16)))
+             (h1 (mulu32 h1 #x85ebca6b))
+             (h1 (bitwise-xor h1 (arithmetic-shift h1 -13)))
+             (h1 (mulu32 h1 #xc2b2ae35)))
+        (bitwise-xor h1 (arithmetic-shift h1 -16)))))
+(define (murmur3-hash-long-flat input)
+  (i32 (murmur3-hash-fixnum-u32 input)))
 
 ;; murmur3-hash-int for int32-range values (Java Murmur3.hashInt, count=4).
 (define (murmur3-hash-int input)
@@ -370,6 +387,74 @@
         h)))
 
 ;; ============================================================================
+;; identity hashes and the per-object caches (mirrors host/chez/hasheq.ss)
+;; ============================================================================
+
+;; A weak-eq side table hands each procedure (and each plain deftype instance —
+;; records-coll.ss) a murmured id on first hash; see the Chez file for why it is
+;; a table and not an address hash. jolt-identity-hasheq-seed! pins a deftype
+;; token's hash to its Class's before anything asks (records.ss
+;; deftype-ctor-tag-set!, a shared file — which is why these are here).
+(define proc-hasheq-tbl (make-weak-eq-hashtable))
+(define proc-hasheq-mu (make-mutex))
+(define proc-hasheq-counter 0)
+;; An id already handed out is read without the lock, as on Chez (hasheq.ss
+;; there); the locked path re-checks before it mints.
+(define (jolt-identity-hasheq p)
+  (or (hashtable-ref proc-hasheq-tbl p #f)
+      (jolt-identity-hasheq/locked p)))
+(define (jolt-identity-hasheq/locked p)
+  (jolt-with-mutex proc-hasheq-mu
+    (or (hashtable-ref proc-hasheq-tbl p #f)
+        (begin
+          (set! proc-hasheq-counter (fx+ proc-hasheq-counter 1))
+          ;; 31 bits, as HotSpot's identity hashes are (the Chez copy says why)
+          (let ((h (bitwise-and (murmur3-hash-long-flat proc-hasheq-counter) #x7fffffff)))
+            (hashtable-set! proc-hasheq-tbl p h)
+            h)))))
+(define (procedure-hasheq p) (jolt-identity-hasheq p))
+(define (jolt-identity-hasheq-seed! p h)
+  (jolt-with-mutex proc-hasheq-mu
+    (unless (hashtable-ref proc-hasheq-tbl p #f)
+      (hashtable-set! proc-hasheq-tbl p h))))
+
+;; pvec hasheq cached in the record's field, computed by leaf runs with no seq
+;; cells (collections.ss's jolt-coll-hash reads this). Plain arithmetic where
+;; the Chez copy uses its hash-fx operators — the documented per-host split.
+(define (pvec-hasheq-cached p)
+  (let ((c (pvec-hasheq p)))
+    (if (and (fixnum? c) (not (= c 0)))
+        c
+        (let ((n (pvec-count p)))
+          (let loop ((i 0) (h 1))
+            (if (= i n)
+                (let ((r (mix-coll-hash h n)))
+                  (pvec-hasheq-set! p r)
+                  r)
+                (let-values (((leaf off) (pv-leaf-for p i)))
+                  (let ((run (min (- (vector-length leaf) off) (- n i))))
+                    (let cloop ((j 0) (h h))
+                      (if (>= j run)
+                          (loop (+ i run) h)
+                          (cloop (+ j 1)
+                                 (i32 (+ (* 31 h)
+                                         (jolt-hasheq (vector-ref leaf (+ off j))))))))))))))))
+
+;; Seq hasheq, cached per HEAD object — the JVM's ASeq._hasheq. Realized cells
+;; never change, so the ordered hash of a head is fixed once computed.
+(define seq-hasheq-tbl (make-weak-eq-hashtable))
+(define seq-hasheq-mu (make-mutex))
+(define (seq-hasheq-cached x)
+  (if (or (cseq? x) (jolt-lazyseq? x))
+      (or (jolt-with-mutex seq-hasheq-mu (hashtable-ref seq-hasheq-tbl x #f))
+          (let ((h (let ((s (jolt-seq x)))
+                     (seq-hash-refuse-unbounded! s)
+                     (hash-ordered s))))
+            (jolt-with-mutex seq-hasheq-mu (hashtable-set! seq-hasheq-tbl x h))
+            h))
+      (hash-ordered (jolt-seq x))))
+
+;; ============================================================================
 ;; jolt-hasheq — the top-level dispatch (mirrors Util.hasheq).
 ;; ============================================================================
 
@@ -385,6 +470,11 @@
     ;; Fixnum: all fixnums use hashLong (count=8) matching JVM's Long.hasheq.
     ((fixnum? x) (murmur3-hash-long-flat x))
     ((string? x) (string-hasheq x))
+    ;; As on Chez: a char is in hash-fast-probes.
+    ((char? x) (char->integer x))
+    ;; A procedure hashes by identity, ahead of the arm walk as on Chez: a
+    ;; deftype token's seeded hash (deftype-ctor-tag-set!) is read here.
+    ((procedure? x) (procedure-hasheq x))
     (else
      ;; New hasheq arms (jrec via records.ss, etc.)
      (let loop ((as jolt-hasheq-arms))
@@ -443,4 +533,31 @@
                 (h (mix-coll-hash (car result) (cdr result))))
            (pset-hasheq-set! x h)
            h)))
+    ((jolt-identity-hashed? x) (jolt-identity-hasheq x))
     (else (equal-hash x))))
+
+;; A declared hashCode / hasheq (deftype, reify) returns an int on the JVM, so a
+;; long result is narrowed as Number.intValue does: (+ 2000000000 2000000000)
+;; hashes as -294967296. Applied where the method is called, never at install,
+;; so the stored procedure stays the user's own (images travel it by identity).
+(define (declared-hash-int v)
+  (cond ((and (number? v) (exact? v) (integer? v)) (i32 v))
+        ((and (flonum? v) (finite? v)) (i32 (exact (truncate v))))
+        (else v)))
+(define (call-declared-hash m x) (declared-hash-int (jolt-invoke m x)))
+
+;; A record no eq arm claims is = only to itself, so it hashes by identity (see
+;; the Chez file). Here a record is a vector tagged with its registered type id
+;; (prelude-shims.ss); equal-hash walked its fields, so an atom's hash moved
+;; with its value and a swap! lost it from any map it keyed.
+(define (jolt-identity-hashed? x)
+  (and (vector? x)
+       (fx>= (vector-length x) 1)
+       (fixnum? (vector-ref x 0))
+       (table-ref jolt-record-id-table (vector-ref x 0) #f)
+       ;; records and deftypes keep the structural hash they reach here with
+       (not (jrec? x))
+       (let loop ((as jolt-eq-arms))
+         (cond ((null? as) #t)
+               (((caar as) x x) #f)
+               (else (loop (cdr as)))))))

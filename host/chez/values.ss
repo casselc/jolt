@@ -14,6 +14,81 @@
 
 ;; --- nil ---------------------------------------------------------------------
 (define-record-type jolt-nil-t (fields) (nongenerative jolt-nil-v1))
+
+;; A java.lang.Float. Chez has one flonum, but a Float is not a Double: it
+;; prints Float.toString's digits ((float 0.1) is 0.1, its double value
+;; 0.10000000149011612), classes as java.lang.Float and hashes as
+;; Float.hashCode. So a float is a value of its own holding the single-precision
+;; value as a flonum, and arithmetic widens it to a double as the JVM does:
+;; converters.ss makes one, float.ss registers it with the numeric tower, the
+;; printer, = and hash. Defined here, ahead of every file whose numeric helpers
+;; take one, because record ops are open-coded and none may name it earlier.
+(define-record-type jfloat (fields fl) (nongenerative chez-jfloat-v1))
+;; A Float as the double it widens to; anything else unchanged.
+(define (jfloat-unbox x) (if (jfloat? x) (jfloat-fl x) x))
+
+;; A UTF-16 SURROGATE CODE UNIT as a value: what (char 0xD83D) is, and what a
+;; char[] holds for each half of an astral character it was given as units
+;; (#1454). jolt strings hold code points and every string index counts them, so
+;; a Chez char cannot be half a pair. A JVM char can, and library code depends on
+;; it: data.json decodes \uD83D\uDE00 one unit at a time and appends each to a
+;; StringBuilder. So a surrogate exists as a value OUTSIDE a string (char?, a
+;; java.lang.Character, int gives its unit back), and every place that joins
+;; text pairs a high unit with the low unit after it into the one scalar. A unit
+;; left unpaired in finished text is U+FFFD, the replacement the JDK's own UTF-8
+;; encoder writes for one. surrogates.ss registers it with class/pr/str/hash.
+;;
+;; All 2048 are made here, once, so (char n) is always the same object: = and
+;; identical? need no arm, and no two threads can race to intern one.
+(define-record-type jsurr (fields unit) (nongenerative chez-jsurr-v1))
+(define jsurr-units
+  (let ((v (make-vector 2048 #f)))
+    (do ((i 0 (fx+ i 1))) ((fx=? i 2048) v)
+      (vector-set! v i (make-jsurr (fx+ #xD800 i))))))
+(define (jolt-surrogate n) (vector-ref jsurr-units (fx- n #xD800)))
+(define (jsurr-high? x) (and (jsurr? x) (fx<? (jsurr-unit x) #xDC00)))
+(define (jsurr-low? x) (and (jsurr? x) (fx>=? (jsurr-unit x) #xDC00)))
+;; The scalar a high and a low unit (fixnums) spell.
+(define (surrogates->char hi lo)
+  (integer->char (fx+ #x10000 (fx+ (fxarithmetic-shift-left (fx- hi #xD800) 10)
+                                   (fx- lo #xDC00)))))
+;; The two units of an astral character (code point > #xFFFF), as fixnums.
+(define (astral-high-unit cp) (fx+ #xD800 (fxarithmetic-shift-right (fx- cp #x10000) 10)))
+(define (astral-low-unit cp) (fx+ #xDC00 (fxand (fx- cp #x10000) #x3FF)))
+;; A char or a unit as its 16-bit-or-wider code: the int (int c) answers.
+(define (char-or-unit->integer x) (if (char? x) (char->integer x) (jsurr-unit x)))
+(define jolt-replacement-char (integer->char #xFFFD))
+(define jolt-replacement-string (string jolt-replacement-char))
+
+;; Has a second OS thread ever been started? #f until the first fork-thread
+;; (lazy-bridge.ss shadows it to flip this), never #f again. The lock-free
+;; paths that are only unsafe under real concurrency — a lazy node's first
+;; force (seq.ss), the metadata table's read (natives-meta.ss) — skip their
+;; fences and claims while it is #f. Defined here, in the first shared file,
+;; because seq.ss and natives-meta.ss load long before lazy-bridge.ss and read
+;; it as soon as they run.
+(define jolt-mt? #f)
+(define (jolt-mark-mt!) (set! jolt-mt? #t))
+
+;; A fixnum's decimal text. Chez's number->string is (format "~d" x): the
+;; general formatter, ~230 ns for a fixnum, and its control-string cache sits
+;; under one process-wide mutex, so eight threads rendering integers ran 17x
+;; slower per thread than one. str, the printer and Long/toString render a
+;; fixnum through this; a bignum still goes to number->string. The most
+;; negative fixnum has no fixnum magnitude, so it is the one value rendered
+;; through number->string.
+(define (jolt-fixnum->string n)
+  (if (fx=? n 0)
+      "0"
+      (let* ((neg? (fx<? n 0))
+             (m (if neg? (- n) n)))           ; generic: the most negative fixnum's
+        (if (not (fixnum? m))                 ; magnitude is not a fixnum
+            (number->string n)
+            (let* ((len (if neg? (fx+ 1 (fx-decimal-length m)) (fx-decimal-length m)))
+                   (s (make-string len #\-)))
+              (fx-fill-digits! s m len)
+              s)))))
+
 (define jolt-nil (make-jolt-nil-t))
 ;; SPLICED, not called. Chez compiles each top-level form on its own -- verified:
 ;; (define (f x) (fx+ x 1)) (define (g y) (f y)) in one compiled file, then
@@ -48,6 +123,121 @@
   (syntax-rules ()
     ((_ e) (not (jolt-nil-t? e)))
     ((_ e ...) (jolt-some?-fn e ...))))
+
+;; --- collection record layouts -------------------------------------------------
+;; The records behind jolt's collections are defined HERE, in the first shared
+;; file, rather than beside their operations. A generated predicate or accessor
+;; is open-coded only in forms compiled after its definition
+;; (scheme-adapter-runtime.ss define-record-type), and jolt=, jolt-hash and
+;; hasheq.ss dispatch on every one of these types before collections.ss, seq.ss,
+;; records.ss and lazy-bridge.ss load. A reference compiled earlier still works,
+;; through the variable, but as a call on every arm. test/chez/record-inline-
+;; test.ss pins the order: the dispatch files name no record op defined in a
+;; file that loads after them. The constructors that fill defaults (mk-pvec,
+;; make-pmap, make-pset, fresh-empty-list, make-jrec) stay with the operations.
+;;
+;; Every layout below travels raw in a state image, so each is image-format
+;; surface: a field change is a new nongenerative tag plus a legacy arm in
+;; state-image.ss.
+
+;; persistent vector (collections.ss): cnt elements in a 32-way trie (root,
+;; height = shift bits) plus a tail chunk; `ent` is the vector's kind (plain /
+;; map entry / subvec); `hasheq` caches the structural hash (0 = unset); `meta`
+;; is the vector's metadata, jolt-nil or a map -- PersistentVector's _meta.
+;; natives-meta.ss owns every read and write of the meta slot (it is written
+;; only on an instance nobody else holds yet; see coll-meta-set! there).
+;; chez-pvec-v3 (no meta slot) restores through state-image.ss's legacy arm.
+(define-record-type (pvec %mk-pvec pvec?)
+  (fields cnt shift root tail ent (mutable hasheq) (mutable meta)) (nongenerative chez-pvec-v4))
+
+;; persistent map (collections.ss): `root` is a slot vector in array mode or an
+;; hnode in hash mode, `cnt` the entry count, `hasheq` the cached hash, `meta`
+;; the map's metadata (natives-meta.ss owns the slot, as for pvec). The two
+;; previous generations (chez-pmap-v5: root cnt hasheq; chez-pmap-v4: root cnt
+;; order hasheq all-kw, a trie root plus an order list) restore through
+;; state-image.ss's legacy arm.
+(define-record-type (pmap %mk-pmap pmap?)
+  (fields root cnt (mutable hasheq) (mutable meta)) (nongenerative chez-pmap-v6))
+
+;; persistent set (collections.ss): `m` is the backing hash-mode pmap; `hasheq`
+;; and `meta` as for pvec/pmap. chez-pset-v2 (no meta slot) restores through
+;; state-image.ss's legacy arm.
+(define-record-type (pset %mk-pset pset?)
+  (fields m (mutable hasheq) (mutable meta)) (nongenerative chez-pset-v3))
+
+;; seq cell (seq.ss): the head; the tail, ONE published word (slot 1, see seq.ss
+;; seq-tail-realized?, which a claim compare-and-swaps); the cell's kind (sk-* in
+;; seq.ss); and its metadata, jolt-nil or a map -- the reference's Cons carries
+;; _meta too (natives-meta.ss owns the slot; written only on a cell nobody else
+;; holds yet). Four fields, 48 bytes: the reference's Cons is 32, and this was 80
+;; -- a forced? mirror for the image, a claim lock and three chunk fields on every
+;; cell of every seq, which writ's prover allocated half a terabyte of.
+;; A cell that walks a vector or a chunk is the cseqv subtype, carrying cvec, ci
+;; and crest (cseq-cvec and co. answer #f / 0 for a plain cell). chez-cseq-v7
+;; (head tail forced? kind cvec ci crest lock meta) and chez-cseq-v6 restore
+;; through state-image.ss's legacy arm.
+(define-record-type cseq
+  (fields head (mutable tail) kind (mutable meta))
+  (nongenerative chez-cseq-v8))
+(define-record-type (cseqv make-cseqv cseqv?)
+  (parent cseq) (fields cvec ci crest)
+  (nongenerative chez-cseqv-v1) (sealed #t))
+;; A cell that knows how many elements it heads is the cseqn subtype, carrying
+;; cnt (this cell included): a PersistentList node (PersistentList._count), a
+;; StringSeq / ArraySeq / APersistentVector$RSeq cell (their count() is the
+;; backing length less the index), and any chain built whole from a Scheme list.
+;; jolt-count answers it in O(1) and seq=? compares two of them by count before
+;; walking. One more field costs nothing in Chez: a cseq is 40 bytes of fields and
+;; header padded to 48, and a cseqn fills that padding. A cell whose tail is lazy
+;; or unknown (a Cons, a lazy seq's cell) is never one -- its length is not known
+;; without walking.
+(define-record-type (cseqn make-cseqn cseqn?)
+  (parent cseq) (fields cnt)
+  (nongenerative chez-cseqn-v1) (sealed #t))
+;; Macros, so they inline as the record accessors they replace did: several sit
+;; on the step of every vector walk.
+(define-syntax cseq-cvec (syntax-rules () ((_ s) (let ((x s)) (and (cseqv? x) (cseqv-cvec x))))))
+(define-syntax cseq-ci (syntax-rules () ((_ s) (let ((x s)) (if (cseqv? x) (cseqv-ci x) 0)))))
+(define-syntax cseq-crest (syntax-rules () ((_ s) (let ((x s)) (and (cseqv? x) (cseqv-crest x))))))
+
+;; The empty seq (Clojure's empty list ()), distinct from nil. Its one field is
+;; its metadata, jolt-nil or a map (EmptyList extends Obj): a metadata-bearing ()
+;; -- an `empty`/`pop`/`with-meta` result -- is a fresh instance, so the shared
+;; jolt-empty-list (seq.ss) never carries any. A fielded record is also what
+;; keeps Chez from interning every () into one object. natives-meta.ss owns the
+;; slot; empty-list-v2 restores through state-image.ss's legacy arm.
+(define-record-type empty-list-t (fields (mutable meta)) (nongenerative empty-list-v3))
+
+;; deferred seq node (lazy-bridge.ss): `thunk` is the node's ONE published word
+;; (the thunk until the node is forced, then the seq, the next node, or -- from an
+;; older image -- a lazyseq-fail); `val` what to run again if a force is cut short
+;; (lazyseq-take-call!), cleared once the answer is published; `lock` the claim
+;; lock (slot 2, lazy-bridge.ss jolt-lazyseq-lock-index); `meta` is LazySeq's
+;; _meta (natives-meta.ss owns the slot; written only on a node nobody else holds
+;; yet). jolt-lazyseq-v3 (thunk val realized? error? lock meta: two mirrors of the
+;; word, written for the image on every force) and v2 restore through
+;; state-image.ss's legacy arm.
+(define-record-type jolt-lazyseq
+  (fields (mutable thunk) (mutable val) (mutable lock) (mutable meta))
+  (nongenerative jolt-lazyseq-v4))
+
+;; deftype/defrecord instance base (records.ss): `desc` the type descriptor,
+;; `ext` the extension map, `hasheq` the defrecord __hasheq slot generalized to
+;; the family -- 0 = unset; a defrecord caches its structural hash here, a plain
+;; deftype its identity hash, and a type with a declared hasheq/hashCode never
+;; fills it (records-coll.ss jrec-hasheq-slow); `meta` the instance's metadata,
+;; jolt-nil for none -- a record's IObj _meta, the slot the collections have
+;; (natives-meta.ss owns it, and writes it only on an instance nobody else holds
+;; yet). It used to live in the weak identity side table, where attaching it cost
+;; ~500 ns a record (a weak-table insert under a lock) and every record that had
+;; any was a weak entry for the collector: rewrite-clj attaches position meta to
+;; every node it reads (#1713). The fielded children jrec1..8 and the spill type
+;; jrec* (records.ss define-jrec-family) inherit these four fields, so desc-keyed
+;; dispatch stays uniform across the family. chez-jrec-v5 (no meta) and older
+;; restore through state-image.ss's legacy jrec arm.
+(define-record-type (jrec make-jrec0 jrec?)
+  (fields (immutable desc) (immutable ext) (mutable hasheq) (mutable meta))
+  (nongenerative chez-jrec-v6))
 
 ;; --- the exit-only-cleanup marker --------------------------------------------
 ;; A fiber park is a continuation escape that is NOT an exit — the computation
@@ -268,6 +458,16 @@
       (make-symbol-t (intern-symbol-string ns) name meta #f #f)))
 (define (jolt-symbol ns name) (make-symbol-t/pooled ns name jolt-nil))
 (define (jolt-symbol/meta ns name meta) (make-symbol-t/pooled ns name meta))
+;; A symbol clojure.core/symbol builds at run time from strings (#1713). Its
+;; strings are NOT pooled. The JVM's Symbol.intern does not .intern() them
+;; either: only a class file's literals are interned, so (identical? (name
+;; (symbol s)) (name (symbol s))) is false there, while two quoted '?a share
+;; a name, which jolt-symbol keeps. Pooling cost tools.reader ~95 ns per
+;; symbol it read: a front-cache miss and insert, then the pool probe, for a
+;; string made a moment before and never seen again. Equality falls back to
+;; string=? (jolt=2-sym), and the hash finds the name's memo cell when the
+;; symbol is first hashed (hasheq.ss symbol-hasheq). NS is #f or a string.
+(define (jolt-symbol/unpooled ns name) (make-symbol-t ns name jolt-nil #f #f))
 
 ;; ns/name identical means the hasheq is identical, so a symbol rebuilt only to
 ;; change its metadata inherits the cache instead of recomputing it. with-meta on
@@ -332,31 +532,41 @@
 ;; defined in hasheq.ss which loads after this file — the probes are evaluated
 ;; at registration time, when the whole runtime is loaded.
 (define (eq-fast-probes)
-  (list (cons 0 1) (cons 1.5 2.5)
-        (cons (keyword #f "a") (keyword #f "b"))
-        (cons (jolt-symbol #f "a") (jolt-symbol #f "b"))
-        (cons "s1" "s2")
-        ;; Two base scalars of DIFFERENT kinds, and nil against anything, are
-        ;; answered ahead of the walk too (jolt=2's base-scalar clause), so an
-        ;; arm that would claim such a pair is refused for the same reason. The
-        ;; JVM's Util.equiv has no extension point here either: a Keyword is
-        ;; never equal to a String, a Long never to a Double, nil only to nil.
-        ;; The number pairs cover the exactness-aware number clause that moved
-        ;; up with them (bignum and ratio pairs used to reach the arms).
-        (cons (keyword #f "a") "a") (cons "a" (jolt-symbol #f "a"))
-        (cons (keyword #f "a") jolt-nil) (cons jolt-nil 0) (cons jolt-nil "s")
-        (cons 1 2.5) (cons #t (keyword #f "a")) (cons #\a "a") (cons 0 #f)
-        (cons (expt 2 70) (expt 2 71)) (cons 1/2 1/3) (cons #\a #\b) (cons #t #f)
-        ;; jolt's own collection types, now answered ahead of the walk. All
-        ;; THREE that jolt=2 hoists must be probed — a hoisted type missing from
-        ;; here is one whose arms register happily and are then silently dead.
-        (cons (jolt-vector 1) (jolt-vector 2))
-        (cons (jolt-hash-map (keyword #f "a") 1) (jolt-hash-map (keyword #f "a") 2))
-        (cons (jolt-hash-set 1) (jolt-hash-set 2))
-        ;; procedures: fn equality is identity, answered ahead of the walk (a
-        ;; collision-bucket compare of fn-keyed map keys paid the whole arm
-        ;; walk per entry) — so no arm may claim one.
-        (cons car cdr)))
+  (append
+   (list (cons 0 1) (cons 1.5 2.5)
+         (cons (keyword #f "a") (keyword #f "b"))
+         (cons (jolt-symbol #f "a") (jolt-symbol #f "b"))
+         (cons "s1" "s2")
+         ;; Two base scalars of DIFFERENT kinds, and nil against anything, are
+         ;; answered ahead of the walk too (jolt=2's base-scalar clause), so an
+         ;; arm that would claim such a pair is refused for the same reason. The
+         ;; JVM's Util.equiv has no extension point here either: a Keyword is
+         ;; never equal to a String, a Long never to a Double, nil only to nil.
+         ;; The number pairs cover the exactness-aware number clause that moved
+         ;; up with them (bignum and ratio pairs used to reach the arms).
+         (cons (keyword #f "a") "a") (cons "a" (jolt-symbol #f "a"))
+         (cons (keyword #f "a") (jolt-vector 1)) (cons (keyword #f "a") car)
+         (cons (keyword #f "a") jolt-nil) (cons jolt-nil 0) (cons jolt-nil "s")
+         (cons 1 2.5) (cons #t (keyword #f "a")) (cons #\a "a") (cons 0 #f)
+         (cons (expt 2 70) (expt 2 71)) (cons 1/2 1/3) (cons #\a #\b) (cons #t #f)
+         ;; jolt's own collection types, now answered ahead of the walk. All
+         ;; THREE that jolt=2 hoists must be probed — a hoisted type missing from
+         ;; here is one whose arms register happily and are then silently dead.
+         (cons (jolt-vector 1) (jolt-vector 2))
+         (cons (jolt-hash-map (keyword #f "a") 1) (jolt-hash-map (keyword #f "a") 2))
+         (cons (jolt-hash-set 1) (jolt-hash-set 2))
+         ;; ...and each of the three against a base scalar, either order
+         (cons (jolt-vector 1) "s") (cons (keyword #f "a") (jolt-vector 1))
+         (cons (jolt-hash-map (keyword #f "a") 1) 0) (cons #\a (jolt-hash-map (keyword #f "a") 1))
+         (cons (jolt-hash-set 1) (jolt-symbol #f "a")) (cons #t (jolt-hash-set 1))
+         ;; procedures: fn equality is identity, answered ahead of the walk (a
+         ;; collision-bucket compare of fn-keyed map keys paid the whole arm
+         ;; walk per entry) — so no arm may claim one.
+         (cons car cdr))
+   ;; two jrecs (jolt=2's jrec-pair=? clause). records.ss builds the probe after
+   ;; the earliest arms register; those are checked by the dispatch-caches unit
+   ;; row after boot instead (probe-if-available).
+   (probe-if-available (lambda () (cons jrec-fast-type-probe jrec-fast-type-probe)))))
 (define (eq-arm-reject-fast-type! who pred)
   (reject-fast-type-claim! who
                            (lambda (probe) (pred (car probe) (cdr probe)))
@@ -409,6 +619,14 @@
             (memory-order-release)
             (set! eq-scalar-arm-snapshot next)
             arms)))))
+;; At the END of the walk, for a family of rare values (the arms run newest first).
+;; Published under the same metadata lock as the other registrations.
+(define (register-eq-arm-last! pred handler)
+  (eq-arm-reject-fast-type! 'register-eq-arm-last! pred)
+  (jolt-with-mutex eq-domain-metadata-mu
+    (let ((next (append jolt-eq-arms (list (cons pred handler)))))
+      (memory-order-release)
+      (set! jolt-eq-arms next))))
 (define (jolt=2-base a b)
   (cond
     ((and (jolt-nil? a) (jolt-nil? b)) #t)
@@ -449,10 +667,22 @@
 ;; bypasses it too, so eq? alone would answer #f for two symbols that are equal.
 ;; So the fast case is a pointer compare and the correct case is still a compare
 ;; of the contents.
+;; X is a value whose = against a base scalar (base-scalar? below) Util.equiv
+;; settles by kind, with nothing to ask: a base scalar itself, or one of jolt's
+;; own vector, map and set types, whose equiv is false against anything that is
+;; not a collection. A deftype, a reify, a host object, a fn is NOT here: those
+;; are what the arm registry asks (#1769). Syntax so jolt=2/i (rt.ss) tests it
+;; inline; X must be a variable. Every pair it settles is in eq-fast-probes.
+(define-syntax eq-kind-settled?
+  (syntax-rules ()
+    ((_ x) (or (fixnum? x) (jolt-nil? x) (keyword-t? x) (string? x) (char? x)
+               (boolean? x) (symbol-t? x) (number? x) (pvec? x) (pmap? x) (pset? x)))))
 (define (jolt=2 a b)
   (cond ((and (fixnum? a) (fixnum? b)) (= a b))
         ((and (flonum? a) (flonum? b)) (= a b))
-        ((and (eq? a b) (not (number? a))) #t)
+        ;; a Float NaN is unequal to itself, as a double NaN is (the clause above):
+        ;; a jfloat is a box, so identity alone would call it equal
+        ((and (eq? a b) (not (number? a))) (not (and (jfloat? a) (nan? (jfloat-fl a)))))
         ;; Two keywords, and two strings, answer HERE rather than after the arm
         ;; walk. Both pairs are already in eq-fast-probes, so the registry REFUSES
         ;; an arm that would claim them (eq-arm-reject-fast-type!) — that guard is
@@ -470,6 +700,9 @@
         ;; once its own libraries had registered their arms.
         ((and (keyword-t? a) (keyword-t? b)) (eq? a b))  ; interned; eq? settled it above
         ((and (string? a) (string? b)) (string=? a b))
+        ;; Chars are immediates, so once eq? has failed they differ. No arm may claim
+        ;; a char pair (eq-fast-probes).
+        ((and (char? a) (char? b)) #f)
         ((and (symbol-t? a) (symbol-t? b))
          (let ((nsa (symbol-t-ns a)) (nsb (symbol-t-ns b))
                (na (symbol-t-name a)) (nb (symbol-t-name b)))
@@ -495,6 +728,17 @@
         ;; EQUAL case); answering the unequal case here keeps a fn-keyed map's
         ;; bucket scan off the arm walk. The pair is in eq-fast-probes.
         ((and (procedure? a) (procedure? b)) #f)
+        ;; two deftype/record values: the record arm's own decision, answered
+        ;; ahead of the walk it sat at the end of (records-coll.ss jrec-equiv=?,
+        ;; loads later — runtime forward ref). The pair is in eq-fast-probes.
+        ((and (jrec? a) (jrec? b)) (jrec-equiv=? a b))
+        ;; one of jolt's own vector, map or set types against a base scalar, in
+        ;; either order: Util.equiv asks the collection's equiv, which is false
+        ;; against a non-collection, so nothing else is asked. (= v "s") used
+        ;; to walk every arm to reach jolt=2-base's sequential clause. The pairs
+        ;; are in eq-fast-probes.
+        ((and (or (pvec? a) (pmap? a) (pset? a)) (base-scalar? b)) #f)
+        ((and (or (pvec? b) (pmap? b) (pset? b)) (base-scalar? a)) #f)
         ;; nil is equal only to nil (the eq? clause above answered that pair),
         ;; and two base scalars of different kinds are never equal. Both used to
         ;; reach jolt=2-base only AFTER every registered arm had been asked —
@@ -506,7 +750,31 @@
         ;; Boolean equality is by kind. Numbers keep the exactness-aware
         ;; compare of jolt=2-base. Every pair answered here is in
         ;; eq-fast-probes, so the registry refuses an arm that would claim one.
-        ((or (jolt-nil? a) (jolt-nil? b)) #f)
+        ;; nil on the LEFT is Util.equiv's k1 == null: false without asking k2.
+        ;; nil on the right is k1.equiv(nil) when k1 is a collection and
+        ;; k1.equals(nil) otherwise, so a deftype or a reify that declares its
+        ;; own equality answers for itself (#1769); every other type's equals
+        ;; is false against null.
+        ((jolt-nil? a) #f)
+        ((jolt-nil? b) (cond ((jrec? a) (jrec-equiv=? a b))
+                             ((reify-declares-eq? a) (reify-equiv=? a b))
+                             (else #f)))
+        ;; A keyword equals only itself (Keyword.equals is identity, and the eq?
+        ;; clause above answered that), unless the other operand is a type
+        ;; whose own equiv Util.equiv asks when it is a collection: a deftype
+        ;; or a reify (#1769). Anything else -- a host object (a Class token, a
+        ;; stream), one of jolt's own collections, a fn -- is never equal to a
+        ;; keyword. A multimethod table keyed by both classes and keywords
+        ;; compares the two kinds on every bucket collision, and each compare
+        ;; walked every registered arm (about 1 us). The pairs are probed
+        ;; (eq-fast-probes here, the jhost one by the dispatch-caches unit row
+        ;; after boot), so no arm may claim one. reify-declares-eq? is defined
+        ;; in records-dispatch.ss, which loads later: a runtime forward ref.
+        ((and (keyword-t? a) (not (jrec? b)) (not (reify-declares-eq? b))) #f)
+        ;; jolt-host-object? is a procedure host-static.ss defines over its
+        ;; jhost record: a forward reference to a record op is refused here
+        ;; (record-inline-test), a call resolved at run time is not.
+        ((and (keyword-t? b) (jolt-host-object? a)) #f)
         ((and (base-scalar? a) (base-scalar? b))
          (cond ((and (number? a) (number? b)) (and (eq? (exact? a) (exact? b)) (= a b)))
                ((and (char? a) (char? b)) (char=? a b))
@@ -543,7 +811,7 @@
 ;; rt.ss loads after this file. Every arm registers later still.
 (define (hash-fast-probes)
   (append
-   (list jolt-nil (keyword #f "k") (jolt-symbol #f "s") 0 "s"
+   (list jolt-nil (keyword #f "k") (jolt-symbol #f "s") 0 "s" #\c
          ;; as in eq-fast-probes: every type jolt-hash / jolt-hasheq answers
          ;; ahead of the walk, sets included. Procedures hash by identity
          ;; (procedure-hasheq, hasheq.ss) ahead of the walk too.
@@ -559,13 +827,26 @@
 (define (register-hash-arm! pred handler)
   (hash-arm-reject-fast-type! 'register-hash-arm! pred)
   (set! jolt-hash-arms (cons (cons pred handler) jolt-hash-arms)))
+;; At the END of the walk, for a family of rare values (the arms run newest first).
+(define (register-hash-arm-last! pred handler)
+  (hash-arm-reject-fast-type! 'register-hash-arm-last! pred)
+  (set! jolt-hash-arms (append jolt-hash-arms (list (cons pred handler)))))
 (define (jolt-hash-base x)
   ;; Delegate to jolt-hasheq for all scalars; sequential/coll handled by
   ;; seq-hash / jolt-coll-hash which now use the Murmur3 mixers from hasheq.ss.
+  ;; Only jolt-hash calls this, once its arms have all passed on x, and x is none
+  ;; of the types jolt-hasheq answers ahead of its walks (jolt-hash answered
+  ;; those, and the sequentials above). So jolt-hasheq's route for x is its own
+  ;; arms, then jolt-hash-arms again, then the fallback: the second walk of
+  ;; jolt-hash-arms is skipped here, as it can only miss again. It was a third
+  ;; of the hash of a host object no arm claims ((hash (Object.))).
   (cond
     ((jolt-sequential? x) (seq-hash x))
     ((jolt-coll? x) (jolt-coll-hash x))
-    (else (jolt-hasheq x))))
+    (else (let loop ((as jolt-hasheq-arms))
+            (cond ((null? as) (jolt-hasheq-fallback x))
+                  (((caar as) x) ((cdar as) x))
+                  (else (loop (cdr as))))))))
 (define (jolt-hash x)
   ;; Fast path for common types: skip the arm walk entirely.
   (cond ((jolt-nil? x) 0)
@@ -573,6 +854,7 @@
         ((symbol-t? x) (jolt-hasheq x))
         ((fixnum? x) (jolt-hasheq x))
         ((string? x) (jolt-hasheq x))
+        ((char? x) (jolt-hasheq x))
         ;; identity hasheq (hasheq.ss loads later; resolved at call time), in
         ;; hash-fast-probes so no arm may claim a procedure.
         ((procedure? x) (jolt-hasheq x))
@@ -596,3 +878,14 @@
                 (cond ((null? as) (jolt-hash-base x))
                       (((caar as) x) ((cdar as) x))
                       (else (loop (cdr as))))))))
+
+;; A multimethod (multimethods.ss holds everything that works on one). The type
+;; is defined here, ahead of seq.ss, so the fixed-arity invokes there test a
+;; multifn with the open-coded predicate (#1713): a multifn reached through a
+;; var is not a procedure, and a call to it used to fall through to the
+;; variadic jolt-invoke. A record op named before its type is defined compiles
+;; as a variable call instead (the recordinline gate).
+(define-record-type jolt-multifn
+  (fields name dispatch-fn methods default hierarchy prefers
+          cache (mutable cache-epoch) (mutable cache-hier) (mutable icache))
+  (nongenerative jolt-multifn-v3))

@@ -26,6 +26,14 @@
   positioned raise. Narrowing one of these to its own kind is always an
   improvement; nothing depends on it staying general."
 
+ :read/eof
+ "The input ended inside a form: an unclosed collection, string, regex or
+  character literal, or a reader macro (`'`, `#_`, `^`, a `#tag`) with nothing
+  after it. A `RuntimeException` on both runtimes. Read from a
+  `LineNumberingPushbackReader`, it is the cause of a
+  `LispReader$ReaderException` that stands past the end of the input, and an
+  unclosed collection's message names the line it opened on."
+
  :read/invalid-token
  "A token that is not a valid symbol or keyword: a leading or trailing slash, a
   bare `:` or `::`, or a keyword name beginning with a colon (`:::c`)."
@@ -58,16 +66,33 @@
  "A map literal with an odd number of forms, so some key has no value."
 
  :analyze/invalid-def
- "A `def` whose first argument is not a symbol."
+ "A `def` whose first argument is not a symbol, or one with too few or too many
+  arguments: a name, then an optional docstring and an optional value."
 
  :analyze/invalid-binding
- "A `let*`/`loop*` binding whose left-hand side is not a symbol. Destructuring is
-  a macro over these, so a pattern that reaches the special form directly is one
-  the desugarer did not rewrite."
+ "A `let*`/`loop*`/`letfn*` whose bindings are not a vector of pairs, or a
+  binding whose left-hand side is not a symbol. Destructuring is a macro over
+  these, so a pattern that reaches the special form directly is one the desugarer
+  did not rewrite."
+
+ :analyze/invalid-ns-form
+ "An `ns` form with something other than a symbol as its name, or, after the
+  optional docstring and attr-map, anything but a reference clause. An unescaped
+  quote in a docstring splits the docstring this way."
 
  :analyze/invalid-fn-parameters
  "A `fn*` parameter list that is not a vector of symbols, or a rest parameter
   that is not a symbol."
+
+ :analyze/invalid-fn-arities
+ "A multi-arity `fn*` whose clauses cannot be told apart by argument count: more
+  than one variadic clause, two fixed clauses of the same count, or a fixed clause
+  taking more arguments than the variadic clause requires."
+
+ :analyze/duplicate-method
+ "A `deftype`, `defrecord` or `reify` that declares one method twice: the same
+  name, argument count and parameter type hints, in one protocol or across two.
+  The JVM refuses the class with a ClassFormatError; the message is its."
 
  :analyze/invalid-if
  "An `if` with fewer than two or more than three arguments."
@@ -80,12 +105,19 @@
  "A `recur` that cannot reach its target: no enclosing loop or fn, the wrong
   argument count, across a `try`, or outside tail position."
 
+ :analyze/invalid-throw
+ "A `throw` with no argument, or with more than one."
+
  :analyze/invalid-set
- "A `set!` whose target is not an assignable place — a local, a non-var, or a
-  form that is neither a symbol nor a field access."
+ "A `set!` that is not (set! target val), or whose target is not an assignable
+  place — a local, a non-var, or a form that is neither a symbol nor a field
+  access."
 
  :analyze/invalid-var-reference
  "A `var` special form whose argument is not a symbol."
+
+ :analyze/invalid-load-time-value
+ "A `jolt.host/load-time-value` form with other than one expression."
 
  :analyze/unresolved-var
  "A `var` special form naming a var that does not exist."
@@ -94,28 +126,54 @@
  "A symbol that names neither a local, an interned var, nor an imported class.
   Carries :symbol, :suggestions and :ns alongside the position."
 
+ :analyze/type-error
+ "A call that can never succeed: a core op handed an argument PROVEN to be a
+  type it throws on (`(+ \"s\" 1)`, `(count :a)`, a local a `string?` test
+  narrowed passed to `inc`), or a value proven not to be a function called as
+  one. Only literals and what the compiler proves from them feed it, never a
+  type hint, a var's value or a caller, so it rejects nothing that could run.
+  A call inside a `try` that catches is a warning instead (a `thrown?`
+  assertion is a valid reason to write it). Carries :errors, one entry per
+  such call in the form."
+
  :analyze/unknown-namespace
  "A qualified symbol whose namespace half is namespace-shaped — dotted, with a
   lowercase segment after the last dot — and names no loaded namespace at all: a
   missing `require`, or a typo in the namespace part. The JVM reports the same
-  thing, as `No such namespace`. Two neighbouring cases are deliberately NOT
-  this error, and both report at the call instead. A LOADED namespace missing
-  only the var stays late-bound, because that is how jolt-core reaches its host
-  contract (`jolt.host/…`) across boots that load different host files; its
-  compile-time guard is the static one in `host/chez/jolt-host-manifest.txt`, and
-  the miss reads `No such var: ns/name`. And a name with no dot (`str/join`) may
-  be an `:import`-ed class short name whose provider has not autoloaded yet.
-  Carries :symbol, :namespace and :ns alongside the position."
+  thing, as `No such namespace`. A LOADED namespace missing only the var is
+  :analyze/no-such-var instead. A Capitalized name with no dot (`Nope/foo`) is
+  deliberately NOT this error and reports at the call: it may be an
+  `:import`-ed class short name whose provider has not autoloaded yet. Carries
+  :symbol, :namespace and :ns alongside the position."
+
+ :analyze/no-such-var
+ "A qualified symbol whose namespace half, an alias or a namespace name, names a
+  loaded namespace that has no such var: `No such var: s/nope`, as the JVM's
+  Compiler.resolveIn reports it. Raised where a form runs as soon as it compiles
+  (load, require, eval, the REPLs). The walks that analyze without running (the
+  seed mint, `jolt build` inference) keep such a reference late-bound, since the
+  var may be defined before the code runs, and so does `jolt.host` everywhere:
+  which of its vars exist depends on the host files a boot loaded, and its
+  compile-time guard is the static one in `host/chez/jolt-host-manifest.txt`.
+  Carries :symbol, :namespace (the namespace the alias names) and :ns alongside
+  the position."
 
  :analyze/invalid-member-access
  "A host interop form that does not parse: (. target member ...), (.method
   target ...) or (.-field target) with a missing or non-symbol member."
 
- :analyze/invalid-method-reference
- "A qualified instance method (Class/.method) used as a value rather than called."
+ :analyze/ambiguous-method
+ "A host method call on a receiver whose class the compiler knows, with
+  arguments that fit two of its overloads and neither more specifically: `More
+  than one matching method found: update` for `(.update crc nil)`, as the JVM's
+  Compiler.getMatchingParams refuses it."
 
  :analyze/invalid-macro-value
  "A macro's var used as a value. Macros exist only at compile time."
+
+ :analyze/private-var
+ "A reference to another namespace's ^:private var — as a value, a call head or
+  a macro. (var ns/name) is exempt. Carries :symbol, the var's qualified name."
 
  :analyze/invalid-arity
  "A special form applied to the wrong number of arguments."
@@ -154,6 +212,15 @@
 
  :ffi/invalid-signature
  "A foreign-fn or foreign-callable form whose shape does not parse."
+
+ :analyze/invalid-native-region
+ "A jolt.native/__region form whose shape does not parse (the native macro emits it)."
+
+ :native/invalid-region
+ "A `jolt.native` region, `defnative` helper or `defextern` the region compiler
+  rejects: a form or call regions do not support, a type it cannot infer, an
+  array used after it was given away or let escape, a bad `:specialize` or
+  `:header`."
 
  :analyze/internal-failure
  "Anything else raised while analyzing a form, carrying the position of the

@@ -8,8 +8,9 @@
 ;; macro in this set is a STRICT fast-path wrapper over runtime helpers that
 ;; are unit globals visible from eval'd code — so same-named functions are
 ;; semantically identical (the macro buys inlining, which the interpretation
-;; path forgoes anyway). Hand-maintained against seq.ss's macro region
-;; (~lines 440-612); the gambitkernel/gambiteval gates catch drift.
+;; path forgoes anyway). The set is derived by host/gambit/eval-twins-check.sh
+;; (make gambittwins): every call-position macro the emitter can write has a
+;; twin here, or the gate names it.
 ;;
 ;; Registration is (eval '(define ...) (interaction-environment)) per form —
 ;; eval'd, not unit-defined, so the definitions land where eval'd emitted code
@@ -18,6 +19,20 @@
 (define-syntax %eval-fn
   (syntax-rules ()
     ((_ form) (eval 'form (interaction-environment)))))
+
+;; the spliced predicates (values.ss / rt-core.ss, macros since 2026-08-28):
+;; every `if` on a non-boolean test and every catch clause in eval'd code
+;; reads jolt-truthy? as a function — unbound, (try (/ 1 0) (catch …)) died on
+;; the catch. The -fn twins are the macros' own fallbacks.
+(%eval-fn (define (jolt-nil? x) (jolt-nil?-fn x)))
+(%eval-fn (define (jolt-some? x) (jolt-some?-fn x)))
+(%eval-fn (define (jolt-truthy? x) (jolt-truthy?-fn x)))
+(%eval-fn (define (jolt-not x) (jolt-not-fn x)))
+;; identical? and identity are spliced the same way (natives-seq.ss / seq.ss);
+;; eval-twins-check.sh (make gambittwins) derives this set from the op
+;; registry, so a newly spliced op cannot be missed here again.
+(%eval-fn (define (jolt-identical? a b) (jolt-identical?-fn a b)))
+(%eval-fn (define (jolt-identity x) (jolt-identity-fn x)))
 
 ;; checked arithmetic: fold the 2-arg fast path (+/-/* when both are numbers,
 ;; else the jolt-add/sub/mul dispatch) exactly like the macro chains
@@ -97,6 +112,11 @@
                           (if (null? r) acc (loop (jolt-max2 acc (car r)) (cdr r))))))))
 (%eval-fn (define (jolt-n-inc a) (if (number? a) (+ a 1) (jolt-inc a))))
 (%eval-fn (define (jolt-n-dec a) (if (number? a) (- a 1) (jolt-dec a))))
+;; Chez's open-coded spellings of nth and neg? (rt.ss jolt-nth/i, jolt-neg?/i):
+;; the back end emits them only for Chez, but they are call-position heads of
+;; its tables, so they get twins with their macros' fallback answers.
+(%eval-fn (define (jolt-nth/i c k . d) (apply jolt-nth c k d)))
+(%eval-fn (define (jolt-neg?/i x) (jolt-neg? x)))
 
 ;; long ops: the range check calls the same unit globals the macro used
 (%eval-fn (define (jolt-l-check r)
@@ -114,16 +134,29 @@
 (%eval-fn (define (jolt-l= a b) (= a b)))
 (%eval-fn (define (jolt-l-min a b) (min a b)))
 (%eval-fn (define (jolt-l-max a b) (max a b)))
-(%eval-fn (define (jolt-l-quot a b) (quotient a b)))
-(%eval-fn (define (jolt-l-rem a b) (remainder a b)))
-(%eval-fn (define (jolt-l-mod a b) (modulo a b)))
+(%eval-fn (define (jolt-l-quot a b) (if (eqv? b 0) (jolt-l-div0-throw) (quotient a b))))
+(%eval-fn (define (jolt-l-rem a b) (if (eqv? b 0) (jolt-l-div0-throw) (remainder a b))))
+(%eval-fn (define (jolt-l-mod a b) (if (eqv? b 0) (jolt-div0-throw) (modulo a b))))
+(%eval-fn (define (jolt-pquot a b) (if (eq? b 0) (jolt-l-div0-throw) (jolt-quot a b))))
+(%eval-fn (define (jolt-prem a b) (if (eq? b 0) (jolt-l-div0-throw) (jolt-rem a b))))
+(%eval-fn (define (jolt-l-floor-mod a b) (if (eqv? b 0) (jolt-l-div0-throw) (modulo a b))))
 ;; java.lang.Math over proven longs (jolt.passes.numeric math-lng-ops). Mirrors
-;; seq.ss: floorMod reuses jolt-l-mod, floorDiv needs floor semantics, abs is the
+;; seq.ss: floorMod is modulo with Java's zero message, floorDiv needs floor semantics, abs is the
 ;; generic one there too.
-(%eval-fn (define (jolt-l-abs a) (abs a)))
+(%eval-fn (define (jolt-l-abs a) (let ((r (abs a))) (if (eqv? r 9223372036854775808) (- r) r))))
+(%eval-fn (define (jolt-fl-pow a b)
+            (cond ((fl= b 2.0) (fl* a a))
+                  ((or (nan? b) (and (infinite? b) (fl= (flabs a) 1.0))) +nan.0)
+                  (else (flexpt a b)))))
 (%eval-fn (define (jolt-floor-quotient a b)
+            (when (eqv? b 0) (jolt-l-div0-throw))
             (let ((q (quotient a b)))
-              (if (and (not (eqv? 0 (remainder a b)))
-                       (if (negative? b) (positive? a) (negative? a)))
-                  (- q 1)
-                  q))))
+              (cond ((and (not (eqv? 0 (remainder a b)))
+                          (if (negative? b) (positive? a) (negative? a)))
+                     (- q 1))
+                    ((eqv? q 9223372036854775808) (- q))
+                    (else q)))))
+;; post-prelude.ss's loop-map helpers (the fused loop-map emitter writes both in
+;; call position): the standard-update capture is a plain define there.
+(%eval-fn (define (jolt-loop-map-update? f) (eq? f jolt-loop-map-standard-update)))
+(%eval-fn (define (jolt-loop-map-memo) (box #f)))

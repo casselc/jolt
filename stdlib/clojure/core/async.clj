@@ -1,3 +1,8 @@
+;;   Portions of this file are from core.async's src/main/clojure/clojure/core/async.clj,
+;;   Copyright (c) Rich Hickey and contributors. All rights reserved.
+;;   The use and distribution terms for that software are covered by the
+;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
+
 ;; clojure.core.async — higher-level dataflow API over the channel primitives.
 ;;
 ;; The primitives (chan, <!, >!, <!!, >!!, close!, put!, take!, offer!, timeout,
@@ -13,10 +18,15 @@
 ;; transduce, mult, mix, pub/sub, map, merge, and the deprecated map</map>/… —
 ;; ported from clojure.core.async over those primitives. Because go blocks are real
 ;; threads, parking ops are ordinary blocking ops and work anywhere; this is a
-;; superset of the JVM model (no fixed thread pool, no pending-op limit).
+;; superset of the JVM model (no fixed thread pool). A channel does keep the JVM's
+;; limit of 1024 pending puts and 1024 pending takes (async.ss ac-check-pending!).
 
 (ns clojure.core.async
-  (:refer-clojure :exclude [reduce transduce into merge map take partition partition-by]))
+  (:refer-clojure :exclude [reduce transduce into merge map take partition partition-by bounded-count])
+  ;; The port protocol the macros and any ported caller ask about, loaded here so
+  ;; a bare (require 'clojure.core.async) installs it — upstream's ns form lists
+  ;; it the same way. It requires nothing back, so there is no cycle.
+  (:require [clojure.core.async.impl.protocols :as impl]))
 
 ;; --- go, and the cheap park -------------------------------------------------
 ;; go spawns its body on the backend *go-backend* names, read at spawn time.
@@ -35,7 +45,8 @@
 ;; returns nil and go expands the way it always has.
 ;;
 ;; Not covered: alts! / alt! (threading a continuation through the waiter
-;; registration in __do-alts is its own round), and any park inside a try (the
+;; registration in __do-alts is its own round — the macros below are over those
+;; fns, so they exist and park by capturing), and any park inside a try (the
 ;; rewrite would have to carry the exception frame explicitly).
 
 ;; The park ops, by identity. Resolving the caller's symbol and comparing the VAR
@@ -43,13 +54,21 @@
 ;; that expands to a park is invisible to the pre-scan, which costs it the cheap
 ;; park and nothing else.
 ;;
-;; <!! and >!! are the same ops as <! and >!: identical on a fiber (parking a
-;; blocking take preserves what it means without holding the carrier) and already
-;; identical on a thread.
-(def ^:private sm-take-var-1 #'clojure.core.async/<!)
-(def ^:private sm-take-var-2 #'clojure.core.async/<!!)
-(def ^:private sm-put-var-1 #'clojure.core.async/>!)
-(def ^:private sm-put-var-2 #'clojure.core.async/>!!)
+;; <!! and >!! are park ops too, but of their OWN kind: a Thread.interrupt throws
+;; out of them and not out of <! / >! (async.ss ac-intr-wait!), so they rewrite to
+;; __sm-take!! / __sm-put!!, whose cheap park carries the interrupt arm
+;; (sm.ss jolt-sm-commit!/intr), and <! / >! keep the arm-less one.
+(def ^:private sm-take-var #'clojure.core.async/<!)
+(def ^:private sm-take!!-var #'clojure.core.async/<!!)
+(def ^:private sm-put-var #'clojure.core.async/>!)
+(def ^:private sm-put!!-var #'clojure.core.async/>!!)
+
+;; park kind -> the op the pass emits for it
+(def ^:private sm-park-ops
+  {:take 'clojure.core.async/__sm-take
+   :take!! 'clojure.core.async/__sm-take!!
+   :put 'clojure.core.async/__sm-put
+   :put!! 'clojure.core.async/__sm-put!!})
 
 ;; Forms the pass does not look inside. A park in one of them stays where it is;
 ;; a park-free one is emitted whole.
@@ -71,9 +90,14 @@
 ;; meaning: the datum is data, but the :else arm rebuilt it as an application,
 ;; CPS'd the (<! ch) inside it into a real take, and syntax-quoted the resulting
 ;; gensym — so the channel was drained and the value came back (user/a__257 :done).
+;;
+;; jolt.host/load-time-value is listed QUALIFIED, the only spelling the analyzer
+;; dispatches (a bare load-time-value is a program's own name, and a park in its
+;; arguments must still be rewritten). sm-sf-head leaves a jolt.host head as is.
 (def ^:private sm-opaque
   '#{quote syntax-quote try catch finally fn* letfn* set! def defmacro throw var
-     monitor-enter monitor-exit new . & case* deftype* reify* import*})
+     monitor-enter monitor-exit new . & case* deftype* reify* import*
+     jolt.host/load-time-value})
 
 ;; recur inside one of these targets it, not an enclosing loop.
 (def ^:private sm-recur-barrier '#{fn* loop* letfn*})
@@ -133,15 +157,17 @@
 ;; descends, and sm-expand hands it to the expander so a macro sees the scope the
 ;; analyzer would have shown it.
 (defn- sm-park-kind
-  "nil, :take or :put — and only when sym resolves to the exact var. A local of
-  the same name shadows it."
+  "nil, :take, :take!!, :put or :put!! — and only when sym resolves to the exact
+  var. A local of the same name shadows it."
   [ctx sym]
   (when (and (symbol? sym) (not (contains? (:env ctx) sym)))
     (let [v (resolve (:env ctx) sym)]
       (cond
         (nil? v) nil
-        (or (identical? v sm-take-var-1) (identical? v sm-take-var-2)) :take
-        (or (identical? v sm-put-var-1) (identical? v sm-put-var-2)) :put
+        (identical? v sm-take-var) :take
+        (identical? v sm-take!!-var) :take!!
+        (identical? v sm-put-var) :put
+        (identical? v sm-put!!-var) :put!!
         :else nil))))
 
 (defn- sm-parks? [ctx form]
@@ -352,9 +378,7 @@
           (sm-cps-seq ctx (vec (rest ex))
                       (fn [_ args]
                         (apply list
-                               (if (= pk :take)
-                                 'clojure.core.async/__sm-take
-                                 'clojure.core.async/__sm-put)
+                               (sm-park-ops pk)
                                (concat args [k]))))
 
           (= sf 'do) (sm-cps-body ctx (rest ex) k)
@@ -429,60 +453,205 @@
 (defmacro go-loop
   "(go (loop bindings body...))"
   [bindings & body]
-  (list 'clojure.core.async/go (list* 'loop bindings body)))
+  (list 'clojure.core.async/go (list* 'clojure.core/loop bindings body)))
 
 ;; --- alts -------------------------------------------------------------------
 ;; do-alts uses a per-call handler registered on each channel (no poll loop).
 ;; The __do-alts host primitive handles the fast pass, registration, wait, and
 ;; unregistration atomically under per-channel locks.
 
-(defn- alt-attempt [port]
-  (if (vector? port)
-    (let [ch (nth port 0) v (nth port 1)]
-      (assert (some? v) "Can't put nil on channel")
-      (let [r (clojure.core.async/__offer! ch v)]
-        (when (some? r) [r ch])))
-    (let [r (clojure.core.async/__poll! port)]
-      (when (not= r ::none) [r port]))))
+;; alts over ports that are not all native channels: upstream's do-alts. One
+;; flag, shared by a Handler per op, is offered to each port's take!/put! in
+;; turn (in order with :priority, else shuffled); the first port to complete
+;; at once answers, else the first to commit the flag later delivers to the
+;; promise. A native channel claims the Handler under its own lock
+;; (impl/__claim-handler), so a port of your own that forwards it to a channel
+;; takes part like the channel itself.
+(def ^:private alt-flag-ids (atom 0))
+
+(defn- alt-flag []
+  (let [lk (java.util.concurrent.locks.ReentrantLock.)
+        flag (atom true)
+        id (swap! alt-flag-ids inc)]
+    (reify
+      java.util.concurrent.locks.Lock
+      (lock [_] (.lock lk))
+      (unlock [_] (.unlock lk))
+      impl/Handler
+      (active? [_] @flag)
+      (blockable? [_] true)
+      (lock-id [_] id)
+      (commit [_] (reset! flag nil) true))))
+
+(defn- alt-handler [flag cb]
+  (reify
+    java.util.concurrent.locks.Lock
+    (lock [_] (.lock ^java.util.concurrent.locks.Lock flag))
+    (unlock [_] (.unlock ^java.util.concurrent.locks.Lock flag))
+    impl/Handler
+    (active? [_] (impl/active? flag))
+    (blockable? [_] true)
+    (lock-id [_] (impl/lock-id flag))
+    (commit [_] (impl/commit flag) cb)))
+
+(defn- do-alts-handlers [fret ports opts]
+  (let [flag (alt-flag)
+        n (count ports)
+        order (if (:priority opts) (range n) (shuffle (range n)))
+        ret (loop [[idx & more] (seq order)]
+              (when idx
+                (let [port (nth ports idx)
+                      wport (when (vector? port) (nth port 0))
+                      vbox (if wport
+                             (impl/put! wport (nth port 1) (alt-handler flag (fn [v] (fret [v wport]))))
+                             (impl/take! port (alt-handler flag (fn [v] (fret [v port])))))]
+                  (if vbox
+                    (delay [@vbox (or wport port)])
+                    (recur more)))))]
+    (or ret
+        (when (contains? opts :default)
+          (.lock ^java.util.concurrent.locks.Lock flag)
+          (let [got (try (and (impl/active? flag) (impl/commit flag))
+                         (finally (.unlock ^java.util.concurrent.locks.Lock flag)))]
+            (when got (delay [(:default opts) :default])))))))
+
+(defn- do-alts-custom [ports opts]
+  (let [p (promise)
+        ret (do-alts-handlers #(deliver p %) ports opts)]
+    (if ret @ret (deref p))))
+
+(defn- do-alts*
+  [ports opts blocking?]
+  (assert (pos? (count ports)) "alts must have at least one channel operation")
+  (let [ports (vec ports)
+        n (count ports)
+        has-default (contains? opts :default)
+        ;; Validate every put before the readiness scan can mutate any channel.
+        native? (loop [i 0 native? true]
+                  (if (< i n)
+                    (let [port (nth ports i)]
+                      (when (vector? port)
+                        (assert (some? (nth port 1)) "Can't put nil on channel"))
+                      (recur (inc i)
+                             (and native?
+                                  (clojure.core.async/chan? (if (vector? port) (nth port 0) port)))))
+                    native?))]
+    (if-not native?
+      (do-alts-custom ports opts)
+    ;; :default rides on the same scan, in the same order: nothing ready
+    ;; answers nil there instead of registering
+    (or (clojure.core.async/__do-alts ports (boolean (:priority opts)) blocking? has-default)
+        [(:default opts) :default]))))
 
 (defn do-alts
   "Returns [val port] for the first ready op among ports. ports is a vector of
   take ports and/or [channel val] put specs. opts may include :priority true
   (try in order) and :default val (return [val :default] if none ready)."
   [ports opts]
-  (assert (pos? (count ports)) "alts must have at least one channel operation")
-  (let [ports (vec ports)
-        n (count ports)
-        has-default (contains? opts :default)]
-    ;; Validate every put before the readiness scan can mutate any channel.
-    (dotimes [i n]
-      (let [port (nth ports i)]
-        (when (vector? port)
-          (assert (some? (nth port 1)) "Can't put nil on channel"))))
-    ;; one fast non-blocking scan for :default support
-    (let [start (if (:priority opts) 0 (rand-int n))
-          hit (loop [k 0]
-                (when (< k n)
-                  (let [j (+ start k) i (if (< j n) j (- j n))]
-                    (or (alt-attempt (nth ports i))
-                        (recur (inc k))))))]
-      (if hit
-        hit
-        (if has-default
-          [(:default opts) :default]
-          (clojure.core.async/__do-alts ports (boolean (:priority opts))))))))
+  (do-alts* ports opts false))
 
+;; alts!! is the blocking one, and the only one a Thread.interrupt reaches: it
+;; throws InterruptedException out of the wait with no op completed, as the JVM's
+;; promise deref does. alts! parks, and a parked go block holds no thread.
 (defn alts!!
   "Completes at most one of several channel operations. ports is a vector of take
   ports and/or [channel val] put specs. Returns [val port]. Blocks until ready."
   [ports & {:as opts}]
-  (do-alts ports opts))
+  (do-alts* ports opts true))
 
 (defn alts!
   "Like alts!!. Parking and blocking alts are the same operation in jolt: on a
-  thread-backed go both block, and on a fiber both park."
+  thread-backed go both block, and on a fiber both park. Only alts!! is
+  interruptible."
   [ports & {:as opts}]
   (do-alts ports opts))
+
+;; --- alt! / alt!! -----------------------------------------------------------
+;; Upstream's expansion for the two macros, over the alts! above. The pass that
+;; gives a park its cheap representation does not thread a continuation through
+;; __do-alts, so an alt! parks by capturing — correct, just not cheap, the same
+;; fallback every park the pass cannot see takes.
+;;
+;; The clojure.core/ prefixes are load-bearing, not style: this namespace
+;; :refer-clojure :excludes reduce, map and partition, so a bare `reduce` here is
+;; clojure.core.async/reduce, over channels. Upstream's file carries the same
+;; exclusions and spells them the same way. Nothing else do-alt calls is shadowed.
+(defn do-alt [alts clauses]
+  (assert (even? (count clauses)) "unbalanced clauses")
+  (let [clauses (clojure.core/partition 2 clauses)
+        opt? #(keyword? (first %))
+        opts (filter opt? clauses)
+        clauses (remove opt? clauses)
+        [clauses bindings]
+        (clojure.core/reduce
+         (fn [[clauses bindings] [ports expr]]
+           (let [ports (if (vector? ports) ports [ports])
+                 [ports bindings]
+                 (clojure.core/reduce
+                  (fn [[ports bindings] port]
+                    (if (vector? port)
+                      (let [[port val] port
+                            gp (gensym)
+                            gv (gensym)]
+                        [(conj ports [gp gv]) (conj bindings [gp port] [gv val])])
+                      (let [gp (gensym)]
+                        [(conj ports gp) (conj bindings [gp port])])))
+                  [[] bindings] ports)]
+             [(conj clauses [ports expr]) bindings]))
+         [[] []] clauses)
+        gch (gensym "ch")
+        gret (gensym "ret")]
+    `(let [~@(mapcat identity bindings)
+           [val# ~gch :as ~gret] (~alts [~@(apply concat (clojure.core/map first clauses))]
+                                        ~@(apply concat opts))]
+       (cond
+         ~@(mapcat (fn [[ports expr]]
+                     [`(or ~@(clojure.core/map (fn [port]
+                                                 `(= ~gch ~(if (vector? port) (first port) port)))
+                                               ports))
+                      (if (and (seq? expr) (vector? (first expr)))
+                        `(let [~(first expr) ~gret] ~@(rest expr))
+                        expr)])
+                   clauses)
+         (= ~gch :default) val#))))
+
+(defmacro alt!!
+  "Like alt!, except as if by alts!!, will block until completed, and
+  not intended for use in (go ...) blocks."
+
+  [& clauses]
+  (do-alt `alts!! clauses))
+
+(defmacro alt!
+  "Makes a single choice between one of several channel operations,
+  as if by alts!, returning the value of the result expr corresponding
+  to the operation completed. Must be called inside a (go ...) block.
+
+  Each clause takes the form of:
+
+  channel-op[s] result-expr
+
+  where channel-ops is one of:
+
+  take-port - a single port to take
+  [take-port | [put-port put-val] ...] - a vector of ports as per alts!
+  :default | :priority - an option for alts!
+
+  and result-expr is either a list beginning with a vector, whereupon that
+  vector will be treated as a binding for the [val port] return of the
+  operation, else any other expression.
+
+  (alt!
+    [c t] ([val ch] (foo ch val))
+    x ([v] v)
+    [[out val]] :wrote
+    :default 42)
+
+  Each option may appear at most once. The choice and parking
+  characteristics are those of alts!."
+
+  [& clauses]
+  (do-alt `alts! clauses))
 
 (defn poll!
   "Takes a val from port if possible immediately. Never blocks. Returns the value
@@ -512,7 +681,7 @@
 ;; SOMEWHERE THE RUNTIME DOES NOT KNOW ABOUT pins its carrier for the duration.
 ;; Channel ops park, and so do jolt.socket's reads and writes and jolt.process's
 ;; subprocess pipe reads and writes (R8: an EAGAIN registers with the io-poller
-;; and parks). Thread/sleep, a blocking read on a raw fd you opened yourself, and
+;; and parks), and Thread/sleep. A blocking read on a raw fd you opened yourself and
 ;; an FFI call that blocks do not — they hold the carrier's OS thread. Use thread
 ;; for those; that is what it is for.
 (defn thread-call
@@ -524,11 +693,57 @@
   ([f] (thread-call f :mixed))
   ([f workload]
    (case workload
-     :io (clojure.core.async/fiber-spawn f)
-     (:mixed :compute) (clojure.core.async/thread-spawn f)
+     ;; :io is a fiber unless clojure.core.async.executor-factory names an
+     ;; Executor for it, which then runs f as upstream's dispatch/exec would
+     :io (if (clojure.core.async/__factory-executor :io)
+           (clojure.core.async/thread-spawn f :io)
+           (clojure.core.async/fiber-spawn f))
+     (:mixed :compute) (clojure.core.async/thread-spawn f workload)
      (throw (IllegalArgumentException.
               (str "Invalid workload " (pr-str workload)
                    " — expected :io, :compute or :mixed"))))))
+
+(defn fn-handler
+  ([f] (fn-handler f true))
+  ([f blockable?] (impl/->FnHandler f blockable?)))
+
+;; upstream's put!/take!: the callback runs on the caller when the op completes
+;; at once and on-caller? holds, else on the :mixed pool; a pending one carries
+;; :on-caller? meta, so a native channel the port forwards to runs it on the
+;; thread completing the op (host/chez/java/async-dispatch.ss).
+(defn- port-callback! [cb value on-caller?]
+  (if on-caller? (cb value) (clojure.core.async/__mixed-execute #(cb value))))
+
+(defn- on-caller [cb on-caller?]
+  (if on-caller? (with-meta cb {:on-caller? true}) cb))
+
+(defn ^:no-doc __custom-put!
+  ([port v] (__custom-put! port v (fn [_]) true))
+  ([port v cb] (__custom-put! port v cb true))
+  ([port v cb on-caller?]
+   (if-let [box (impl/put! port v (fn-handler (on-caller cb on-caller?)))]
+     (let [ok @box] (port-callback! cb ok on-caller?) ok)
+     true)))
+
+(defn ^:no-doc __custom-take!
+  ([port cb] (__custom-take! port cb true))
+  ([port cb on-caller?]
+   (when-let [box (impl/take! port (fn-handler (on-caller cb on-caller?)))]
+     (port-callback! cb @box on-caller?))
+   nil))
+
+;; <!! and >!! on a port that is not a native channel, as upstream writes both:
+;; the port's own take!/put! with a handler that delivers a promise, read
+;; straight from the box the port answers when it completes at once.
+(defn ^:no-doc __custom-take!! [port]
+  (let [p (promise)
+        box (impl/take! port (fn-handler (fn [v] (deliver p v))))]
+    (if box @box (deref p))))
+
+(defn ^:no-doc __custom-put!! [port v]
+  (let [p (promise)
+        box (impl/put! port v (fn-handler (fn [open?] (deliver p open?))))]
+    (if box @box (deref p))))
 
 (defmacro io-thread
   "Executes body on a FIBER, returning a channel that receives the result then
@@ -539,7 +754,7 @@
   parks by capturing its continuation, not by being rewritten.
 
   Use thread instead when the body blocks in a way the runtime cannot see
-  (Thread/sleep, a raw fd read, a blocking FFI call): that pins the fiber's
+  (a raw fd read, a blocking FFI call): that pins the fiber's
   carrier, and a real OS thread is the escape."
   [& body]
   `(thread-call (fn [] ~@body) :io))

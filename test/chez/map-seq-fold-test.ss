@@ -118,14 +118,16 @@
                 (cons "updated/deleted bucket"
                       (pmap-dissoc (pmap-assoc collisions "AaAa" 999) "BBBB"))))
 
-;; Negative controls kill the old descending-child AND forward-bucket orders.
-;; The second fixture has only one child: its mismatch can only be bucket order.
-(ok "descending-child mutant is detected"
-    (not (equal? (effect-trace pmap-fold-fwd trie) (seq-pairs trie))))
-(ok "forward-collision-bucket mutant is detected"
-    (not (equal? (effect-trace pmap-fold-fwd collision-only) (seq-pairs collision-only))))
-(ok "64-entry forward-bucket mutant is detected"
-    (not (equal? (effect-trace pmap-fold-fwd collision64) (seq-pairs collision64))))
+;; Before Jolt 0.8.32 pmap-fold-fwd visited a trie's children descending and
+;; its collision buckets forward, so these three were negative controls. The
+;; 0.8.32 HAMT walks in iteration order (collections.ss node-fold-fwd), and
+;; pmap-fold-seq-order is now that walk: pin that the two agree with the seq.
+(ok "pmap-fold-fwd walks a trie in seq order"
+    (equal? (effect-trace pmap-fold-fwd trie) (seq-pairs trie)))
+(ok "pmap-fold-fwd walks a collision bucket in seq order"
+    (equal? (effect-trace pmap-fold-fwd collision-only) (seq-pairs collision-only)))
+(ok "pmap-fold-fwd walks a 64-entry bucket in seq order"
+    (equal? (effect-trace pmap-fold-fwd collision64) (seq-pairs collision64)))
 
 (define (check-exception-prefix name m stop-after)
   (let ((seen '()) (sentinel (vector 'stop)) (expected (seq-pairs m)))

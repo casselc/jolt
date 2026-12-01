@@ -8,124 +8,30 @@
 ;;   * collection interop wins first — count/seq/nth/get/valAt/containsKey on a
 ;;     vector/map/set/seq/record (so (. {:count 9} count) is the entry count, 1,
 ;;     NOT the :count field).
-;;   * field access — a "-name" member reads the field (records and maps).
+;;   * field access — a "-name" member with NO arguments reads the field (records
+;;                    and maps); with arguments it is a call of the member named
+;;                    "-name", which is the base dispatcher's (a dashed protocol method).
 ;;   * map member   — a stored fn is a method (called with self + args); any
 ;;                    other value is returned as a field.
 ;;
 ;; Anything not recognized falls through to the previous dispatcher (jhost /
-;; number / regex / jrec protocol / string). Loaded LAST (after host-static.ss).
-;; A record (jrec) is jolt-map? here (records.ss makes it so) and a collection,
-;; so its protocol method (no dash, not a coll method) lands in the base.
+;; number / regex / jrec protocol / string). Loaded after the jhost record and
+;; its method registry (host-static.ss on Chez, host-statics.ss on Gambit —
+;; this file is shared with the Gambit boot). A record (jrec) is jolt-map? here
+;; (records.ss makes it so) and a collection, so its protocol method (no dash,
+;; not a coll method) lands in the base.
 
-;; Vectors / maps / sets only (records are jolt-map? here). Raw seqs are excluded:
-;; coll-interop accepts some seq representations and not others (a
-;; plain (seq v) returns nil from .count, a lazy-seq returns the count), an
-;; inconsistency Chez's normalized cseq can't mirror — so a raw seq target falls
-;; through to the base dispatcher rather than risk a divergence the corpus would
-;; never exercise but a future case might.
+;; Every builtin collection (records are jolt-map? here): dot-coll-method answers
+;; the methods its JVM class has and raises the JVM's error for the ones it lacks
+;; (records-dispatch.ss, dot-coll-kind).
 (define (dot-coll? obj)
-  (or (jolt-vector? obj) (jolt-map? obj) (pset? obj)))
+  (or (jolt-vector? obj) (jolt-map? obj) (pset? obj) (and (dot-coll-kind obj) #t)))
 
-;; Java .hashCode() for a collection (java.util.Map/Set/List semantics), NOT the
-;; Murmur3 hasheq that clojure.core/hash uses. A library computing .hashCode on its
-;; own collection type (flatland's OrderedMap via APersistentMap/mapHash, OrderedSet
-;; summing element .hashCodes) must agree with jolt's builtins, so map/set/vector
-;; .hashCode go here. Recursive: a nested collection element hashes the same way; a
-;; scalar routes to its own .hashCode. Sums use exact ints (jolt + is unbounded, as
-;; a Clojure (reduce + …) over element hashCodes is) except the map form, which
-;; mirrors APersistentMap.mapHash's 32-bit int accumulation.
-(define (jolt-java-hashcode x)
-  (cond
-    ((jolt-nil? x) 0)
-    ((pmap? x)
-     (pmap-fold x (lambda (k v a)
-                    (i32 (+ a (bitwise-xor (jolt-java-hashcode k) (jolt-java-hashcode v))))) 0))
-    ((pset? x)
-     (pset-fold x (lambda (e a) (if (jolt-nil? e) a (+ a (jolt-java-hashcode e)))) 0))
-    ((pvec? x)
-     (let ((n (pvec-count x)))
-       (let loop ((i 0) (h 1))
-         (if (fx>=? i n) h
-             (loop (fx+ i 1) (i32 (+ (* 31 h) (jolt-java-hashcode (pvec-nth-d x i jolt-nil)))))))))
-    ((or (cseq? x) (empty-list-t? x) (jolt-lazyseq? x))
-     (let loop ((s (jolt-seq x)) (h 1))
-       (if (jolt-nil? s) h
-           (loop (jolt-seq (seq-more s)) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s))))))))
-    ;; a jrec is jolt-map? (so dot-coll?) — route it here directly, NOT through
-    ;; record-method-dispatch, which would re-enter the .hashCode arm and loop. A
-    ;; declared hashCode governs (flatland's types via APersistentMap/mapHash);
-    ;; else the structural record hash.
-    ((jrec? x) (let ((m (find-method-any-protocol (jrec-tag x) "hashCode")))
-                 (if m (jolt-invoke m x) (jrec-hash x))))
-    (else (record-method-dispatch x "hashCode" jolt-nil))))
-(def-var! "jolt.host" "java-hashcode" jolt-java-hashcode)
-
-;; Mirror coll-interop: return a one-element list boxing the result (so a jolt-nil
-;; result is still distinguishable from "not a collection method"), or #f.
-(define (dot-coll-method obj name args)
-  (cond
-    ((string=? name "count") (list (jolt-count obj)))
-    ((string=? name "seq")   (list (jolt-seq obj)))
-    ((string=? name "nth")   (list (apply jolt-nth obj args)))
-    ((or (string=? name "get") (string=? name "valAt"))
-     (list (apply jolt-get obj args)))
-    ((string=? name "containsKey") (list (jolt-contains? obj (car args))))
-    ;; java.util.Collection.contains(o): VALUE membership (a set is O(1) via
-    ;; contains?; a list/vector/seq is a linear scan — contains? on a vector tests
-    ;; an index, so it is wrong here).
-    ((string=? name "contains")
-     (list (if (pset? obj)
-               (jolt-contains? obj (car args))
-               (let ((x (car args)))
-                 (let loop ((s (jolt-seq obj)))
-                   (cond ((jolt-nil? s) #f)
-                         ((jolt=2 (seq-first s) x) #t)
-                         (else (loop (jolt-seq (seq-more s))))))))))
-    ((string=? name "size")    (list (jolt-count obj)))
-    ((string=? name "isEmpty") (list (jolt-empty? obj)))
-    ;; java.util.{Map,Set,List}.hashCode — the Java collection hashCode, so a
-    ;; jolt builtin matches a library's own type computing the same (flatland).
-    ((string=? name "hashCode") (list (jolt-java-hashcode obj)))
-    ;; IPersistentCollection / Associative / IPersistentVector / IPersistentMap /
-    ;; IPersistentSet mutators — a deftype built on the clojure.lang interfaces
-    ;; (e.g. flatland.ordered) calls these directly on its native backing
-    ;; map/vector/set. Each maps to the persistent op of the same meaning.
-    ((string=? name "cons")    (list (jolt-conj obj (car args))))
-    ((or (string=? name "assoc") (string=? name "assocN"))
-     (list (jolt-assoc obj (car args) (cadr args))))
-    ((string=? name "without") (list (jolt-dissoc obj (car args))))
-    ((string=? name "disjoin") (list (jolt-disj obj (car args))))
-    ((string=? name "pop")     (list (jolt-pop obj)))
-    ((string=? name "peek")    (list (jolt-peek obj)))
-    ((string=? name "equiv")   (list (if (jolt= obj (car args)) #t #f)))
-    ;; IEditableCollection.asTransient — hand back a transient over this coll.
-    ((string=? name "asTransient") (list (jolt-transient-new obj)))
-    ;; IObj — meta / withMeta thread metadata through the backing coll.
-    ((string=? name "meta")    (list (jolt-meta obj)))
-    ((string=? name "withMeta") (list (jolt-with-meta obj (car args))))
-    ;; MapEntry.key/val/getKey/getValue on a 2-elem entry (a flagged pvec).
-    ((and (jolt-map-entry? obj) (or (string=? name "key") (string=? name "getKey")))
-     (list (jolt-nth obj 0)))
-    ((and (jolt-map-entry? obj) (or (string=? name "val") (string=? name "getValue")))
-     (list (jolt-nth obj 1)))
-    ;; java.util.Map views: keySet (a Set), values (a Collection), entrySet.
-    ((and (jolt-map? obj) (string=? name "keySet"))
-     (list (apply jolt-hash-set (seq->list (jolt-keys obj)))))
-    ((and (jolt-map? obj) (string=? name "values"))
-     (list (apply jolt-vector (seq->list (jolt-vals obj)))))
-    ((and (jolt-map? obj) (string=? name "entrySet")) (list (jolt-seq obj)))
-    ;; (.iterator coll): a java.util.Iterator over the seq — for a map this is the
-    ;; entry iterator. Without this a map's .iterator falls into the map-as-object
-    ;; branch and is mis-read as a missing :iterator key (nil). Some libraries
-    ;; (e.g. malli's -vmap) iterate a map this way.
-    ((string=? name "iterator") (list (make-jiterator (jolt-seq obj))))
-    ;; (.reduce coll f) / (.reduce coll f init): clojure.lang.IReduce — every
-    ;; persistent collection reduces itself on the JVM.
-    ((string=? name "reduce")
-     (list (if (pair? (cdr args))
-               (jolt-reduce (car args) (cadr args) obj)
-               (jolt-reduce (car args) obj))))
-    (else #f)))
+;; (jolt-java-hashcode — Java .hashCode() for a collection — lives in
+;; natives-misc.ss beside the hash API, where hash-combine reads it;
+;; dot-coll-method — the java.util.Map/Collection/List surface of a collection
+;; — in records-dispatch.ss, where record-method-dispatch reaches it for a
+;; deftype built on the clojure.lang interfaces.)
 
 ;; Universal object-methods: on a
 ;; non-record map these win OVER a field lookup, like dispatch-member. getMessage
@@ -142,8 +48,8 @@
     ((string=? name "getMessage") (list (jolt-str-render-one obj)))
     ((string=? name "getCause")  (list jolt-nil))
     ((string=? name "getNextException") (list jolt-nil))
-    ((string=? name "getStackTrace") (list (jolt-vector)))
-    ((string=? name "toString")  (list (jolt-str-render-one obj)))
+    ((string=? name "getStackTrace") (list (jolt-ref-array '() "java.lang.StackTraceElement")))
+    ((string=? name "toString")  (list (jolt-str-one obj)))
     ((string=? name "hashCode")  (list (jolt-hash obj)))
     ((string=? name "equals")    (list (if (jolt= obj (car args)) #t #f)))
     (else #f)))
@@ -162,14 +68,86 @@
              ((string=? mname "__meta") (list (jolt-meta obj)))
              (else #f))))
 
-(register-method-arm! arm-priority-dotform
+;; clojure.lang.Sorted on jolt's sorted-map / sorted-set: comparator / entryKey /
+;; seqFrom / seq. data.priority-map's subseq/rsubseq reach for these (its
+;; PersistentPriorityMap delegates .comparator to the backing sorted-map). The
+;; comparator is the one the coll was built with, so (= > (.comparator
+;; (sorted-set-by > 1))); a coll built without one answers the single
+;; clojure.lang.RT$DefaultComparator, which compares with `compare`.
+(define sorted-cmp-kw (keyword #f "cmp"))
+(define sorted-cmp-fn-kw (keyword #f "cmp-fn"))
+(register-host-methods! "rt-default-comparator"
+  (list (cons "compare" (lambda (self a b) (jolt-compare a b)))))
+(define rt-default-comparator (make-jhost "rt-default-comparator" #f))
+(define (sorted-comparator-of sc)
+  (let ((f (jolt-ref-get sc sorted-cmp-fn-kw)))
+    (if (jolt-nil? f) rt-default-comparator f)))
+;; Number.intValue of a comparator fn's answer, as AFunction.compare takes it: a
+;; double truncates toward zero and saturates (NaN is 0), an integer keeps its low
+;; 32 bits.
+(define (fn-compare-int r)
+  (define (low32 n)
+    (let ((m (modulo n 4294967296))) (if (>= m 2147483648) (- m 4294967296) m)))
+  (cond ((and (exact? r) (integer? r)) (low32 r))
+        ((exact? r) (low32 (truncate r)))
+        ((not (= r r)) 0)
+        ((>= r 2147483647.0) 2147483647)
+        ((<= r -2147483648.0) -2147483648)
+        (else (exact (truncate r)))))
+(define (sorted-iface-method? m)
+  (or (string=? m "comparator") (string=? m "entryKey")
+      (string=? m "seqFrom") (string=? m "seq")))
+(define (sorted-iface-dispatch obj method rest)
+  (cond
+    ((string=? method "comparator") (sorted-comparator-of obj))
+    ((string=? method "entryKey") (jolt-first (car rest)))   ; map entry -> its key
+    ((string=? method "seq")                                 ; (.seq sc) or (.seq sc ascending?)
+     (if (or (null? rest) (jolt-truthy? (car rest))) (jolt-seq obj) (jolt-rseq obj)))
+    ;; (.seqFrom sc k ascending?) — the entries (a set's elements) from k onward, in
+    ;; order: the tree walk seeked to k in O(log n), as PersistentTreeMap.seqFrom.
+    ((string=? method "seqFrom")
+     (let ((cmp (jolt-ref-get obj sorted-cmp-kw)))
+       (sc-tree-seq-from (scoll-tree obj) (jolt-truthy? (cadr rest))
+                         (if (htable-sorted-map? obj) 0 1)
+                         (if (jolt-nil? cmp) jolt-compare cmp) (car rest))))
+    (else (dispatch-miss obj method rest))))
+
+;; The receivers the arm below answers for — every branch of its cond tests
+;; one of these (a field read tests the receiver inside its own branch). The
+;; arm sits at priority 30, so every receiver the string/getclass arms did not
+;; claim passes through it: a Matcher, a StringBuilder, a File, a Date. It used
+;; to convert the rest args to a list BEFORE the cond — a seq walk, a cseq plus
+;; a cons per argument — so every one of those receivers paid for a conversion
+;; whose result the arm then threw away with 'pass (448 bytes of the 576 an
+;; unhinted (.region m a b) allocated in dispatch). Test the receiver first, and
+;; convert with method-rest-args->list, which reads the argument vector's tail
+;; straight into conses. test/chez/method-dispatch-alloc-test.ss pins it.
+(define (dotform-receiver? obj)
+  (or (jrec? obj) (jolt-multifn? obj) (procedure? obj) (jolt-transient? obj)
+      (dot-coll? obj) (htable-sorted? obj) (jolt-map? obj) (jolt-ex-info-record? obj)))
+;; Named so a method call site can tell when the walk reached it (host-static.ss
+;; jrec-site-miss): for a deftype or record receiver this arm answers with the
+;; type's own declared method, which the site then keeps.
+(define dotform-method-arm
   (lambda (obj method-name rest-args)
-    (let* ((rest (if (jolt-nil? rest-args) '() (seq->list rest-args)))
-           (field? (and (> (string-length method-name) 0)
-                        (char=? (string-ref method-name 0) #\-)))
+    (let* ((dashed? (and (> (string-length method-name) 0)
+                         (char=? (string-ref method-name 0) #\-)))
+           ;; A dashed name reads a FIELD only with no arguments. With arguments
+           ;; it is a call of the member named "-name" — the analyzer's rule and
+           ;; the JVM's, which munges it to _name and looks for a method — so it
+           ;; is not this arm's at all: it passes with its dash intact, for the
+           ;; base's protocol-method lookup (a deftype's own -go, which is how a
+           ;; dash-named protocol method is invoked through interop) or the
+           ;; end-of-chain method miss. A declared slot used to answer a
+           ;; (.-fld x 1) with the argument silently dropped.
+           (field? (and dashed? (method-rest-args-empty? rest-args)))
            (mname (if field?
                       (substring method-name 1 (string-length method-name))
                       method-name)))
+     (if (or (and dashed? (not field?))
+             (not (or field? (dotform-receiver? obj))))
+      'pass
+      (let ((rest (method-rest-args->list rest-args)))
       (cond
         ;; A FIELD read. Checked FIRST, so no method arm below can claim a dashed
         ;; name — (.-count [1 2]) is not the count, the way the JVM's
@@ -188,7 +166,7 @@
          (let ((kw (keyword #f mname)))
            (cond
              ((jrec? obj)
-              (cond ((jrec-field-index obj kw) (jrec-lookup obj kw jolt-nil))
+              (cond ((jrec-member-field obj kw) => (lambda (k) (jrec-lookup obj k jolt-nil)))
                     ((jrec-class-field obj mname) => car)
                     (else 'pass)))
              ((and (jolt-map? obj) (jolt-truthy? (jolt-contains? obj kw)))
@@ -196,6 +174,20 @@
              (else 'pass))))
         ;; (. rec __extmap) with no args: no method by that name, then the field
         ((and (null? rest) (jrec? obj) (jrec-class-field obj mname)) => car)
+        ;; (.invoke f a ...) and (.applyTo f args): IFn's own methods, for the
+        ;; IFn receivers this arm admits (fns, multimethods, maps, sets,
+        ;; vectors). A deftype that forwards through a ^clojure.lang.IFn field
+        ;; calls it this way (yaml-parser's Rule); clojure.spec's instrument
+        ;; uses applyTo. Ahead of the map-as-object read below, which answered
+        ;; (.applyTo {:a 1} '(:a)) with nil. A deftype's own invoke is answered
+        ;; further down.
+        ((and (or (string=? mname "invoke")
+                  (and (string=? mname "applyTo") (pair? rest) (null? (cdr rest))))
+              (or (procedure? obj) (jolt-multifn? obj) (jolt-map? obj) (jolt-set? obj)
+                  (jolt-vector? obj)))
+         (if (string=? mname "invoke")
+             (apply jolt-invoke obj rest)
+             (apply jolt-invoke obj (seq->list (jolt-seq (car rest))))))
         ;; clojure.lang.MultiFn .dispatchFn / .getMethod — clojure.spec.alpha's
         ;; multi-spec walks a multimethod through these.
         ((jolt-multifn? obj)
@@ -208,13 +200,22 @@
                   (hashtable-ref methods (jolt-multifn-default obj) #f)
                   jolt-nil)))
            (else 'pass)))
-        ;; (.applyTo f args): apply a fn to a seq of args (clojure.spec instrument).
-        ((and (procedure? obj) (string=? mname "applyTo"))
-         (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
         ;; (.compare f a b): a fn is a java.util.Comparator — AFunction.compare
-        ;; invokes it — so code holding a fn as a Comparator calls it this way.
+        ;; invokes it — so code holding a fn as a Comparator calls it this way. A
+        ;; boolean answer is a less-than predicate's: -1, else 1 or 0 by the swap.
         ((and (procedure? obj) (string=? mname "compare") (pair? rest) (pair? (cdr rest)))
-         (jolt-invoke obj (car rest) (cadr rest)))
+         (let ((a (car rest)) (b (cadr rest)))
+           (let ((r (jolt-invoke obj a b)))
+             (cond ((boolean? r) (cond (r -1) ((jolt-truthy? (jolt-invoke obj b a)) 1) (else 0)))
+                   ((real? r) (fn-compare-int r))
+                   (else r)))))
+        ;; (.run f) / (.call f): a fn is a Runnable and a Callable — AFn.run and
+        ;; AFn.call invoke it with no arguments — so an Executor handed a fn as
+        ;; its task runs it this way. run answers nil, call the fn's value.
+        ((and (procedure? obj) (null? rest) (string=? mname "run"))
+         (jolt-invoke obj) jolt-nil)
+        ((and (procedure? obj) (null? rest) (string=? mname "call"))
+         (jolt-invoke obj))
         ;; a transient (ITransientCollection/Set/Map): .contains / .valAt / .count —
         ;; test.check's distinct-collection gen uses (.contains transient-set k).
         ((jolt-transient? obj)
@@ -239,11 +240,15 @@
         ;; declares both seq[this] (Seqable) and seq[this ascending] (Sorted), and
         ;; (.seq pm false) must reach the 2-arg one, not dot-coll's plain seq.
         ((and (jrec? obj)
-              (find-method-any-protocol-arity (jrec-tag obj) mname (+ 1 (length rest))))
-         => (lambda (f) (apply jolt-invoke f obj rest)))
+              (jrec-method-arity obj mname (+ 1 (length rest))))
+         => (lambda (f) (invoke-declared-method f obj mname rest)))
         ;; collection interop first (entry count / seq / nth / get / containsKey).
         ((and (dot-coll? obj) (dot-coll-method obj mname rest))
          => (lambda (box) (car box)))
+        ;; a sorted set is a java.util.Set: Set.hashCode, not its hasheq (a
+        ;; sorted map is a dot-coll and gets Map.hashCode above)
+        ((and (htable-sorted? obj) (string=? mname "hashCode") (null? rest))
+         (jolt-java-hashcode obj))
         ;; clojure.lang.Sorted (comparator / entryKey / seqFrom) on a sorted
         ;; map/set, before the map arm below reads the method name as a key.
         ;; data.priority-map's subseq/rsubseq reach for these.
@@ -263,4 +268,5 @@
          (cond
            ((dot-object-method obj mname rest) => car)
            (else 'pass)))
-        (else 'pass)))))
+        (else 'pass)))))))
+(register-method-arm! arm-priority-dotform dotform-method-arm)

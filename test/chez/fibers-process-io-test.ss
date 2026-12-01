@@ -95,7 +95,7 @@
 ;; image.
 (load "host/chez/loader.ss")
 (hashtable-delete! loaded-ns "jolt.ffi")
-(set-source-roots!* '("jolt-core" "stdlib" "vendor/fs/src" "vendor/process/src" "vendor/grenadine/src"
+(set-source-roots!* '("jolt-core" "stdlib" "compatibility" "vendor/fs/src" "vendor/process/src" "vendor/cli/src" "vendor/grenadine/src"
                       "vendor/grenadine-generated"))
 (load "host/chez/java/ffi.ss")
 
@@ -181,7 +181,7 @@
 (define (workload)
  (let ((read-thunk-1 #f) (fa #f) (fb #f) (fa-parked #f) (fb-done #f) (fa-done #f)
        (t2 #f) (r2 #f) (el2 #f)
-       (read-thunk-3 #f) (fc #f) (fc-parked #f) (waits-before-3 #f) (w3 #f) (gc-ok #f) (fc-done #f)
+       (read-thunk-3 #f) (fc #f) (fc-parked #f) (w3 #f) (gc-ok #f) (fc-done #f)
        (r4-n #f) (r4-worker #f) (f4s #f) (all-parked4 #f) (all-done4 #f)
        (r5-sh-out #f) (r5-in #f) (r5-pipe #f) (r5-deref-exit #f)
        (repo-dir #f) (no-poller-script #f) (no-poller-path #f) (chez-bin #f)
@@ -234,44 +234,45 @@
   ;; --- 2. the same code path on a plain OS thread blocks and works ----------
   (at! "2. thread-mode")
   (printf "\n== 2. the thread path still blocks and still works ==\n")
-  (ev "(def p2 (jolt.process/process [\"sh\" \"-c\" \"sleep 0.3; printf threaded\"]))")
+  ;; the clock starts before the child exists, so its output cannot be there
+  ;; until 300 ms after t2 (see fibers-io-test.ss section 2)
   (set! t2 (mono-nanos))
+  (ev "(def p2 (jolt.process/process [\"sh\" \"-c\" \"sleep 0.3; printf threaded\"]))")
   (set! r2
     (ev "(let [b (byte-array 64) n (.read (:out p2) b 0 64)] (String. b 0 n \"UTF-8\"))"))
   (set! el2 (/ (exact->inexact (- (mono-nanos) t2)) 1000000.0))
   (ok "2. the thread-mode read returned the delayed data" (string=? r2 "threaded"))
-  ;; floor, relative to the in-run child delay: a read that returned without
-  ;; waiting for the data would clock in well under this (a spin, or a wrong
-  ;; EAGAIN-as-EOF); a slow machine only makes the wait longer
-  (ok "2. it actually waited for the child (>= half the 300 ms delay)"
-      (> el2 150.0))
+  ;; a read that returned without waiting for the data (a spin, or a wrong
+  ;; EAGAIN-as-EOF) clocks in under the child's delay
+  (ok "2. it actually waited for the child (>= the 300 ms delay)"
+      (>= el2 300.0))
   (printf "   thread-path read took ~,1f ms for a 300 ms delayed write\n" el2)
   (ev "(deref p2 5000 :reap-timeout)")
 
   ;; --- 3. jolt.host/gc-full! succeeds while the poller is blocked -----------
   (at! "3. gc-full! mid poller-blocked wait")
   (printf "\n== 3. jolt.host/gc-full! succeeds while the poller is blocked servicing a pipe registration ==\n")
-  (ev "(def p3 (jolt.process/process [\"sh\" \"-c\" \"sleep 0.3; printf z\"]))")
+  ;; The child writes when we tell it to, after the collection, not after a
+  ;; fixed delay: on a slow runner the waits and the collection below outlasted
+  ;; a 300 ms sleep, the data arrived first, and the fiber had already resumed
+  ;; when the row asked whether it was still parked.
+  (ev "(def p3 (jolt.process/process [\"sh\" \"-c\" \"read go; printf z\"]))")
   (ev "(def p3-out (:out p3))")
   (set! read-thunk-3
     (ev "(fn [] (let [b (byte-array 64) n (.read p3-out b 0 64)] (String. b 0 n \"UTF-8\")))"))
-  ;; snapshot BEFORE spawning fc: jolt.io-poller/waits is a GLOBAL monotonic
-  ;; counter, already nonzero from check 1's own registration by the time we
-  ;; get here, so "> 0" alone would pass instantly without ever proving THIS
-  ;; check's own registration made the poller wait. Comparing against this
-  ;; snapshot instead requires an actual increase after fc parks.
-  (set! waits-before-3 (ev "@jolt.io-poller/waits"))
   (set! fc (sa-fiber-spawn read-thunk-3))
   (set! fc-parked
     (wait-until (lambda () (eq? (jolt-fiber-state fc) 'parked)) 15.0 "3. the pipe-read fiber parked"))
   (ok "3. the pipe-read fiber parked" fc-parked)
-  ;; the poller entered its blocking wait (jolt.io-poller/waits increments each
-  ;; round, immediately before kevent/epoll_wait) — so gc-full! below races a
-  ;; thread that is (about to be / already) inside the blocking foreign call
+  ;; The registration does not wake the poller, so its round counter says nothing
+  ;; about THIS park. What the check needs is that the poller is settled in its
+  ;; blocking wait when gc-full! runs: it started long before (check 1), nothing has
+  ;; fired for this pipe yet, and so the counter holds still across a settle.
   (set! w3
-    (wait-until (lambda () (> (ev "@jolt.io-poller/waits") waits-before-3)) 15.0
-                "3. the poller entered its wait"))
-  (ok "3. the poller entered its blocking wait for THIS check's own registration (counter increased)" w3)
+    (let ((before (ev "@jolt.io-poller/waits")))
+      (sleep (make-time 'time-duration 50000000 0))
+      (and (> before 0) (= before (ev "@jolt.io-poller/waits")))))
+  (ok "3. the poller sits in its blocking wait with this check's registration in the kernel" w3)
   (sleep (make-time 'time-duration 50000000 0))  ; let it settle into the wait
   (set! gc-ok
     (guard (e (#t (printf "  FAIL detail: gc-full! raised ~a\n" (render-condition e)) #f))
@@ -280,6 +281,7 @@
   (ok "3. jolt.host/gc-full! succeeded while the poller was blocked (a pipe registration mid-flight)"
       gc-ok)
   (ok "3. the parked fiber survived the collection" (eq? (jolt-fiber-state fc) 'parked))
+  (ev "(doto (:in p3) (.write (.getBytes \"go\\n\")) (.flush) (.close))")
   (set! fc-done
     (wait-until (lambda () (eq? (jolt-fiber-state fc) 'done)) 15.0 "3. the read resumed after gc-full!"))
   (ok "3. the fiber completed after gc-full! with the correct payload"
@@ -373,7 +375,7 @@
     "(load \"host/chez/gate-boot.ss\")\n"
     "(load \"host/chez/loader.ss\")\n"
     "(hashtable-delete! loaded-ns \"jolt.ffi\")\n"
-    "(set-source-roots!* '(\"jolt-core\" \"stdlib\" \"vendor/fs/src\" \"vendor/process/src\" \"vendor/grenadine/src\"\n"
+    "(set-source-roots!* '(\"jolt-core\" \"stdlib\" \"compatibility\" \"vendor/fs/src\" \"vendor/process/src\" \"vendor/cli/src\" \"vendor/grenadine/src\"\n"
     "                      \"vendor/grenadine-generated\"))\n"
     "(load \"host/chez/java/ffi.ss\")\n"
     "(define (ev s) (jolt-compile-eval s \"user\"))\n"
@@ -390,8 +392,8 @@
     "(ev \"(require 'jolt.process)\")\n"
     "(define pre (poller-loaded?))\n"
     ;; -- off a fiber: the blocking fallback, and no autoload --
-    "(ev \"(def np1 (jolt.process/process [\\\"sh\\\" \\\"-c\\\" \\\"sleep 0.3; printf npo\\\"]))\")\n"
     "(define t1 (mono-nanos))\n"
+    "(ev \"(def np1 (jolt.process/process [\\\"sh\\\" \\\"-c\\\" \\\"sleep 0.3; printf npo\\\"]))\")\n"
     "(define r1 (ev \"(let [b (byte-array 64) n (.read (:out np1) b 0 64)] (String. b 0 n \\\"UTF-8\\\"))\"))\n"
     "(define el1 (/ (exact->inexact (- (mono-nanos) t1)) 1000000.0))\n"
     "(define mid (poller-loaded?))\n"
@@ -427,26 +429,35 @@
     ;; on the same commit. Now nothing is on a clock: the readers park until we send
     ;; EOF below, so if parking did NOT free a carrier sib can never run at all and
     ;; the wait times out, which is the real property this check is for.
-    "(define sib (sa-fiber-spawn (lambda () (if ((all-state? 'parked)) 606 -1))))\n"
-    "(define sib-ran (and (wait-until (lambda () (eq? (jolt-fiber-state sib) 'done)) 5.0)\n"
-    "                     (eqv? (jolt-fiber-result sib) 606)))\n"
+    ;; sib records the readers' states rather than requiring both 'parked at
+    ;; the instant it runs: parked2 has already seen both parked, neither can
+    ;; finish before the EOF below, and a reader passing through 'ready or
+    ;; 'running on the other carrier as it re-parks is not a failure. The old
+    ;; check failed once on a bionic runner with both readers parked before and
+    ;; done after, its report silent on sib itself (it prints sib now). A reader that never parked
+    ;; (the blocking fallback) fails parked2, and one stuck on a carrier leaves
+    ;; the other free, so what sib proves is that it ran before any reader was
+    ;; done.
+    "(define sib (sa-fiber-spawn (lambda () (map jolt-fiber-state fs))))\n"
+    "(define sib-ran (and (wait-until (lambda () (eq? (jolt-fiber-state sib) 'done)) 15.0)\n"
+    "                     (let ((r (jolt-fiber-result sib))) (and (list? r) (not (memq 'done r))))))\n"
     "(define post (poller-loaded?))\n"
     ;; only now let the readers finish: closing our end of each stdin is the EOF
     ;; their `cat` is waiting for.
     "(ev \"(doseq [p np2s] (.close (:in p)))\")\n"
     "(define done2 (wait-until (all-state? 'done) 15.0))\n"
     "(define r2 (map jolt-fiber-result fs))\n"
-    "(if (and (not pre) (string? r1) (string=? r1 \"npo\") (> el1 150.0) (not mid)\n"
+    "(if (and (not pre) (string? r1) (string=? r1 \"npo\") (>= el1 300.0) (not mid)\n"
     "         parked2 sib-ran post done2 (equal? r2 (list \"npf\" \"npf\")))\n"
     "    (begin (printf \"NO-POLLER-PROBE OK thread-read=~,1fms\\n\" el1) (exit 0))\n"
     "    (begin (printf (string-append \"NO-POLLER-PROBE FAIL pre=~a r1=~a el1=~,1fms mid=~a\"\n"
-    "                                  \" parked2=~a sib-ran=~a post=~a done2=~a r2=~s\"\n"
+    "                                  \" parked2=~a sib-ran=~a sib=~a/~s post=~a done2=~a r2=~s\"\n"
     "                                  \" states=~a\\n\")\n"
-    "                   pre r1 el1 mid parked2 sib-ran post done2 r2\n"
-    "                   (map jolt-fiber-state fs))\n"
+    "                   pre r1 el1 mid parked2 sib-ran (jolt-fiber-state sib) (jolt-fiber-result sib)\n"
+    "                   post done2 r2 (map jolt-fiber-state fs))\n"
     "           (exit 1)))\n"))
   (set! no-poller-path
-    (string-append "/tmp/jolt-fibers-process-io-no-poller-probe-" (number->string (get-process-id)) ".ss"))
+    (string-append (host-temp-dir) "/jolt-fibers-process-io-no-poller-probe-" (number->string (get-process-id)) ".ss"))
   (let ((p (open-output-file no-poller-path 'replace)))
     (display no-poller-script p)
     (close-output-port p))

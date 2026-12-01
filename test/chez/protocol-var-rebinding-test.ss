@@ -63,7 +63,7 @@
       (set-dl! #t)
       (let ((emitted (emit-top (annotated-call (if mono? "closed-mono" "closed-poly") mono?))))
         (gate-check "closed-world keeps selected protocol optimization"
-                    (gate-sub? emitted (if mono? "devirt-resolve" "jolt-pic-make")) #t)
+                    (gate-sub? emitted (if mono? "devirt-resolve" "jolt-pic-add")) #t)
         (run-emit emitted)
         (gate-check "closed-world correct dispatch"
                     (evals (if mono? "(closed-mono box)" "(closed-poly box)")) 7))

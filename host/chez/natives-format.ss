@@ -18,7 +18,7 @@
 ;; clause could select it. %c also takes a char.
 (define (fmt-numeric d a f)
   (cond ((jolt-nil? a) "null")
-        ((or (number? a) (and (char? a) (char=? d #\c))) (f a))
+        ((or (number? a) (and (or (char? a) (jsurr? a)) (char=? d #\c))) (f a))
         (else (jolt-throw (jolt-host-throwable "java.util.IllegalFormatConversionException"
                 (string-append (string d) " != " (jolt-class-name a)))))))
 ;; %x / %X / %o are UNSIGNED conversions on the JVM: a negative argument prints the
@@ -53,15 +53,18 @@
 ;; the JVM formats 123.045 as "123,045" under de. Bound rather than passed so
 ;; every directive path picks it up without threading an argument through.
 (define format-decimal-sep (make-parameter "."))
+;; …and the , flag's grouping separator, "," but for the locale's ("1.234,5" under de)
+(define format-grouping-sep (make-parameter ","))
 ;; --- the decimal digits of a number ---------------------------------------------
 ;; (num-digits x) -> (values digits expo) for a finite x >= 0: digits are the
 ;; significant decimal digits with no leading or trailing zeros ("0" for zero),
-;; and x = 0.DIGITS x 10^expo. A flonum's digits are Chez's shortest round-trip
-;; print, which is the digit string java.util.Formatter rounds too: it formats
-;; from FloatingDecimal's digits, not from the binary value, so 1.005 rounds to
-;; 1.01 at two places where the binary value 1.00499… would round down, and
-;; (format "%.20f" 0.1) pads zeros rather than printing the expansion. A
-;; BigDecimal's digits are its unscaled value against its scale, exact.
+;; and x = 0.DIGITS x 10^expo. A flonum's digits are Double.toString's
+;; (number-print.ss jolt-flonum-digits), which is the digit string
+;; java.util.Formatter rounds too: it formats from those digits, not from the
+;; binary value, so 1.005 rounds to 1.01 at two places where the binary value
+;; 1.00499… would round down, and (format "%.20f" 0.1) pads zeros rather than
+;; printing the expansion. A BigDecimal's digits are its unscaled value against
+;; its scale, exact.
 (define (str-index s c)
   (let loop ((i 0))
     (cond ((fx=? i (string-length s)) #f) ((char=? (string-ref s i) c) i) (else (loop (fx+ i 1))))))
@@ -77,20 +80,8 @@
   (if (jbigdec? x)
       (let ((u (number->string (abs (jbigdec-unscaled x)))))
         (digits-normalize u (- (string-length u) (jbigdec-scale x))))
-      (let* ((s (number->string (inexact x)))   ; "123.45" | "1e100" | "1.5e-7" | "123456789.0"
-             ;; a denormal prints with its bit count after a bar ("1e-320|11"):
-             ;; cut there before splitting the exponent off
-             (bar (or (str-index s #\|) (string-length s)))
-             (s (substring s 0 bar))
-             (epos (or (str-index s #\e) (string-length s)))
-             (mant (substring s 0 epos))
-             (e10 (if (fx<? epos (string-length s))
-                      (string->number (substring s (fx+ epos 1) (string-length s)))
-                      0))
-             (dot (str-index mant #\.))
-             (int-part (if dot (substring mant 0 dot) mant))
-             (frac-part (if dot (substring mant (fx+ dot 1) (string-length mant)) "")))
-        (digits-normalize (string-append int-part frac-part) (+ e10 (string-length int-part))))))
+      (let ((d (jolt-flonum-digits (inexact x))))
+        (values (car d) (cdr d)))))
 ;; (digits-round digits n) -> (cons digits* carry?): the first n digits, rounded
 ;; half up on the one after them -- java.util.Formatter's applyPrecision looks
 ;; at exactly that one digit. carry? says the round went past the top digit
@@ -158,7 +149,7 @@
     (let loop ((i (string-length int)) (acc '()))
       (if (fx<=? i 3)
           (apply string-append (substring int 0 i) (append acc (list rest)))
-          (loop (fx- i 3) (cons (string-append "," (substring int (fx- i 3) i)) acc))))))
+          (loop (fx- i 3) (cons (string-append (format-grouping-sep) (substring int (fx- i 3) i)) acc))))))
 
 ;; --- %a: the hexadecimal-float conversion ----------------------------------------
 ;; With NO precision %a is Double.toHexString's spelling: 0x1.<13 hex mantissa
@@ -310,14 +301,40 @@
   (for-each (lambda (c) (when (fmt-flag? flags c) (fmt-flag-mismatch sub c)))
             '(#\# #\+ #\space #\0 #\, #\())
   (when prec (fmt-precision-throw prec)))
+;; 0 pads a NUMBER: the general, character and %% conversions refuse it.
+(define (fmt-zero-ok? d) (and (memv d '(#\d #\o #\x #\X #\e #\E #\f #\g #\G #\a #\A)) #t))
+;; Flags that make no sense together (+ with space, - with 0), the JVM's
+;; IllegalFormatFlagsException; and a flag that needs a width to mean anything
+;; (- and 0) with none given, its MissingFormatWidthException, whose message is
+;; the specifier.
+(define (fmt-flags-throw flags)
+  (fmt-jvm-throw "java.util.IllegalFormatFlagsException"
+                 (string-append "Flags = '" (list->string (reverse flags)) "'")))
+(define (fmt-missing-width d flags)
+  (fmt-jvm-throw "java.util.MissingFormatWidthException"
+                 (string-append "%" (list->string (reverse flags)) (string d))))
 (define (fmt-check-flags d flags width prec)
+  ;; %n takes no flag at all, and says so with the flags exception
+  (when (and (char=? d #\n) (pair? flags)) (fmt-flags-throw flags))
   (when (and (fmt-flag? flags #\#) (not (fmt-alt-ok? d))) (fmt-flag-mismatch d #\#))
   (when (and (fmt-flag? flags #\,) (not (fmt-group-ok? d))) (fmt-flag-mismatch d #\,))
   (when (and (fmt-flag? flags #\() (not (fmt-paren-ok? d))) (fmt-flag-mismatch d #\())
   (when (and (fmt-flag? flags #\+) (not (fmt-sign-ok? d))) (fmt-flag-mismatch d #\+))
   (when (and (fmt-flag? flags #\space) (not (fmt-sign-ok? d))) (fmt-flag-mismatch d #\space))
+  (when (and (fmt-flag? flags #\0) (not (fmt-zero-ok? d))) (fmt-flag-mismatch d #\0))
+  (when (and (not width) (or (fmt-flag? flags #\-) (fmt-flag? flags #\0))) (fmt-missing-width d flags))
+  (when (or (and (fmt-flag? flags #\+) (fmt-flag? flags #\space))
+            (and (fmt-flag? flags #\-) (fmt-flag? flags #\0)))
+    (fmt-flags-throw flags))
   (when (and prec (not (fmt-prec-ok? d))) (fmt-precision-throw prec))
   (when (and width (memv d '(#\n))) (fmt-width-throw width)))
+;; ( + and space on a RADIX conversion are for a BigInteger argument only: the
+;; JVM formats a long as its two's-complement bit pattern there, which has no
+;; sign to show, and refuses the flags with the mismatch exception.
+(define (fmt-check-radix-sign-flags d a flags)
+  (unless (bignum? a)
+    (for-each (lambda (c) (when (fmt-flag? flags c) (fmt-flag-mismatch d c)))
+              '(#\( #\+ #\space))))
 ;; the # flag's radix prefix, empty when the flag is absent
 (define (fmt-alt-prefix d flags)
   (if (fmt-flag? flags #\#)
@@ -363,6 +380,8 @@
 (define (fmt-real d a flags width render)
   (cond
     ((jolt-nil? a) (fmt-pad "null" flags width #f))
+    ;; Formatter prints a Float as the double it widens to
+    ((jfloat? a) (fmt-real d (jfloat-fl a) flags width render))
     ((flonum? a)
      (cond ((nan? a) (fmt-sign-pad #f "NaN" flags width #f))
            ((infinite? a) (fmt-sign-pad (< a 0) "Infinity" flags width #f))
@@ -377,6 +396,7 @@
 (define (fmt-hex-real d a flags width prec)
   (cond
     ((jolt-nil? a) (fmt-pad "null" flags width #f))
+    ((jfloat? a) (fmt-hex-real d (jfloat-fl a) flags width prec))
     ((flonum? a)
      (cond ((nan? a) (fmt-sign-pad #f "NaN" flags width #f))
            ((infinite? a) (fmt-sign-pad (< a 0) "Infinity" flags width #f))
@@ -385,6 +405,18 @@
                                       (if (char=? d #\A) (string-upcase s) s))
                                     flags width))))
     (else (fmt-conversion-throw d a))))
+;; %c of a number is Character.isValidCodePoint: past U+10FFFF is the JVM's
+;; IllegalFormatCodePointException — not the raw Chez condition integer->char
+;; would raise, which no catch clause could select. A lone surrogate is a valid
+;; code point there and renders as itself; a Chez string holds code points, not
+;; UTF-16 units, so it has no representation here and renders as U+FFFD.
+(define (fmt-code-point n)
+  (let ((cp (->long n)))
+    (cond ((or (< cp 0) (> cp #x10FFFF))
+           (fmt-jvm-throw "java.util.IllegalFormatCodePointException"
+                          (string-append "Code point = 0x" (number->string (if (< cp 0) (- cp) cp) 16))))
+          ((and (>= cp #xD800) (<= cp #xDFFF)) (integer->char #xFFFD))
+          (else (integer->char cp)))))
 (define (fmt-directive d a flags width prec)
   (fmt-check-flags d flags width prec)
   (let ((grouped (lambda (s) (if (fmt-flag? flags #\,) (fmt-group s) s)))
@@ -402,6 +434,7 @@
       ((#\x #\X #\o)
        (cond ((jolt-nil? a) (fmt-pad "null" flags width #f))
              ((fmt-integer? a)
+              (fmt-check-radix-sign-flags d a flags)
               ;; Chez spells hex digits in upper case; %x is the lower-case conversion
               (let* ((s (fmt-radix a (if (char=? d #\o) 8 16)))
                      (s (cond ((char=? d #\X) (string-upcase s))
@@ -421,7 +454,11 @@
       ((#\B) (fmt-pad (string-upcase (fmt-truncate (if (jolt-truthy? a) "true" "false") prec)) flags width #f))
       ((#\h) (fmt-pad (fmt-truncate (fmt-hash a) prec) flags width #f))
       ((#\H) (fmt-pad (string-upcase (fmt-truncate (fmt-hash a) prec)) flags width #f))
-      ((#\c) (fmt-pad (fmt-numeric d a (lambda (n) (if (char? n) (string n) (string (integer->char (->long n))))))
+      ;; a surrogate unit ((char 0xD83D)) is a char too; on its own it is a
+      ;; lone unit, U+FFFD in finished text
+      ((#\c) (fmt-pad (fmt-numeric d a (lambda (n) (cond ((char? n) (string n))
+                                                         ((jsurr? n) jolt-replacement-string)
+                                                         (else (string (fmt-code-point n))))))
                       flags width #f))
       (else (fmt-unknown-conversion (string d))))))
 
@@ -438,7 +475,13 @@
 ;; instead of growing a bignum, which used to reach fx* and escape as a raw
 ;; "fixnum overflow" ArithmeticException that no catch clause could select.
 (define fmt-int-max 2147483647)
-(define (jolt-format fmt . args)
+;; SINK, when not #f, is handed the output a piece at a time, in the units
+;; java.util.Formatter appends to its destination: each run of literal text, and
+;; each directive's text (%n and %% included). PrintWriter/PrintStream .printf
+;; write those pieces separately, as the JDK's do; format and String/format pass
+;; #f and get the one string.
+(define (jolt-format fmt . args) (jolt-format* #f fmt args))
+(define (jolt-format* sink fmt args)
   (let* ((fmt (jolt-need-string fmt))
          (n (string-length fmt))
          (argv (list->vector args))
@@ -462,10 +505,15 @@
         (and ds (fx<? (cdr ds) n) (char=? (string-ref fmt (cdr ds)) #\$)
              (cons (car ds) (fx+ (cdr ds) 1)))))
     ;; the flags, in any order; a 0 is a flag only ahead of the width
+    ;; A flag given twice is the JVM's DuplicateFormatFlagsException, not a no-op.
     (define (scan-flags i)
       (let loop ((j i) (acc '()))
         (if (and (fx<? j n) (memv (string-ref fmt j) '(#\- #\# #\+ #\space #\0 #\, #\( #\<)))
-            (loop (fx+ j 1) (cons (string-ref fmt j) acc))
+            (let ((c (string-ref fmt j)))
+              (when (memv c acc)
+                (fmt-jvm-throw "java.util.DuplicateFormatFlagsException"
+                               (string-append "Flags = '" (string c) "'")))
+              (loop (fx+ j 1) (cons c acc)))
             (cons acc j))))
     ;; '.' DIGITS from i -> (cons precision next-index); a bare '.' is precision 0
     (define (scan-prec i)
@@ -478,12 +526,18 @@
     ;; ("abc%" -> '%', "%1$" -> '1')
     (define (unterminated i)
       (fmt-unknown-conversion (if (fx<? (fx+ i 1) n) (string (string-ref fmt (fx+ i 1))) "%")))
+    (define (piece!)
+      (when sink
+        (let ((s (get-output-string out)))
+          (unless (string=? s "") (sink s)))))
     (let loop ((i 0) (ordinary 0) (last -1))
       (if (fx>=? i n)
-          (get-output-string out)
+          (begin (piece!) (get-output-string out))
           (let ((c (string-ref fmt i)))
             (if (not (char=? c #\%))
                 (begin (write-char c out) (loop (fx+ i 1) ordinary last))
+                (begin
+                (piece!)
                 (let* ((idx (scan-index (fx+ i 1)))
                        (fl (scan-flags (if idx (cdr idx) (fx+ i 1))))
                        (flags (car fl))
@@ -499,13 +553,15 @@
                     (cond
                       ;; %%: a literal percent, taking a width but no argument
                       ((char=? d #\%)
-                       (fmt-check-flags d flags #f prec)
+                       (fmt-check-flags d flags width prec)
                        (display (fmt-pad "%" flags width #f) out)
+                       (piece!)
                        (loop (fx+ j 1) ordinary last))
                       ;; %n: the line separator, taking neither width nor argument
                       ((char=? d #\n)
                        (fmt-check-flags d flags width prec)
                        (write-char #\newline out)
+                       (piece!)
                        (loop (fx+ j 1) ordinary last))
                       (else
                        (let* ((date? (or (char=? d #\t) (char=? d #\T)))
@@ -532,10 +588,11 @@
                                                           flags width #f)))
                                         (fmt-directive d a flags width prec))
                                     out))
+                         (piece!)
                          ;; only an un-indexed directive advances the ordinary
                          ;; cursor, and every one of them remembers its argument
                          ;; for a following %<
                          (loop end
                                (if (or idx (fmt-flag? flags #\<)) ordinary (fx+ ordinary 1))
-                               k))))))))))))
+                               k)))))))))))))
 (def-var! "clojure.core" "format" jolt-format)

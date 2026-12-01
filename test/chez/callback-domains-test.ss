@@ -102,11 +102,16 @@
     (set! trace '())
     (ok "legacy mixed procedure/string equality remains legal" (jolt=2 car "child"))
     (ok "legacy predicate/handler effects retained" (equal? '(legacy handler) (reverse trace)))
-    (register-class (lambda (x) (set! trace (cons 'class-p trace)) #t)
-      (lambda (x) "legacy.Class") (lambda (x) (jolt-vector "legacy.Class")))
-    (set! trace '())
-    (ok "legacy tags still claim non-table" (equal? '("legacy.Class") (value-host-tags "child")))
-    (ok "legacy class predicate effect retained" (equal? '(class-p) (reverse trace))))))
+    ;; Since Jolt 0.8.32 a library class arm is probed as it registers
+    ;; (host-class.ss register-class-arm-checked!): a legacy predicate that
+    ;; claims a runtime-owned type is refused rather than silently shadowed by
+    ;; the (class x) fast path.
+    (ok "legacy class predicate claiming runtime-owned types is refused"
+        (and (thrown (lambda ()
+                       (register-class (lambda (x) #t)
+                         (lambda (x) "legacy.Class")
+                         (lambda (x) (jolt-vector "legacy.Class")))))
+             #t)))))
 
 (isolated (lambda ()
   (let ((obj (table)) (trace '()))

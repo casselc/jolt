@@ -1,9 +1,21 @@
+;;   Portions of this file are from Clojure's src/clj/clojure/walk.clj,
+;;   Copyright (c) Rich Hickey. All rights reserved.
+;;   The use and distribution terms for that software are covered by the
+;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
+
 ; Jolt Standard Library: clojure.walk
 ; Tree walking for Clojure data structures.
+
+(ns clojure.walk)
 
 (defn walk
   [inner outer form]
   (cond
+    ; a map entry is also vector?, so it goes first and is rebuilt as an entry,
+    ; as Clojure's IMapEntry branch does: outer sees (map-entry? x) true, and
+    ; a walk that tells an entry from a 2-vector (to rewrite the vectors in a
+    ; map's values, say) doesn't take the entry for one of them
+    (map-entry? form) (outer (jolt.host/map-entry (inner (key form)) (inner (val form))))
     ; vectors/maps first so seq? can't swallow them (a vector is not seq? on
     ; jolt, but keep the concrete branches authoritative). Re-attach the form's
     ; metadata to the rebuilt collection, as Clojure does — a metadata-driven walk
@@ -23,6 +35,10 @@
     ; (rewrite-clj's #() reader bumps an arg-count atom during the walk, read right
     ; after) runs now, not lazily when the result is later realized.
     (seq? form) (outer (with-meta (doall (map inner form)) (meta form)))
+    ; a set, or any other collection, rebuilt from its walked elements as
+    ; Clojure's (coll? form) branch does: without it a set was never walked
+    ; into, so postwalk-replace left a set's elements alone
+    (coll? form) (outer (with-meta (into (empty form) (map inner form)) (meta form)))
     :else (outer form)))
 
 (defn postwalk

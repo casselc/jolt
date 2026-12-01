@@ -56,7 +56,27 @@
   '(flvector-ref flvector-set! fxvector-ref fxvector-set!
     bytevector-s8-ref bytevector-s8-set!))
 
+;; The unboxed paths' range check sees the index after the JVM would have
+;; refused it: an index outside the int range is RT.intCast's
+;; ArithmeticException (or, past the long range, its IllegalArgumentException),
+;; not an out-of-bounds read. index-int-check! (collections.ss) is that rule;
+;; this asks it, and answers the throwable it raises as (class . message).
+(define (array-index-int-refusal c)
+  (and (who-condition? c) (memq (condition-who c) array-index-whos)
+       (irritants-condition? c)
+       (let ((irr (condition-irritants c)))
+         (and (list? irr) (= (length irr) 2)
+              (let ((i (car irr)))
+                (and (integer? i) (exact? i)
+                     (not (and (fixnum? i) (fx<=? -2147483648 i 2147483647)))
+                     (if (and (>= i -9223372036854775808) (<= i 9223372036854775807))
+                         (cons "java.lang.ArithmeticException" "integer overflow")
+                         (cons "java.lang.IllegalArgumentException"
+                               (string-append "Value out of range for long: " (number->string i))))))))))
 (define (fault-class c)
+  (let ((r (array-index-int-refusal c)))
+    (if r (car r) (fault-class-of c))))
+(define (fault-class-of c)
   (let* ((m (if (message-condition? c) (condition-message c) ""))
          (m (if (string? m) m ""))
          (irr (if (irritants-condition? c) (condition-irritants c) '()))
@@ -85,11 +105,69 @@
       ((has? "is not ") (nil-or-cast))
       (else "java.lang.RuntimeException"))))
 
+;; An array backing's own range check (array-index-whos) carries the index and
+;; the backing as irritants; the JVM's message for it is "Index 5 out of bounds
+;; for length 3", which is what the generic array path already throws.
+(define (array-index-fault-message c)
+  (and (who-condition? c) (memq (condition-who c) array-index-whos)
+       (irritants-condition? c)
+       (let ((irr (condition-irritants c)))
+         (and (list? irr) (= (length irr) 2) (and (integer? (car irr)) (exact? (car irr)))
+              (let* ((b (cadr irr))
+                     (n (cond ((flvector? b) (flvector-length b))
+                              ((fxvector? b) (fxvector-length b))
+                              ((bytevector? b) (bytevector-length b))
+                              (else #f))))
+                (and n (string-append "Index " (number->string (car irr))
+                                      " out of bounds for length " (number->string n))))))))
+;; A read or write on a port that the OS refused: Chez raises "failed on ~s:
+;; ~(~a~)" with the port and the errno's text, and the JDK's IOException message
+;; is that text alone ("Invalid argument", "Is a directory"), with no port in it.
+(define (port-errno-fault-message c)
+  (and (i/o-error? c) (message-condition? c) (irritants-condition? c)
+       (let ((m (condition-message c)) (irr (condition-irritants c)))
+         (and (string? m) (fault-template-has? m "failed on ~s: ")
+              (list? irr) (= (length irr) 2) (port? (car irr)) (string? (cadr irr))
+              (cadr irr)))))
+;; A wrong-arity application, which Chez refuses at the callee's entry: the
+;; irritants are the argument count and the procedure. The fixed-arity invoke
+;; helpers (seq.ss jolt-invoke-tN) leave the check to Chez, so this is the
+;; ArityException a wrong-arity call to a Clojure fn throws, and it gets the
+;; JVM's message, naming the fn the way jolt-proc-arity-error does.
+(define (arity-fault-message c)
+  (and (message-condition? c) (irritants-condition? c)
+       (let ((m (condition-message c)) (irr (condition-irritants c)))
+         (and (string? m) (fault-template-has? m "incorrect number of arguments")
+              (list? irr) (= (length irr) 2)
+              (fixnum? (car irr)) (procedure? (cadr irr))
+              (string-append "Wrong number of args (" (jvm-arity-count (car irr))
+                             ") passed to: " (jolt-proc-arity-name (cadr irr)))))))
+;; A reference to a Scheme top-level variable that has no value: Chez raises
+;; "variable ~:s is not bound" with the symbol. The generic rendering prints the
+;; irritant through jolt's printer, where a raw Scheme symbol is just an
+;; #object[:object …] -- which named nothing for anyone chasing one. The symbol's
+;; own name, and a gensym's unique name, say which variable it was.
+(define (unbound-variable-fault-message c)
+  (and (message-condition? c) (irritants-condition? c)
+       (let ((m (condition-message c)) (irr (condition-irritants c)))
+         (and (string? m) (fault-template-has? m "is not bound")
+              (list? irr) (= (length irr) 1) (symbol? (car irr))
+              (let ((s (car irr)))
+                (string-append "variable "
+                               (if (gensym? s)
+                                   (string-append (symbol->string s) " (" (gensym->unique-string s) ")")
+                                   (symbol->string s))
+                               " is not bound"))))))
 (define (fault-message c)
   ;; a message that fails to render must not raise inside the handler that is
   ;; unwrapping the fault
   (guard (e (#t "host fault"))
-    (condition->message-string c)))
+    (or (let ((r (array-index-int-refusal c))) (and r (cdr r)))
+        (arity-fault-message c)
+        (array-index-fault-message c)
+        (port-errno-fault-message c)
+        (unbound-variable-fault-message c)
+        (condition->message-string c))))
 
 ;; First sight of a condition is also where its throw site is stashed, unless
 ;; the uncaught-path handler (jolt-capture-fault!, which runs before the stack
@@ -107,6 +185,11 @@
           (let ((t (jolt-host-throwable (fault-class c) (fault-message c))))
             (hashtable-set! fault-throwables c t)
             (hashtable-set! fault-conditions t c)
+            ;; The thread is now handling t, raised where c was: a catch that
+            ;; does not match rethrows it, and jolt-throw keeps this capture
+            ;; for a rethrow rather than starting the trace at the catch.
+            (when (continuation-condition? c)
+              (jolt-throw-cont (cons t (condition-continuation c))))
             t)))))
 
 (set! jolt-fault->throwable jolt-fault-throwable)

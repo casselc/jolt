@@ -20,14 +20,15 @@ jobs:
           sudo apt-get install -y build-essential git liblz4-dev zlib1g-dev libncurses-dev uuid-dev xxd
       - name: Cache Chez Scheme
         id: cache-chez
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /opt/chez
-          key: chez-${{ runner.os }}-${{ env.ImageOS }}-v10.4.1-x11off
+          key: chez-${{ runner.os }}-${{ env.ImageOS }}-v10.4.1-x11off-${{ hashFiles('host/chez/chez-patches/*.patch') }}
       - name: Build Chez Scheme from source
         if: steps.cache-chez.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch v10.4.1 https://github.com/cisco/ChezScheme.git /tmp/chez-src
+          sh "$GITHUB_WORKSPACE/ci/apply-chez-patches.sh" /tmp/chez-src
           cd /tmp/chez-src
           ./configure --installprefix=/opt/chez --threads --disable-x11
           make -j"$(nproc)"
@@ -38,6 +39,8 @@ jobs:
           printf '#!/bin/sh\nexec /opt/chez/bin/scheme "$@"\n' > /opt/chez/bin/chez
           chmod +x /opt/chez/bin/chez
           echo '/opt/chez/bin' >> "$GITHUB_PATH"
+          echo 'CHEZ=/opt/chez/bin/chez' >> "$GITHUB_ENV"
+          echo 'JOLT_CHEZ=/opt/chez/bin/chez' >> "$GITHUB_ENV"
       - name: Build jolt with the watchdog
         run: |
           set -eu

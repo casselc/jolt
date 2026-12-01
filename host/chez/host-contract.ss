@@ -31,11 +31,16 @@
 (define hc-kw-ns    (keyword #f "ns"))
 (define hc-kw-name  (keyword #f "name"))
 (define hc-kw-var   (keyword #f "var"))
+(define hc-kw-private (keyword #f "private"))
 (define hc-kw-unresolved (keyword #f "unresolved"))
 (define hc-kw-class (keyword #f "class"))
 (define hc-kw-num-ret (keyword #f "num-ret"))
 (define hc-kw-double (keyword #f "double"))
 (define hc-kw-long (keyword #f "long"))
+(define hc-kw-float (keyword #f "float"))
+(define hc-kw-jolt-num-ret (keyword "jolt" "num-ret"))
+(define hc-kw-jvm-long-ret (keyword #f "jvm-long-ret"))
+(define hc-kw-arglists (keyword #f "arglists"))
 (define hc-kw-inst  (keyword #f "#inst"))
 (define hc-kw-uuid  (keyword #f "#uuid"))
 (define hc-kw-bigdec (keyword #f "bigdec"))
@@ -116,6 +121,19 @@
 (define (hc-allow-unresolved-vars?)
   (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*allow-unresolved-vars*"))))
 
+;; jolt.host/*invoke-rewrite* read at compile time: a hook over calls through a
+;; VAR. (f var-ns var-name form) answers a replacement form, or nil to leave the
+;; call alone; the analyzer consults it at its invoke arm only for a head that
+;; is a symbol, is not a local, and resolves to a var -- a local named `resolve`
+;; is a local call whatever the hook thinks of clojure.core/resolve -- and after
+;; macro expansion, so a macro-emitted (clojure.core/require ...) is seen like a
+;; hand-written one. nil (the default) costs one deref per var call analyzed.
+;; jolt.loader binds it while evaluating a context's source, so `require` and
+;; its kin carry the loader that owns the code, whoever calls the fn later.
+(define (hc-invoke-rewriter)
+  (let ((f (guard (e (#t #f)) (var-deref "jolt.host" "*invoke-rewrite*"))))
+    (if (or (not f) (jolt-nil? f)) #f f)))
+
 ;; --- form accessors ---------------------------------------------------------
 (define (hc-char-code x) (char->integer x))  ; native Chez char -> codepoint
 (define (hc-sym-name x) (symbol-t-name x))
@@ -167,6 +185,10 @@
 ;; string. Long/BigInt/Ratio already round-trip as plain number constants; these are
 ;; the host-object constants that had no VALUE path (only a tagged-form path).
 ;; jbigdec?/jinst?/juuid? and the string accessors resolve at call time (runtime).
+;; A Float has no literal syntax, so it embeds as the cast that makes it:
+;; the analyzer emits (clojure.core/float <its double>).
+(define (hc-float-value? x) (jfloat? x))
+(define (hc-float-value-double x) (jfloat-fl x))
 (define (hc-bigdec-value? x) (jbigdec? x))
 (define (hc-bigdec-value-source x) (jbigdec->string x))
 (define (hc-inst-value? x) (jinst? x))
@@ -180,12 +202,28 @@
 (define hc-kw-line   (keyword #f "line"))
 (define hc-kw-column (keyword #f "column"))
 (define hc-kw-file   (keyword #f "file"))
+;; A position with no :file -- a quoted list, which keeps its :line/:column as
+;; the JVM's does, eval'd at runtime; a form eval compiled at the enclosing
+;; position -- is in the file being compiled, as everything the reference's
+;; Compiler compiles is in SOURCE_PATH: the reader's file while a file is read,
+;; else *file* when something has bound it. *file*'s root ("NO_SOURCE_PATH", a
+;; -e or REPL entry) names no file, and leaves the position without one.
+(define hc-file-cell #f)
+(define (hc-enclosing-file)
+  (let ((p (rdr-source-file)))
+    (if p
+        (rdr-file-name-of p)
+        (begin
+          (unless hc-file-cell (set! hc-file-cell (var-cell-lookup "clojure.core" "*file*")))
+          (let ((f (and hc-file-cell (jolt-deref hc-file-cell))))
+            (and (string? f) (not (string=? f "NO_SOURCE_PATH")) f))))))
 (define (hc-form-position x)
   (let ((m (jolt-meta x)))
     (if (and (pmap? m) (not (jolt-nil? (jolt-get m hc-kw-line))))
         (let ((line (jolt-get m hc-kw-line))
               (col  (jolt-get m hc-kw-column))
-              (file (jolt-get m hc-kw-file)))
+              (file (let ((f (jolt-get m hc-kw-file)))
+                      (if (jolt-nil? f) (or (hc-enclosing-file) jolt-nil) f))))
           (if (jolt-nil? file)
               (jolt-hash-map hc-kw-line line hc-kw-column col)
               (jolt-hash-map hc-kw-line line hc-kw-column col hc-kw-file file)))
@@ -226,6 +264,43 @@
 (define (hc-current-ns ctx) (chez-actx-cns ctx))
 (define (hc-late-bind? ctx) #t)            ; Chez has no interpreter to punt to
 
+;; In-order visibility for the seed mint (bootstrap.ss). The mint compiles every
+;; source form in a process that already holds the PREVIOUS seed, so every var
+;; the seed defines is live before the walk reaches its def. Without a gate, a
+;; reference above its def -- (binding [*x* ...]) or a call, in the same file or
+;; a namespace walked later -- fails only on the first pass, where the old seed
+;; lacks the var, then resolves against the old seed on every later pass, so the
+;; fixpoint converges on code no in-order load could have compiled: the JVM's
+;; "Unable to resolve var", silently accepted. #f outside the mint; during it, a
+;; table of the "ns/name" keys the seed loads defined that the walk has not yet
+;; interned (hc-intern! at def analysis, or a top-level defmacro), each
+;; invisible until then. Vars the host runtime defines are never in it: they
+;; precede every form.
+(define hc-mint-unwalked #f)
+(define (hc-mint-gate! tbl) (set! hc-mint-unwalked tbl))
+(define (hc-mint-walked! ns nm)
+  (let ((t hc-mint-unwalked))
+    (when t (hashtable-delete! t (string-append ns "/" nm)))))
+;; A defmacro's expander runs only when a later form expands it, long after the
+;; seed has every tier loaded, so the core tiers let expander bodies name what a
+;; later tier defines (ns uses let, defn uses subvec); the mint lowers them with
+;; the gate off. Its own (clojure.core/fn …) head, which 00-syntax defines below
+;; its first macros, is covered by the same rule.
+(define (hc-mint-ungated thunk)
+  (let ((t hc-mint-unwalked))
+    (if t
+        (dynamic-wind
+          (lambda () (set! hc-mint-unwalked #f))
+          thunk
+          (lambda () (set! hc-mint-unwalked t)))
+        (thunk))))
+(define (hc-mint-visible c)
+  (let ((t hc-mint-unwalked))
+    (and c
+         (or (not t)
+             (not (hashtable-contains? t (string-append (var-cell-ns c) "/" (var-cell-name c)))))
+         c)))
+
 ;; Resolve a global symbol to its var cell against the compile ns then clojure.core
 ;; (a qualified ns wins). Shared by resolve-global / form-macro? / form-expand-1.
 ;; Normalizes the reader's unqualified-ns sentinel (#f / '() / jolt-nil) like
@@ -236,18 +311,53 @@
          (qualified (and sns (not (jolt-nil? sns)) (not (null? sns)) sns)))
     (if qualified
         ;; a qualified ns may be a require :as alias (s/split -> clojure.string/split)
-        (let ((target (or (chez-resolve-alias (chez-actx-cns ctx) qualified) qualified)))
-          (var-cell-lookup target nm))
-        (or (let ((c (var-cell-lookup (chez-actx-cns ctx) nm)))
+        (let* ((target (or (chez-resolve-alias (chez-actx-cns ctx) qualified) qualified))
+               (c (var-cell-lookup target nm)))
+          ;; a qualified miss is not an error -- the analyzer takes it for a
+          ;; late-bound host static -- so one the gate hides would compile to a
+          ;; call on a class named after the alias. Refuse it here instead.
+          (when (and c (not (hc-mint-visible c)))
+            (jolt-throw (jolt-ex-info (string-append "No such var: " qualified "/" nm
+                                                     " (its def is below this form)")
+                                      (jolt-hash-map))))
+          c)
+        (or ;; an unqualified ns / in-ns is clojure.core's whatever the compile ns
+            ;; maps, as in the JVM's Compiler.lookupVar: a file's ns form is read
+            ;; in its REQUIRER's namespace, and sci.core (which excludes `ns` and
+            ;; defines its own) requiring a lib otherwise analyzed that lib's
+            ;; (ns ...) as a call to sci.core/ns.
+            (and (or (string=? nm "ns") (string=? nm "in-ns"))
+                 (var-cell-lookup "clojure.core" nm))
+            (let ((c (hc-mint-visible (var-cell-lookup (chez-actx-cns ctx) nm))))
               ;; an undefined forward-intern must not shadow a real referred
               ;; or clojure.core var — e.g. the compiler ns referencing `set`,
               ;; which late-binds (interns `jolt.backend-scheme/set` undefined)
               ;; and would otherwise hide clojure.core/set on the mint fixpoint.
-              (and c (var-cell-defined? c) c))
+              (and c (var-cell-defined? c)
+                   ;; def-ordinal visibility (rt.ss var-def-ordinals): during a
+                   ;; build's emit walk the process holds the WHOLE program's
+                   ;; defs, but this file's forms were analyzed in order — a
+                   ;; same-ns var first defined by a LATER top-level form was
+                   ;; NOT resolvable when the in-order load compiled the form
+                   ;; being re-analyzed now, so it must not be here either
+                   ;; (fall through to refer / clojure.core, the in-order
+                   ;; answer). Unstamped vars read 0 and pass; the gate is #f
+                   ;; (off) outside the build's walks.
+                   (let ((cur (jolt-form-ordinal)))
+                     (or (not cur)
+                         (and (fx<=? (var-def-ordinal (chez-actx-cns ctx) nm) cur)
+                              (var-def-visible-in-outer-frames? (chez-actx-cns ctx) nm))))
+                   c))
             ;; a :refer'd name resolves to its source ns
             (let ((ref (chez-resolve-refer (chez-actx-cns ctx) nm)))
-              (and ref (var-cell-lookup (car ref) (cdr ref))))
-            (var-cell-lookup "clojure.core" nm)))))
+              (and ref (hc-mint-visible (var-cell-lookup (car ref) (cdr ref)))))
+            ;; clojure.core last — unless (:refer-clojure :exclude [nm]) or
+            ;; ns-unmap took the name out of this ns. The JVM has no core
+            ;; mapping to fall back on then, so a use ABOVE the ns's own
+            ;; (defn nm …) is "Unable to resolve symbol", not clojure.core/nm
+            ;; (jolt#1095). The same guard jsq-resolve-symbol applies.
+            ;; Public vars only, as the JVM's refer maps them.
+            (hc-mint-visible (chez-core-refer-cell (chez-actx-cns ctx) nm))))))
 
 ;; Runtime macros: a defmacro is emitted into the prelude as a
 ;; def-var! of its cross-compiled expander fn plus (mark-macro! ns name), so the
@@ -329,10 +439,21 @@
                (if changed (hc-keep-identity form (apply jolt-hash-map kvs)) form)))))
       (else form))))
 
+;; A symbol's metadata map is walked too: a def evaluates its name's metadata, so
+;; (def ^{:test (fn [] '`foo)} x …) — the shape clojure.test's deftest expands to
+;; — must not keep a marker the same code in the init would have had lowered.
+(define (hc-walk-sym-meta visit form)
+  (let ((m (symbol-t-meta form)))
+    (if (pmap? m)
+        (let ((nm (hc-walk-map visit m)))
+          (if (eq? nm m) form (jolt-with-meta form nm)))
+        form)))
+
 (define (hc-walk-form visit form)
   (cond
     ((visit form))
-    ((or (symbol-t? form) (hc-literal? form) (empty-list-t? form)) form)
+    ((symbol-t? form) (hc-walk-sym-meta visit form))
+    ((or (hc-literal? form) (empty-list-t? form)) form)
     ((cseq? form)
      (let-values (((items changed) (hc-walk-items visit (seq->list form))))
        (if (not changed)
@@ -386,7 +507,15 @@
     (if (or (jolt-nil? m) (jolt-nil? (jolt-get m hc-kw-file jolt-nil)))
         form
         (jolt-with-meta form (jolt-dissoc2 m hc-kw-file)))))
+;; The compiler's expansion: the call form's position carried onto the
+;; expansion (hc-propagate-pos), so code a macro built names the call site.
 (define (hc-expand-1 ctx form . maybe-env)
+  (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))
+;; What the macro itself returned. clojure.core/macroexpand-1 answers this: the
+;; reference's hands back the expander's value untouched, so (meta
+;; (macroexpand-1 '(when x y))) is nil there -- the position the compiler gives
+;; an expansion comes from its LINE, not from the form.
+(define (hc-expand-1-raw ctx form . maybe-env)
   ;; Normalize the WHOLE call form once, then take both the arguments and &form
   ;; out of the result. Walking each argument separately left &form holding the
   ;; raw shapes — a macro reading (nth &form 1) rather than its parameter still
@@ -411,8 +540,7 @@
     (when (and (procedure? expander)
                (not (proc-accepts? expander (fx+ 2 (length args)))))
       (jolt-arity-error-name (jolt-proc-arity-name expander) (length args)))
-    (hc-propagate-pos form
-      (apply jolt-invoke expander (hc-form-sans-file nform) amp-env args))))
+    (apply jolt-invoke expander (hc-form-sans-file nform) amp-env args)))
 
 ;; Classify a global (non-local) symbol reference against the var registry:
 ;;   {:kind :var :ns NS :name NAME}   — a defined var (compile ns / clojure.core)
@@ -423,13 +551,37 @@
 ;; they classify as :var and the emitter's native-op path lowers them.
 ;; A var's declared numeric return (^double/^long on its name) -> :double/:long,
 ;; read from its meta. Lets jolt.passes.numeric type a call to it.
+;;
+;; :jolt/num-ret is the same answer from a definer that guarantees it rather than
+;; a hint: jolt.ffi/defcfn sets :float on a binding whose C result is a float,
+;; which the binding always answers as a java.lang.Float. A ^float tag is not
+;; read, since on the JVM it is only a hint and coerces nothing.
+;; Whether every arity's arglist carries ^long, (defn f ^long [x] ...): the JVM
+;; then compiles a call to f as answering a primitive long, which decides the
+;; overload a quot/rem over the call takes (jolt.passes.numeric jvm-long-expr?).
+;; Only that message reads it; the call's value is typed by :num-ret alone.
+(define (hc-cell-jvm-long-ret? cell)
+  (let* ((m (and cell (var-cell-meta cell)))
+         (al (and m (jolt-get m hc-kw-arglists))))
+    (and al (not (jolt-nil? al))
+         (let loop ((s (jolt-seq al)) (any #f))
+           (if (or (not s) (jolt-nil? s))
+               any
+               (let* ((v (seq-first s))
+                      (vm (jolt-meta v))
+                      (t (and vm (not (jolt-nil? vm)) (jolt-get vm hc-kw-tag)))
+                      (n (cond ((symbol-t? t) (symbol-t-name t)) ((string? t) t) (else #f))))
+                 (and (equal? n "long") (loop (jolt-seq (seq-more s)) #t))))))))
 (define (hc-cell-num-ret cell)
   (let ((m (and cell (var-cell-meta cell))))
-    (and m (let* ((t (jolt-get m hc-kw-tag))   ; ^double/^long is a symbol; ^"double" a string
-                  (s (cond ((symbol-t? t) (symbol-t-name t)) ((string? t) t) (else #f))))
-             (cond ((equal? s "double") hc-kw-double)
-                   ((equal? s "long") hc-kw-long)
-                   (else #f))))))
+    (and m (let ((declared (jolt-get m hc-kw-jolt-num-ret)))
+             (if (memq declared (list hc-kw-double hc-kw-float))
+                 declared
+                 (let* ((t (jolt-get m hc-kw-tag))   ; ^double/^long is a symbol; ^"double" a string
+                        (s (cond ((symbol-t? t) (symbol-t-name t)) ((string? t) t) (else #f))))
+                   (cond ((equal? s "double") hc-kw-double)
+                         ((equal? s "long") hc-kw-long)
+                         (else #f))))))))
 
 ;; A slash-free dotted symbol whose final segment is Capitalized is a class
 ;; reference (java.util.Map, clojure.lang.Named) — Clojure has no such vars. With
@@ -465,36 +617,81 @@
 ;; tell the two apart on its own: a qualified sym it cannot resolve comes back
 ;; :unresolved whether it is `Math/sqrt` or `no.such.ns/foo`, and reading the
 ;; second as a class static is what made `(no.such.ns/foo 1)` report "Unknown
-;; class no.such.ns" from inside the call. Paired with jolt.host/ns-loaded? below
-;; (ns.ss chez-ns-exists?, the rule find-ns uses) it fires only on a
-;; namespace-shaped ns that is not loaded AT ALL — the JVM's "No such namespace".
+;; class no.such.ns" from inside the call. Paired with jolt.host/namespace-for
+;; below (an alias in the compile ns, else ns.ss chez-ns-exists?, the rule find-ns
+;; uses) it fires only on a namespace-shaped ns that names nothing loaded AT ALL
+;; — the JVM's "No such namespace".
 ;; A loaded namespace missing only the var must stay late-bound: that is how
 ;; jolt-core reaches this very contract, and which jolt.host vars exist depends on
 ;; which host files the boot loaded, so the guard there is the static one
 ;; (jolt-host-manifest.txt) and the miss reports at the call.
 ;;
-;; NOT merely (not (hc-fq-class-name? nm)): a name with no dot at all is
-;; genuinely ambiguous — `str/join` is an unregistered :as alias, but a bare
-;; `Foo` is how an :import-ed short name is spelled, and its class may not be
-;; registered until its provider autoloads. Those stay with the host-static arm.
-;; Anything but a lowercase LETTER after the last dot is left there too.
+;; NOT merely (not (hc-fq-class-name? nm)): a name with no dot is read by its
+;; FIRST letter, the same convention. Lowercase — `str/join` — is an :as alias
+;; that was never registered, and the JVM's answer is the same "No such
+;; namespace" (the analyzer still asks host-class-name? first: a (defrecord
+;; point …) makes `point/create` a class, on both runtimes). A bare `Foo` is how
+;; an :import-ed short name is spelled, and its class may not be registered until
+;; its provider autoloads, so a Capitalized no-dot name stays with the host-static
+;; arm (documented in known-divergences.edn). Anything but a lowercase LETTER at
+;; the deciding position is left there too.
 (define (hc-ns-shaped-name? nm)
   (let ((n (string-length nm)))
     (let loop ((i (fx- n 1)))
-      (cond ((fx<? i 0) #f)                    ; no dot: ambiguous, not ours to reject
+      (cond ((fx<? i 0) (and (fx>? n 0) (char-lower-case? (string-ref nm 0))))
             ((char=? (string-ref nm i) #\.)
              (and (fx<? (fx+ i 1) n) (char-lower-case? (string-ref nm (fx+ i 1)))))
             (else (loop (fx- i 1)))))))
+
+;; Compiler.namespaceFor: the namespace `nm` names from the compile ns — an :as
+;; alias registered there, else a namespace by that name — as its name string,
+;; or #f when there is neither. The alias half is what keeps a loaded namespace
+;; that merely lacks the var on the late-bound arm above when it is reached
+;; THROUGH an alias (the mint compiles `op-registry/leaf-call-procs` against a
+;; seed that has the alias but not yet the var); the analyzer's "No such
+;; namespace" is this answering #f.
+(define (hc-namespace-for ctx nm)
+  (let ((target (or (chez-resolve-alias (chez-actx-cns ctx) nm) nm)))
+    (and (chez-ns-exists? target) target)))
+
+;; Does a reference to a var the LOADED namespace `target` lacks stay late-bound?
+;; Only where a var can still arrive before the code runs. A form compiled to run
+;; at once (jolt-analyze-emit-form: load, require, eval, -e, the REPLs) runs
+;; after every form it depends on has, so a missing var is the JVM's compile-time
+;; "No such var" (Compiler.resolveIn), and the reference must not fall through
+;; to a class static: written through an alias, that static was resolved against
+;; whatever *ns* was current when it RAN, so `(s/nope 1)` in a -main reported
+;; "Unknown class s". The walks that analyze without running (the seed mint, build
+;; inference) compile against a world where the var may come later, and keep the
+;; late binding the miss then reports at the call. So does jolt.host in every
+;; walk: which of its vars exist depends on the host files a boot loaded, and its
+;; guard is the static one (jolt-host-manifest.txt).
+(define hc-compiling-to-run (make-thread-parameter #f))
+(define (hc-late-bound-namespace? ctx target)
+  (or (not (hc-compiling-to-run))
+      (string=? target "jolt.host")))
 
 (define (hc-resolve-global ctx sym)
   (let* ((nm (symbol-t-name sym))
          (cell (hc-resolve-cell ctx sym)))
     (if (and cell (var-cell-defined? cell))
-        (let ((base (jolt-hash-map hc-kw-kind hc-kw-var
-                                   hc-kw-ns (var-cell-ns cell)
-                                   hc-kw-name (var-cell-name cell)))
-              (nr (hc-cell-num-ret cell)))
-          (if nr (jolt-assoc base hc-kw-num-ret nr) base))
+        (let* ((base (jolt-hash-map hc-kw-kind hc-kw-var
+                                    hc-kw-ns (var-cell-ns cell)
+                                    hc-kw-name (var-cell-name cell)))
+               (nr (hc-cell-num-ret cell))
+               (base (if nr (jolt-assoc base hc-kw-num-ret nr) base))
+               (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
+                         (jolt-assoc base hc-kw-jvm-long-ret #t)
+                         base)))
+          ;; :private — a ^:private var of ANOTHER namespace, which the analyzer
+          ;; refuses to reference ("var: a/hidden is not public"), as the JVM's
+          ;; Compiler.resolveIn / isMacro do. (var a/hidden) still takes it.
+          (if (and (not (string=? (var-cell-ns cell) (chez-actx-cns ctx)))
+                   (var-private? cell)
+                   (not (and (string=? (var-cell-ns cell) "clojure.core")
+                             (hashtable-ref hc-native-op-name-table (var-cell-name cell) #f))))
+              (jolt-assoc base hc-kw-private #t)
+              base))
         (cond
           ;; java.util.Map / clojure.lang.Named — a dotted class name.
           ((hc-fq-class-name? nm) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm))
@@ -535,7 +732,21 @@
       (var-table-cells))
     (list->cseq acc)))
 
-(define (hc-intern! ctx ns-name nm) (declare-var! ns-name nm) jolt-nil)
+;; A def interns its name at analysis, as the JVM's DefExpr does, so this is where
+;; replacing a refer warns (ns.ss ns-check-replacement!). A cached load of the
+;; namespace runs the emitted Scheme without analyzing it, so while the loader is
+;; capturing that Scheme the warning goes into it too, ahead of the def's own code
+;; — the cached load then prints what the source load printed, at the same point.
+;; The capture lives in compile-eval.ss, which installs the recorder; without it
+;; (no loader cache) the warning is only printed.
+(define hc-replacement-recorder #f)
+(define (set-hc-replacement-recorder! f) (set! hc-replacement-recorder f))
+(define (hc-intern! ctx ns-name nm)
+  (let ((msg (ns-check-replacement! ns-name nm)))
+    (when (and msg hc-replacement-recorder) (hc-replacement-recorder msg)))
+  (hc-mint-walked! ns-name nm)
+  (declare-var! ns-name nm)
+  jolt-nil)
 
 ;; --- syntax-quote lowering ---------------------------------------------------
 ;; Lowers a `form
@@ -557,7 +768,7 @@
                                   (jolt-with-mutex hc-sq-gensym-mutex
                                     (set! hc-sq-gensym-counter (+ hc-sq-gensym-counter 1))
                                     hc-sq-gensym-counter))
-                                 "__auto")))
+                                 "__auto__")))  ; the reference's x__N__auto__
 
 (define (hc-sym nm) (jolt-symbol #f nm))
 ;; is `x` a non-empty list FORM whose head is the unqualified symbol `nm`?
@@ -595,15 +806,19 @@
 (define (hc-sq-lower ctx form gsmap)
   ;; Non-nil metadata wraps the lowered form in with-meta, with the meta map
   ;; itself lowered as a template (so a ^Thread tag qualifies to its FQN) —
-  ;; matches what the JVM emits for `^Thread [] and `^:foo a alike. Reader
-  ;; position keys (:line/:column/:file) are reader artifacts, not user meta:
-  ;; they are stripped, or every macro template form would carry its
-  ;; definition-site position into the expansion and shadow the reader
-  ;; position of the macro's input form.
+  ;; matches what the JVM emits for `^Thread [] and `^:foo a alike. A form
+  ;; whose only metadata is the reader's position (:line/:column, and the :file
+  ;; jolt's reader adds) gets none, or every macro template form would carry
+  ;; its definition-site position into the expansion and shadow the reader
+  ;; position of the macro's input form. A form with metadata of its own keeps
+  ;; the position beside it, as LispReader's SyntaxQuoteReader does: it tests
+  ;; the metadata without :line/:column for emptiness and then emits the whole
+  ;; map, so (meta `^:foo (a b)) is {:line .. :column .. :foo true}.
   (let* ((out (hc-sq-lower-bare ctx form gsmap))
          (m (jolt-meta form))
-         (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-line rdr-kw-column rdr-kw-file))))
-    (if (or (jolt-nil? m) (zero? (jolt-count m)))
+         (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
+    (if (or (jolt-nil? m)
+            (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))
         out
         (jolt-list (hc-sym "with-meta") out (hc-sq-lower ctx m gsmap)))))
 
@@ -751,7 +966,18 @@
 ;; inline gate below read "--opt" when it meant "closed world".
 (define hc-optimize? #f)
 (define (set-optimize! on) (set! hc-optimize? on))
-(define (hc-inference-enabled? ctx) hc-optimize?)
+;; ...or for the one form the runtime compile spine is compiling under
+;; (binding [*compiler-options* {:direct-linking true}] ...), JVM Clojure's opt-in
+;; to the same closed-world commitment (#1377). A thread parameter, not a global:
+;; *compiler-options* is a dynamic var, so two threads loading code can ask for
+;; different linkage, and the build flags above must not leak into either.
+(define hc-form-direct-link (make-thread-parameter #f))
+;; Does the current thread's *compiler-options* ask for direct linking?
+(define hc-kw-direct-linking (keyword #f "direct-linking"))
+(define (hc-compiler-direct-linking?)
+  (let ((o (guard (e (#t jolt-nil)) (var-deref "clojure.core" "*compiler-options*"))))
+    (and (pmap? o) (jolt-truthy? (jolt-get o hc-kw-direct-linking jolt-nil)))))
+(define (hc-inference-enabled? ctx) (or hc-optimize? (hc-form-direct-link)))
 ;; Inline requires direct-link, and that is the WHOLE condition: splicing a defn
 ;; body at a call site is sound exactly when the callee's var cannot be redefined
 ;; out from under the copy, which is the closed world direct-linking commits to.
@@ -767,7 +993,27 @@
 ;; at the same linkage, so there is no reason to keep a second path to test.
 (define hc-direct-link? #f)
 (define (set-direct-link-flag! on) (set! hc-direct-link? on))
-(define (hc-inline-enabled? ctx) hc-direct-link?)
+(define (hc-inline-enabled? ctx) (or hc-direct-link? (hc-form-direct-link)))
+;; Guarded inlining (#1713): the open-world spine (`jolt run`, a REPL) splices a
+;; small fn's body too, behind a test that the callee's var still holds the
+;; procedure that body was compiled into -- (if (eq? (jolt-var-fn CELL) ROOT)
+;; <body> <call>) -- so a redefinition, binding or with-redefs takes the call.
+;; ROOT is read when the caller loads, and only if the def that set the root
+;; stamped the same token the splice carries (rt.ss jolt-inline-root), so a
+;; cached caller loaded after the callee was redefined at a REPL never runs the
+;; old body. The CLI turns it on as the image boots (loader.ss); a build turns
+;; it off (it direct-links or stays fully var-routed), as do the gates.
+;; hc-guarded-inline-on is the switch; the spine opens hc-form-guarded around
+;; each form it compiles with tracing off (compile-eval.ss), since the trace
+;; reporter does not reconstruct a spliced fn's frame there, and an error report
+;; under the default trace names every fn as it ran.
+(define hc-guarded-inline-on #f)
+(define (set-guarded-inline-flag! on) (set! hc-guarded-inline-on on))
+(define hc-form-guarded (make-thread-parameter #f))
+(define (hc-guarded-inline? ctx)
+  (and (hc-form-guarded) (not (hc-inline-enabled? ctx))))
+;; Either kind of runtime-spine splicing: direct-linked forms, or guarded ones.
+(define (hc-spine-splicing?) (or (hc-form-direct-link) (hc-form-guarded)))
 ;; Inline-body registry: jolt.passes stashes an inline-eligible defn's
 ;; {:params :body :nhints :ret} here (keyed ns/name) as its form is optimized;
 ;; jolt.passes.inline fetches it to splice the body at a call site. The stash is an
@@ -807,14 +1053,139 @@
   jolt-nil)
 (define (inline-spliced-fqns)
   (jolt-with-mutex inline-stash-mu (vector->list (hashtable-keys inline-spliced-set))))
+;; Is the var's live cell linked to its jv$ binding (rt.ss def-var-linked!)? A
+;; form the runtime spine compiles direct-linked may apply a var's binding only
+;; then: remove-ns or ns-unmap drop the cell and leave the binding behind, and a
+;; later def interns a fresh, unlinked cell the binding never hears about.
+(define (hc-var-linked? ctx ns-name nm)
+  (let ((c (var-cell-lookup ns-name nm)))
+    (if (and c (var-linked-symbol c)) #t jolt-nil)))
+;; Is the var still the method defprotocol made? The method def puts the
+;; protocol's var under :protocol in its metadata, and any later def of the
+;; name -- a defmulti or defn over it, or a fresh var after ns-unmap -- replaces
+;; that metadata, so the inference's protocol-method registry entry is only good
+;; while this holds.
+;;
+;; A method of a protocol defined :extend-via-metadata answers no here either: its
+;; shim consults the receiver's metadata between the type's own impls and extend's
+;; (protocols.ss protocol-resolve-meta), so the receiver's type alone does not
+;; decide the impl, and a PIC or devirtualized resolve in place of the shim would
+;; skip the metadata. The protocol value is read now, through its var, so a
+;; redefinition with or without the option is what the next compile sees.
+(define hc-kw-protocol (keyword #f "protocol"))
+(define hc-kw-extend-via-metadata (keyword #f "extend-via-metadata"))
+(define (hc-protocol-method-var? ctx ns-name nm)
+  (let ((c (var-cell-lookup ns-name nm)))
+    (if (and c
+             (let* ((m (var-cell-meta c))
+                    (pv (and (pmap? m) (jolt-get m hc-kw-protocol jolt-nil))))
+               (and pv (jolt-truthy? pv)
+                    (not (and (var-cell? pv)
+                              (let ((p (var-cell-root pv)))
+                                (and (pmap? p)
+                                     (jolt-truthy? (jolt-get p hc-kw-extend-via-metadata jolt-nil)))))))))
+        #t jolt-nil)))
+;; Is the var dynamic NOW? A direct-linked def can be made dynamic after it ran
+;; (.setDynamic), and a form compiled after that must read it through the var
+;; so a binding reaches it -- the JVM asks the Var the same question when it
+;; compiles each reference.
+(define (hc-var-dynamic? ctx ns-name nm)
+  (let ((c (var-cell-lookup ns-name nm)))
+    (if (and c (var-cell-dynamic? c)) #t jolt-nil)))
+;; Is the var's root, right now, a procedure that takes NARGS arguments? A
+;; direct-linked call applies the var's jv$ binding as a Scheme procedure, which
+;; is only right while the root is one and admits that arity. A later defmulti
+;; or (def f {:a 1}) over a fn makes it something jolt-invoke must dispatch, and
+;; a wrong-arity call must reach jolt-invoke to raise the ArityException that
+;; names the fn instead of Chez's bare "incorrect number of arguments". A build
+;; has loaded the whole program before it emits, so the root it sees is the
+;; one the binary runs with.
+(define (hc-var-root-callable? ctx ns-name nm nargs)
+  (let ((c (var-cell-lookup ns-name nm)))
+    (if (and c (fixnum? nargs)
+             (let ((r (var-cell-root c)))
+               (and (procedure? r) (fxlogbit? nargs (procedure-arity-mask r)))))
+        #t jolt-nil)))
+;; The salt in a literal's site id (rt.ss jolt-site-const). A build emits each
+;; def once and caches a namespace's compiled unit on its text, so its ids are
+;; the def's name and the literal's position: "". The runtime spine can compile
+;; the same def again in one process (a REPL re-eval) and replays AOT-cached
+;; code a previous process emitted, so each stash it takes gets a salt unique to
+;; this process (start time and pid) and this stash.
+(define hc-site-const-nonce #f)
+(define hc-site-const-count 0)
+(define (hc-site-const-salt ctx)
+  (if (hc-spine-splicing?)
+      (jolt-with-mutex inline-stash-mu
+        (unless hc-site-const-nonce
+          ;; the pid too: two processes starting in the same millisecond and
+          ;; compiling in the same order minted the same salts, so one could
+          ;; replay a splice the other's AOT cache holds against its own callee
+          (set! hc-site-const-nonce (string-append (number->string (sa-epoch-ms)) "-"
+                                                   (number->string (sa-process-id)))))
+        (set! hc-site-const-count (fx+ hc-site-const-count 1))
+        (string-append "@" hc-site-const-nonce "." (number->string hc-site-const-count)))
+      ""))
 (define (hc-var-redefined? ctx ns-name nm)
   (if (var-redefined? ns-name nm) #t jolt-nil))
 (define (hc-stash-inline! ctx ns-name nm m)
-  (jolt-with-mutex inline-stash-mu
-    (hashtable-set! inline-stash-table (string-append ns-name "/" nm) m))
+  (let ((fqn (string-append ns-name "/" nm)))
+    (jolt-with-mutex inline-stash-mu
+      (hashtable-set! inline-stash-table fqn m)
+      (if (and (hc-spine-splicing?) (not (jolt-nil? m)))
+          (let ((c (jolt-var ns-name nm)))
+            (hashtable-set! inline-stash-pending c #t)
+            (hashtable-set! inline-stash-owner fqn c))
+          (hashtable-delete! inline-stash-owner fqn))))
   jolt-nil)
+;; A body stashed by a form the runtime spine compiled direct-linked is good
+;; only until its var is written again. `jolt build` loads the whole program
+;; before it compiles any of it, so var-redefined? already knows every later
+;; def at stash time; a REPL does not, and a later (defn f …), (defmulti f …),
+;; alter-var-root or with-redefs must stop callers compiled after it splicing
+;; the body f had before. The stash is taken while the def COMPILES, so the
+;; first root write after it is that def running: it moves the cell from
+;; pending to live, and the next write drops the stash.
+(define inline-stash-pending (make-eq-hashtable))
+(define inline-stash-live (make-eq-hashtable))
+;; fqn -> the cell a runtime stash was taken for. remove-ns / ns-unmap drop the
+;; cell without writing it, and the next (defn f …) interns a fresh one, so a
+;; stash is spliced only while the var resolves to the cell it was taken for
+;; and that cell's def has run (hc-inline-ir).
+(define inline-stash-owner (make-hashtable string-hash string=?))
+(define (inline-stash-root-written! c)
+  (unless (and (fx= 0 (hashtable-size inline-stash-pending))
+               (fx= 0 (hashtable-size inline-stash-live)))
+    (jolt-with-mutex inline-stash-mu
+      (cond ((hashtable-contains? inline-stash-pending c)
+             (hashtable-delete! inline-stash-pending c)
+             (hashtable-set! inline-stash-live c #t))
+            ((hashtable-contains? inline-stash-live c)
+             (hashtable-delete! inline-stash-live c)
+             (hashtable-delete! inline-stash-table
+                                (string-append (var-cell-ns c) "/" (var-cell-name c))))))))
+(set-var-root-write-hook! inline-stash-root-written!)
+;; A var made dynamic (.setDynamic) or given ^:redef meta after its body was
+;; stashed opts out the same way a def written ^:dynamic does: neither writes the
+;; root, so the stash outlives it, and a caller compiled afterwards must go
+;; through the var for binding and with-redefs to reach it, as on the JVM.
+(define (hc-var-opted-out? c)
+  (and c
+       (or (var-cell-dynamic? c)
+           (let ((m (var-cell-meta c)))
+             (and (pmap? m)
+                  (or (jolt-truthy? (jolt-get m hc-kw-dynamic jolt-nil))
+                      (jolt-truthy? (jolt-get m hc-kw-redef jolt-nil))))))))
 (define (hc-inline-ir ctx ns-name nm)
-  (or (hashtable-ref inline-stash-table (string-append ns-name "/" nm) #f) jolt-nil))
+  (let* ((fqn (string-append ns-name "/" nm))
+         (owner (hashtable-ref inline-stash-owner fqn #f))
+         (cell (var-cell-lookup ns-name nm)))
+    (if (or (and owner
+                 (not (and (eq? owner cell)
+                           (hashtable-contains? inline-stash-live owner))))
+            (hc-var-opted-out? cell))
+        jolt-nil
+        (or (hashtable-ref inline-stash-table fqn #f) jolt-nil))))
 
 ;; --- direct-link of a seed var --------------------------------------------------
 ;; The back end asks this before emitting a call to a var it did not define in
@@ -840,6 +1211,15 @@
 ;; var table after the image loads for the pass gates. A boot that installs
 ;; nothing (the Gambit host) direct-links no seed var, which is the safe answer.
 (define hc-seed-ns-source #f)
+;; The one seam a driver calls when the runtime image has finished booting —
+;; every namespace with vars is image-defined, no user code has run — with the
+;; thunk that answers that set. Two things follow from "booted": the seed set
+;; the direct-link rule reads, and the end of the boot's own re-assertions of
+;; its natives, which are not redefinitions to anything compiled from here on
+;; (rt.ss var-redefined-clear!).
+(define (hc-runtime-image-booted! source)
+  (set! hc-seed-ns-source source)
+  (var-redefined-clear!))
 (define (hc-seed-ns? ns)
   (and hc-seed-ns-source
        (begin
@@ -847,6 +1227,38 @@
          (hashtable-ref hc-seed-ns-tbl ns #f))))
 (define hc-kw-dynamic (keyword #f "dynamic"))
 (define hc-kw-redef (keyword #f "redef"))
+;; Is NS-NAME/NM, right now, a protocol method fn defprotocol defined, called
+;; with at least the receiver? Answers [proto method] -- the names its dispatch
+;; resolves by -- so the back end can dispatch at the call site on the
+;; receiver's own impl (protocols.ss jrdesc-vtable-ref, #1713), else nil. A
+;; protocol with :extend-via-metadata answers a third element, true: its
+;; metadata comes ahead of an extend-type impl the dispatch vector also holds,
+;; so the site keeps only the declared-impl test a redefinition needs. Not for
+;; a var that is dynamic, whose root is no longer a procedure, or whose meta no
+;; longer names the protocol: a plain def over the method drops :protocol, and
+;; on the JVM a call compiled after it is a plain call.
+(define hc-kw-extend-via-metadata (keyword #f "extend-via-metadata"))
+(define (hc-protocol-call-key ctx ns-name nm nargs)
+  (let* ((e (jolt-with-mutex rec-tbl-mu
+              (hashtable-ref chez-protocol-methods-tbl (string-append ns-name "/" nm) #f)))
+         (cell (and e (var-cell-lookup ns-name nm)))
+         (p (and cell
+                 (let* ((pk (car e))
+                        (slash (let loop ((i (fx- (string-length pk) 1)))
+                                 (cond ((fx<? i 0) #f)
+                                       ((char=? (string-ref pk i) #\/) i)
+                                       (else (loop (fx- i 1))))))
+                        (pc (and slash (var-cell-lookup (substring pk 0 slash)
+                                                        (substring pk (fx+ slash 1) (string-length pk))))))
+                   (and pc (var-cell-root pc))))))
+    (if (and p (pmap? p) (fixnum? nargs) (fx>=? nargs 1)
+             (procedure? (var-cell-root cell))
+             (not (var-cell-dynamic? cell))
+             (let ((m (var-cell-meta cell)))
+               (and (pmap? m) (jolt-truthy? (jolt-get m hc-kw-protocol jolt-nil)))))
+        (jolt-vector (car e) (cdr e)
+                     (jolt-truthy? (jolt-get p hc-kw-extend-via-metadata jolt-nil)))
+        jolt-nil)))
 (define (hc-seed-callable? ctx ns-name nm nargs)
   (let ((cell (var-cell-lookup ns-name nm)))
     (if (and cell
@@ -873,22 +1285,46 @@
 ;; clojure.core names. The emitter lowers each of these inline, so the declared
 ;; cell's unbound root is never deref'd. host/chez/manifest-check.sh fails CI if
 ;; this list drifts from native-ops.
-(for-each (lambda (nm) (declare-var! "clojure.core" nm))
-  '("+" "-" "*" "/" "<" ">" "<=" ">=" "=" "inc" "dec" "not" "min" "max"
+(define hc-native-op-names
+  '("+" "-" "*" "/" "<" ">" "<=" ">=" "=" "==" "inc" "dec" "not" "min" "max"
     "mod" "rem" "quot" "vector" "hash-map" "hash-set" "conj" "get" "nth" "count"
     "assoc" "dissoc" "contains?" "find" "empty?" "peek" "pop" "first" "rest" "next" "seq"
     "cons" "list" "reverse" "last" "map" "filter" "remove" "reduce" "reduce-kv" "into" "concat"
     "apply" "range" "take" "drop" "keys" "vals" "even?" "odd?" "pos?" "neg?"
-    "zero?" "identity" "nil?" "some?" "identical?" "ex-info"
+    "zero?" "identity" "nil?" "some?" "double?" "identical?" "ex-info"
     ;; not a public name — the deftype macro's field bindings lower through it
     ;; (records.ss jrec-field). Declared here like the rest so the list matches
     ;; native-ops, which manifest-check.sh enforces.
     "__deftype-field"
+    ;; ...and its field reads and writes by slot (records-dispatch.ss
+    ;; jrec-slot-read / jrec-slot-write!)
+    "__deftype-slot" "__deftype-mutable-slot" "__deftype-slot-set!"
+    ;; the `lazy-seq` macro's two halves (lazy-bridge.ss): internal names too
+    "make-lazy-seq" "coll->cells" "chunked-seq?"
+    ;; doseq's chunk walk (natives-transduce.ss): internal names too
+    "__chunk-vec" "__chunk-start" "__chunk-end" "__chunk-after" "__chunk-nth"
     "aget" "aset" "alength"
     "bit-and" "bit-or" "bit-xor" "bit-not"
     "bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"
     "unchecked-add" "unchecked-subtract" "unchecked-multiply"
-    "unchecked-inc" "unchecked-dec" "unchecked-negate"))
+    "unchecked-inc" "unchecked-dec" "unchecked-negate"
+    "unchecked-add-int" "unchecked-subtract-int" "unchecked-multiply-int"
+    "unchecked-divide-int" "unchecked-remainder-int"
+    "unchecked-inc-int" "unchecked-dec-int" "unchecked-negate-int"
+    ;; their *unchecked-math* twins, internal names the analyzer rewrites an
+    ;; -int call to in such a file (natives-seq.ss)
+    "__unchecked-add-int" "__unchecked-subtract-int" "__unchecked-multiply-int"
+    "__unchecked-divide-int" "__unchecked-remainder-int"
+    "__unchecked-inc-int" "__unchecked-dec-int" "__unchecked-negate-int"))
+(for-each (lambda (nm) (declare-var! "clojure.core" nm)) hc-native-op-names)
+;; A ^:private one of these (doseq's __chunk-* walk helpers) is plumbing a core
+;; macro's expansion calls from the user's namespace: the back end lowers the
+;; call to its procedure and never reads the var, so the not-public check that
+;; guards a var reference does not apply to it (hc-resolve-global).
+(define hc-native-op-name-table
+  (let ((t (make-hashtable string-hash string=?)))
+    (for-each (lambda (nm) (hashtable-set! t nm #t)) hc-native-op-names)
+    t))
 
 
 ;; --- install: bind the contract into the jolt.host namespace -----------------
@@ -920,8 +1356,12 @@
   (def-var! "jolt.host" "form-class-value-name" hc-class-value-name)
   (def-var! "jolt.host" "unchecked-math?" hc-unchecked-math?)
   (def-var! "jolt.host" "allow-unresolved-vars?" hc-allow-unresolved-vars?)
+  (def-dynvar! "jolt.host" "*invoke-rewrite*" jolt-nil)
+  (def-var! "jolt.host" "invoke-rewriter" hc-invoke-rewriter)
   (def-var! "jolt.host" "form-bigdec?" hc-bigdec?)
   (def-var! "jolt.host" "form-bigdec-source" hc-bigdec-source)
+  (def-var! "jolt.host" "form-float-value?" hc-float-value?)
+  (def-var! "jolt.host" "form-float-value-double" hc-float-value-double)
   (def-var! "jolt.host" "form-bigdec-value?" hc-bigdec-value?)
   (def-var! "jolt.host" "form-bigdec-value-source" hc-bigdec-value-source)
   (def-var! "jolt.host" "form-inst-value?" hc-inst-value?)
@@ -956,7 +1396,8 @@
   (def-var! "jolt.host" "resolvable-names" hc-resolvable-names)
   (def-var! "jolt.host" "host-class-name?" hc-host-class-name?)
   (def-var! "jolt.host" "ns-shaped-name?" hc-ns-shaped-name?)
-  (def-var! "jolt.host" "ns-loaded?" chez-ns-exists?)
+  (def-var! "jolt.host" "namespace-for" hc-namespace-for)
+  (def-var! "jolt.host" "late-bound-namespace?" hc-late-bound-namespace?)
   (def-var! "jolt.host" "host-intern!" hc-intern!)
   (def-var! "jolt.host" "form-syntax-quote-lower" hc-syntax-quote-lower)
   (def-var! "jolt.host" "form-syntax-quote-expand" hc-sq-expand-all)
@@ -966,11 +1407,18 @@
   (def-var! "jolt.host" "record-shapes" hc-record-shapes)
   (def-var! "jolt.host" "protocol-methods" hc-protocol-methods)
   (def-var! "jolt.host" "inline-enabled?" hc-inline-enabled?)
+  (def-var! "jolt.host" "guarded-inline?" hc-guarded-inline?)
   (def-var! "jolt.host" "inference-enabled?" hc-inference-enabled?)
+  (def-var! "jolt.host" "var-dynamic?" hc-var-dynamic?)
+  (def-var! "jolt.host" "site-const-salt" hc-site-const-salt)
+  (def-var! "jolt.host" "protocol-method-var?" hc-protocol-method-var?)
+  (def-var! "jolt.host" "var-linked?" hc-var-linked?)
+  (def-var! "jolt.host" "var-root-callable?" hc-var-root-callable?)
   (def-var! "jolt.host" "inline-ir" hc-inline-ir)
   (def-var! "jolt.host" "stash-inline!" hc-stash-inline!)
   (def-var! "jolt.host" "var-redefined?" hc-var-redefined?)
   (def-var! "jolt.host" "seed-callable?" hc-seed-callable?)
+  (def-var! "jolt.host" "protocol-call-key" hc-protocol-call-key)
   (def-var! "jolt.host" "mark-spliced!" hc-mark-spliced!))
 
 (hc-install!)

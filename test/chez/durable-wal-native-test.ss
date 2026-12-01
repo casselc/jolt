@@ -36,7 +36,10 @@
                "(jolt-str-durable-wal-bytes \"x\")"))
 (ok "unproven receiver retains ordinary dispatch"
     (let ((emitted (emit-source "((fn [x] (.toDurableWalBytes x)) \"x\")")))
-      (and (contains? emitted "record-method-dispatch")
+      ;; the generic arm: record-method-dispatch, or since Jolt 0.8.32 the
+      ;; cached host call site in front of it
+      (and (or (contains? emitted "record-method-dispatch")
+               (contains? emitted "jolt-host-site-call"))
            (not (contains? emitted "jolt-str-durable-wal-bytes")))))
 (ok "empty SQL has exact framing"
     (equal? (durable-bytes "") (ascii "{\"sql\":\"\"}\n")))

@@ -2,7 +2,7 @@
 ;;   chez --script test/chez/array-backing-test.ss
 ;; Semantics are certified by the corpus; this pins the REPRESENTATION — an
 ;; fxvector for int/long/short, a bytevector for byte, an flvector for
-;; double/float, a boxed vector for the rest — so a regression back to one boxed
+;; double/float, a STRING for char, a boxed vector for the rest — so a regression back to one boxed
 ;; vector for everything fails here even where every value test still passes.
 ;;
 ;; It also pins the two ways a kind's array is legitimately BOXED: a value past
@@ -26,6 +26,7 @@
     (cond ((fxvector? v) 'fxvector)
           ((bytevector? v) 'bytevector)
           ((flvector? v) 'flvector)
+          ((string? v) 'string)
           ((vector? v) 'vector)
           (else 'unknown))))
 (define (backing name src want)
@@ -40,7 +41,7 @@
 (backing "byte-array n"  "(byte-array 4)"               'bytevector)
 (backing "double-array"  "(double-array [1.5])"         'flvector)
 (backing "float-array"   "(float-array 2)"              'flvector)
-(backing "char-array"    "(char-array 2)"               'vector)
+(backing "char-array"    "(char-array 2)"               'string)
 (backing "boolean-array" "(boolean-array 2)"            'vector)
 (backing "object-array"  "(object-array 2)"             'vector)
 ;; every other way in reaches the same table
@@ -53,21 +54,59 @@
 ;; a reference array is boxed whatever it came from
 (backing "into-array untyped" "(into-array [1 2])"      'vector)
 (backing "to-array"      "(to-array [1 2])"             'vector)
+;; every door into a char array reaches the string backing
+(backing "char-array str" "(char-array \"abc\")"         'string)
+(backing "char-array seq" "(char-array [\\a \\b])"         'string)
+(backing ".toCharArray"  "(.toCharArray \"hi\")"          'string)
+(backing "aclone chars"  "(aclone (char-array \"ab\"))"    'string)
+(backing "into-array chars" "(into-array Character/TYPE [\\a])" 'string)
+;; an INTEGER element is the JVM's widening int->char store, so it keeps the
+;; string backing rather than boxing — (aset chars 0 65) puts \A there
+(backing "char-array of ints" "(char-array [65 66])"     'string)
+
+;; --- the char backing's own widening -----------------------------------------
+;; A Chez string holds CHARACTERS, so a char array handed something no character
+;; denotes swaps in a boxed vector, exactly as an fxvector does for a bignum.
+(ok "a non-character store widens the char backing"
+    (let ((a (evv "(doto (char-array 2) (aset 0 :k))")))
+      (and (eq? 'vector (backing-of a)) (eq? 'char (jolt-array-kind a)))))
+(ok "a nil store widens too"
+    (eq? 'vector (backing-of (evv "(doto (char-array 2) (aset 0 nil))"))))
+(ok "an integer store does NOT widen"
+    (eq? 'string (backing-of (evv "(doto (char-array 2) (aset 0 65) (aset 1 \\b))"))))
+;; A LONE SURROGATE is a legal JVM char[] element (a char is a UTF-16 code unit)
+;; but not a Chez string element (integer->char refuses that range), so it is
+;; the one ordinary-looking char store that boxes.
+(ok "a lone surrogate widens rather than raising"
+    (eq? 'vector (backing-of (evv "(doto (char-array 2) (aset 0 0xD800))"))))
+(is "widened chars: read back"
+    "(let [a (char-array 3)] (aset a 0 :k) (aset a 1 \\b) [(aget a 0) (aget a 1) (count a) (alength a)])"
+    "[:k \\b 3 3]")
+(is "widened chars: String. still reads it"
+    "(let [a (char-array 2)] (aset a 0 \\x) (aset a 1 \\y) (String. a))"
+    "xy")
 
 ;; --- widening past the fixnum range ------------------------------------------
 (ok "a bignum store widens the backing"
     (let ((a (evv "(doto (long-array 3) (aset 0 Long/MAX_VALUE))")))
       (and (eq? 'vector (backing-of a)) (eq? 'long (jolt-array-kind a)))))
 (ok "a bignum INIT is born widened"
-    (eq? 'vector (backing-of (evv "(long-array 2 (*' Long/MAX_VALUE 2))"))))
+    (eq? 'vector (backing-of (evv "(long-array 2 Long/MAX_VALUE)"))))
 (ok "a bignum in the seq is born widened"
-    (eq? 'vector (backing-of (evv "(long-array [1 (*' Long/MAX_VALUE 2)])"))))
-(ok "a non-integer store widens too"
-    (eq? 'vector (backing-of (evv "(doto (int-array 2) (aset 0 1.5))"))))
+    (eq? 'vector (backing-of (evv "(long-array [1 Long/MAX_VALUE])"))))
+;; a store narrows to the kind before it is stored, so a value past the long
+;; range wraps (Number.longValue) and a non-integer truncates: neither widens
+(ok "a value past the long range wraps, and stays unboxed"
+    (eq? 'fxvector (backing-of (evv "(long-array 2 (*' Long/MAX_VALUE 2))"))))
+(ok "a non-integer store narrows, and stays unboxed"
+    (eq? 'fxvector (backing-of (evv "(doto (int-array 2) (aset 0 1.5))"))))
 (ok "a fixnum store does NOT widen"
     (eq? 'fxvector (backing-of (evv "(doto (long-array 2) (aset 0 -1) (aset 1 1152921504606846975))"))))
 (ok "the hinted aset widens as the generic one does"
-    (eq? 'vector (backing-of (evv "(let [a (long-array 2)] ((fn [^longs x ^long i v] (aset x i v)) a 0 (*' Long/MAX_VALUE 2)) a)"))))
+    (eq? 'vector (backing-of (evv "(let [a (long-array 2)] ((fn [^longs x ^long i v] (aset x i v)) a 0 Long/MAX_VALUE) a)"))))
+(is "the hinted aset narrows as the generic one does"
+    "(let [a (int-array 2)] ((fn [^ints x ^long i v] (aset x i v)) a 0 (* 3 1000000000)) (vec a))"
+    "[-1294967296 0]")
 
 ;; a widened array is an ordinary array afterwards — every op reads it
 (is "widened: read back" "(let [a (long-array 3)] (aset a 0 Long/MAX_VALUE) [(aget a 0) (vec a) (count a) (alength a)])"
@@ -91,7 +130,7 @@
     "[[-32768 -1 32767 0] [-32768 -1 32767 0]]")
 (is "hinted short reads match generic exception classes"
     "(let [a (short-array [7]) observe (fn [f i] (try [:value (f i)] (catch Throwable e [:throws (.getSimpleName (class e))]))) plain (fn [i] (aget a i)) hinted (fn [i] ((fn [^shorts x j] (aget x j)) a i))] [(mapv #(observe plain %) [-1 1 nil (*' Long/MAX_VALUE 2)]) (mapv #(observe hinted %) [-1 1 nil (*' Long/MAX_VALUE 2)])])"
-    "[[[:throws ArrayIndexOutOfBoundsException] [:throws ArrayIndexOutOfBoundsException] [:throws NullPointerException] [:throws ArrayIndexOutOfBoundsException]] [[:throws ArrayIndexOutOfBoundsException] [:throws ArrayIndexOutOfBoundsException] [:throws NullPointerException] [:throws ArrayIndexOutOfBoundsException]]]")
+    "[[[:throws ArrayIndexOutOfBoundsException] [:throws ArrayIndexOutOfBoundsException] [:throws NullPointerException] [:throws IllegalArgumentException]] [[:throws ArrayIndexOutOfBoundsException] [:throws ArrayIndexOutOfBoundsException] [:throws NullPointerException] [:throws IllegalArgumentException]]]")
 (is "a lying short-array hint still reads the receiver's real backing"
     "(let [plain (fn [a] (aget a 1)) hinted (fn [^shorts a] (aget a 1))] [[(plain (long-array [3 9])) (hinted (long-array [3 9]))] [(plain (object-array [:a :b])) (hinted (object-array [:a :b]))]])"
     "[[9 9] [:b :b]]")
@@ -114,10 +153,36 @@
 (ok "equals across the two representations"
     (ja-equal? legacy-longs (na-long-array (jolt-vector 1 2))))
 (ok "a boxed long array takes the hinted read" (eqv? 2 (jolt-vaget legacy-longs 1)))
+;; A char array built the way a pre-string-backing image restores one: the
+;; record with a plain vector in it. Every accessor dispatches on the backing,
+;; so it reads, writes and renders as it always did.
+(define legacy-chars (make-jolt-array (vector #\a #\b #\c) 'char))
+(ok "a boxed char array reads" (equal? '(#\a #\b #\c) (ja->list legacy-chars)))
+(ok "a boxed char array counts" (fx=? 3 (ja-len legacy-chars)))
+(ok "a boxed char array writes" (begin (na-array-set! legacy-chars 0 #\z) (eqv? #\z (ja-ref legacy-chars 0))))
+(ok "a boxed char array still answers [C" (string=? "[C" (na-array-class-name legacy-chars)))
+(ok "equals across the two char representations"
+    (ja-equal? (make-jolt-array (vector #\a #\b) 'char) (na-char-array "ab")))
+(ok "a string-backed array copies INTO a boxed one"
+    (let ((dst (make-jolt-array (vector #\space #\space) 'char)))
+      (ja-copy-range! (na-char-array "hi") 0 dst 0 2)
+      (equal? '(#\h #\i) (ja->list dst))))
+(ok "a boxed char array copies into a STRING-backed one"
+    (let ((dst (na-char-array 2)))
+      (ja-copy-range! (make-jolt-array (vector #\o #\k) 'char) 0 dst 0 2)
+      (equal? '(#\o #\k) (ja->list dst))))
+;; the hinted accessors reach a char array only through a LYING hint (:chars is
+;; not a hinted kind), and must not read a string as a vector
+(ok "a lying hinted read on a string-backed char array"
+    (eqv? #\b (jolt-vaget (na-char-array "ab") 1)))
+(ok "a lying hinted store on a string-backed char array"
+    (let ((a (na-char-array "ab")))
+      (jolt-vaset a 0 #\z)
+      (equal? '(#\z #\b) (ja->list a))))
 
 ;; --- byte elements stay signed, whichever door they came in -------------------
 (is "byte narrowing at every entry point"
-    "[(vec (byte-array [200 -1 127])) (let [a (byte-array 2)] (aset a 0 200) (aset-byte a 1 300) (vec a)) (vec (into-array Byte/TYPE [200])) (let [a (byte-array 1)] (java.util.Arrays/fill a 200) (vec a))]"
+    "[(vec (byte-array [200 -1 127])) (let [a (byte-array 2)] (aset a 0 200) (aset a 1 300) (vec a)) (vec (into-array Byte/TYPE [200])) (let [a (byte-array 1)] (java.util.Arrays/fill a 200) (vec a))]"
     "[[-56 -1 127] [-56 44] [-56] [-56]]")
 (is "and round-trip through a String and back"
     "(let [bs (byte-array [-1 0 127 -128 65])] (vec (.getBytes (String. bs \"ISO-8859-1\") \"ISO-8859-1\")))"
@@ -176,6 +241,73 @@
 (is "a boxed hinted read/write classifies too"
     "[(try ((fn [^objects a ^long i] (aget a i)) (object-array 2) 9) (catch ArrayIndexOutOfBoundsException e :aioobe)) (try ((fn [^objects a ^long i] (aset a i 1)) (object-array 2) 9) (catch ArrayIndexOutOfBoundsException e :aioobe)) (try (aget (object-array 2) 9) (catch ArrayIndexOutOfBoundsException e :aioobe)) (try (let [a (long-array 2)] (aset a 0 Long/MAX_VALUE) ((fn [^longs x ^long i] (aget x i)) a 9)) (catch ArrayIndexOutOfBoundsException e :aioobe))]"
     "[:aioobe :aioobe :aioobe :aioobe]")
+
+;; --- (T-array size init): the scalar fill and the SEQ form (jolt-6g1) -----------
+;; Numbers.T_array branches on an instanceof: an init that is the element's own
+;; scalar type fills every slot, anything else is a seq that fills a PREFIX and
+;; leaves the tail at the element default. jolt had only the fill, so a seq init
+;; was stored AS the element — (int-array 3 [1 2]) was three slots each holding
+;; the vector — and char-array read no init at all. Every row below was compared
+;; against reference JVM Clojure; the backing rows say the fix did not cost the
+;; typed representation the rest of this file pins.
+(is "char-array fills from a scalar init" "(mapv int (char-array 3 \\.))"        "[46 46 46]")
+(is "char-array takes a seq prefix"       "(mapv int (char-array 3 [\\a \\b]))"  "[97 98 0]")
+(is "char-array seqs a string init"       "(mapv int (char-array 3 \"ab\"))"     "[97 98 0]")
+(is "a nil init is an empty seq"          "(mapv int (char-array 3 nil))"        "[0 0 0]")
+(is "a seq longer than the array stops"   "(mapv int (char-array 2 [\\a \\b \\c \\d]))" "[97 98]")
+(is "char-array 1-arg is unchanged"       "(mapv int (char-array 3))"            "[0 0 0]")
+(is "int-array takes a seq prefix"        "(vec (int-array 3 [1 2]))"            "[1 2 0]")
+(is "int-array still fills from a scalar" "(vec (int-array 3 7))"                "[7 7 7]")
+(is "long-array takes a seq prefix"       "(vec (long-array 3 [1 2]))"           "[1 2 0]")
+(is "byte-array takes a seq prefix"       "(vec (byte-array 3 [1 2]))"           "[1 2 0]")
+(is "byte-array nil init"                 "(vec (byte-array 3 nil))"             "[0 0 0]")
+(is "byte-array truncates a long seq"     "(vec (byte-array 2 [1 2 3 4]))"       "[1 2]")
+(is "boolean-array takes a seq prefix"    "(vec (boolean-array 3 [true false]))" "[true false false]")
+(is "double-array takes a seq prefix"     "(vec (double-array 3 [1.5]))"         "[1.5 0.0 0.0]")
+(is "float-array takes a seq prefix"      "(vec (float-array 3 [1.5]))"          "[1.5 0.0 0.0]")
+;; A scalar byte init still narrows the way na-byte-of narrows everywhere else.
+;; The JVM raises here instead (Numbers.byte_array wants an instanceof Byte, so a
+;; Long literal falls to its seq branch) — the :permissive divergence already on
+;; record for the byte store, recorded again for this door in known-divergences.
+(is "a scalar byte init narrows"          "(vec (byte-array 3 200))"             "[-56 -56 -56]")
+;; The seq form must not box a typed backing: it packs through na-list->backing,
+;; the same door (T-array coll) uses, so the representation is the kind's own.
+(backing "char-array with a scalar init"  "(char-array 3 \\.)"       'string)
+(backing "char-array with a seq init"     "(char-array 3 [\\a \\b])" 'string)
+(backing "byte-array with a seq init"     "(byte-array 3 [1 2])"     'bytevector)
+(backing "int-array with a seq init"      "(int-array 3 [1 2])"      'fxvector)
+(backing "double-array with a seq init"   "(double-array 3 [1.5])"   'flvector)
+
+;; (T-array coll) from a vector or another array fills the backing straight from
+;; the indexed elements (na-from-indexed) instead of draining a seq. Same
+;; answers as the seq route: every element coerced by the kind's rule, the
+;; integer kinds falling back to a boxed backing for a value past the fixnum
+;; range, and a vector walked across leaves, the tail and relaxed (RRB) nodes.
+(is "double-array from a long vector"     "(vec (double-array [1 2 3]))"           "[1.0 2.0 3.0]")
+(is "double-array from a ratio vector"    "(vec (double-array [1/2 3/4]))"         "[0.5 0.75]")
+(is "long-array from a double vector"     "(vec (long-array [1.9 -1.9]))"          "[1 -1]")
+(is "int-array from a double vector"      "(vec (int-array [3.7 1e20]))"           "[3 2147483647]")
+(is "short-array wraps from a vector"     "(vec (short-array [40000]))"            "[-25536]")
+(is "float-array rounds from a vector"    "(= (aget (float-array [0.1]) 0) (float 0.1))" "true")
+(is "double-array from a 1000 vector"     "(let [v (vec (range 1000))] (= (map double v) (vec (double-array v))))" "true")
+(is "double-array from a subvec"          "(vec (double-array (subvec (vec (range 100)) 37 41)))" "[37.0 38.0 39.0 40.0]")
+(is "double-array from a catvec"          "(let [v (into (subvec (vec (range 70)) 3) (range 70 140))] (= (map double v) (vec (double-array v))))" "true")
+(is "long-array from a catvec"            "(let [v (into (subvec (vec (range 70)) 3) (range 70 140))] (= v (vec (long-array v))))" "true")
+(is "double-array from an empty vector"   "(alength (double-array []))"            "0")
+(is "double-array from a double-array"    "(vec (double-array (double-array [1.5 2.5])))" "[1.5 2.5]")
+(is "double-array from a long-array"      "(vec (double-array (long-array [1 2])))" "[1.0 2.0]")
+(is "double-array from a float-array"     "(= (vec (double-array (float-array [0.1]))) [(double (float 0.1))])" "true")
+(is "float-array from a double-array"     "(= (aget (float-array (double-array [0.1])) 0) (float 0.1))" "true")
+(is "long-array from a double-array"      "(vec (long-array (double-array [2.9 -2.9])))" "[2 -2]")
+(is "double-array from a byte-array"      "(vec (double-array (byte-array [-1 2])))" "[-1.0 2.0]")
+(is "long-array keeps a bignum, boxed"    "(vec (long-array [1 9223372036854775807]))" "[1 9223372036854775807]")
+(is "a nil element still raises"          "(try (double-array [1.0 nil]) :no (catch Throwable _ :raised))" ":raised")
+(is "the source array is not shared"      "(let [a (double-array [1.0]) b (double-array a)] (aset a 0 9.0) (aget b 0))" "1.0")
+(backing "double-array from a vector"     "(double-array [1 2])"                   'flvector)
+(backing "double-array from an array"     "(double-array (long-array [1 2]))"      'flvector)
+(backing "long-array from a vector"       "(long-array [1.5 2])"                   'fxvector)
+(backing "int-array from an array"        "(int-array (double-array [1.5]))"       'fxvector)
+(backing "long-array past fixnum range"   "(long-array [1 9223372036854775807])"   'vector)
 
 (printf "array-backing-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))

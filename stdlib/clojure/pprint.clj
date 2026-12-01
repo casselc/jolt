@@ -1,3 +1,8 @@
+;;   Portions of this file are from Clojure's src/clj/clojure/pprint/,
+;;   Copyright (c) Rich Hickey. All rights reserved.
+;;   The use and distribution terms for that software are covered by the
+;;   Eclipse Public License 1.0 (licenses/EPL-1.0.txt).
+
 ;; clojure.pprint — a column-aware pretty printer and a Common Lisp compatible
 ;; cl-format. The writer accumulates into a StringBuilder; pprint/write/cl-format
 ;; bind *out* (this ns's own dynamic binding) to a pretty-writer over it and emit
@@ -6,7 +11,8 @@
 ;; Native print is not involved: this ns defines its own print/pr/prn
 ;; that route through (-write *out* ...).
 (ns clojure.pprint
-  (:refer-clojure :exclude [deftype print pr prn]))
+  (:refer-clojure :exclude [deftype print pr prn float?])
+  (:require [clojure.walk]))
 
 ;;======================================================================
 ;; Macros (must precede their first use)
@@ -42,49 +48,72 @@
   [& args]
   (let [[options body] (loop [body args acc []]
                          (if (#{:prefix :per-line-prefix :suffix} (first body))
-                           (recur (drop 2 body) (concat acc (take 2 body)))
+                           (recur (drop 2 body) (into acc (take 2 body)))
                            [(apply hash-map acc) body]))]
-    `(do (if (clojure.pprint/level-exceeded)
+    ;; the helpers are private, so the expansion reaches them through their vars,
+    ;; as the reference does — a caller's ns may not name them (jolt#1095)
+    `(do (if (#'clojure.pprint/level-exceeded)
            (-write clojure.core/*out* "#")
-           (clojure.core/binding [clojure.pprint/*current-level* (inc clojure.pprint/*current-level*)
-                                  clojure.pprint/*current-length* 0]
-             (clojure.pprint/start-block clojure.core/*out*
-                                        ~(:prefix options)
-                                        ~(:per-line-prefix options)
-                                        ~(:suffix options))
+           (do
+           (push-thread-bindings {#'clojure.pprint/*current-level*
+                                  (inc (var-get #'clojure.pprint/*current-level*))
+                                  #'clojure.pprint/*current-length* 0})
+           (try
+             (#'clojure.pprint/start-block clojure.core/*out*
+                                          ~(:prefix options)
+                                          ~(:per-line-prefix options)
+                                          ~(:suffix options))
              ~@body
-             (clojure.pprint/end-block clojure.core/*out*)))
+             (#'clojure.pprint/end-block clojure.core/*out*)
+             (finally
+               (pop-thread-bindings)))))
          nil)))
 
+(defn- pll-mod-body [var-sym body]
+  (letfn [(inner [form]
+            (if (seq? form)
+              (let [form (macroexpand form)]
+                (condp = (first form)
+                  'loop* form
+                  'recur (concat `(recur (inc ~var-sym)) (rest form))
+                  (clojure.walk/walk inner identity form)))
+              form))]
+    (clojure.walk/walk inner identity body)))
+
+;; The reference's: the loop carries its OWN element count, threaded through every
+;; recur by pll-mod-body. Counting through *current-length* instead could not see
+;; a map's entries — each is a nested logical block that resets it to 0 so both
+;; halves of the pair print — so (binding [*print-length* 2] (pprint {…})) printed
+;; every entry.
 (defmacro print-length-loop
-  "A loop for pretty-printer dispatch functions. Stops after *print-length*
-  items (if set), printing a single \"...\" as an extra element and terminating."
+  "A version of loop that iterates at most *print-length* times. This is designed
+  for use in pretty-printer dispatch functions."
   [bindings & body]
-  `(loop ~bindings
-     (if (and clojure.pprint/*current-length*
-              clojure.pprint/*print-length*
-              (>= clojure.pprint/*current-length* clojure.pprint/*print-length*))
-       (do (-write *out* "...") nil)
-       (do ~@body))))
+  (let [count-var (gensym "length-count")
+        mod-body (pll-mod-body count-var body)]
+    `(loop ~(apply vector count-var 0 bindings)
+       (if (or (not clojure.core/*print-length*) (< ~count-var clojure.core/*print-length*))
+         (do ~@mod-body)
+         (-write clojure.core/*out* "...")))))
 
 (defmacro formatter-out
   "Returns a function (fn [& args]) that runs the compiled format against *out*.
   format-in is a control string or a previously compiled format."
   [format-in]
   `(let [format-in# ~format-in
-         cf# (if (string? format-in#) (clojure.pprint/cached-compile format-in#) format-in#)]
+         cf# (if (string? format-in#) (#'clojure.pprint/cached-compile format-in#) format-in#)]
      (fn [& args#]
-       (let [navigator# (clojure.pprint/init-navigator args#)]
-         (clojure.pprint/execute-format cf# navigator#)))))
+       (let [navigator# (#'clojure.pprint/init-navigator args#)]
+         (#'clojure.pprint/execute-format cf# navigator#)))))
 
 (defmacro formatter
   "Returns a function (fn [stream & args]) that runs the compiled format."
   [format-in]
   `(let [format-in# ~format-in
-         cf# (if (string? format-in#) (clojure.pprint/cached-compile format-in#) format-in#)]
+         cf# (if (string? format-in#) (#'clojure.pprint/cached-compile format-in#) format-in#)]
      (fn [stream# & args#]
-       (let [navigator# (clojure.pprint/init-navigator args#)]
-         (clojure.pprint/execute-format stream# cf# navigator#)))))
+       (let [navigator# (#'clojure.pprint/init-navigator args#)]
+         (#'clojure.pprint/execute-format stream# cf# navigator#)))))
 
 (defmacro with-pprint-dispatch
   "Execute body with the pretty-print dispatch function bound to function. A
@@ -94,12 +123,16 @@
      ~@body))
 
 (defmacro pp
-  "Pretty print the last REPL result. (jolt has no *1, so this is a no-op stub.)"
-  [] `nil)
+  "A convenience macro that pretty prints the last thing output. This is
+exactly equivalent to (pprint *1)."
+  [] `(pprint *1))
 
 ;;======================================================================
 ;; print fns that route through *out*
 ;;======================================================================
+
+;; -write is IPrettyWriter's method, defined below.
+(declare -write)
 
 (defn- print [& more]
   (-write *out* (apply print-str more)))
@@ -159,7 +192,7 @@
         (cond
           (neg? n) ""
           (not (= (nth s n) c)) (subs s 0 (inc n))
-          true (recur (dec n))))
+          :else (recur (dec n))))
       s)))
 
 (defn- ltrim [s c]
@@ -184,6 +217,20 @@
 (defprotocol IPrettyWriter
   (-write [w x])
   (-pflush [w]))
+
+;; Any other base is a java.io.Writer (a StringWriter, a file writer, a
+;; PrintWriter, *out*, a proxy), written the way the JVM's column writer writes
+;; its base: a string through write(String), a char as write(int), and flushed
+;; with its own flush. Without this (pprint x w) and (cl-format w …) threw for
+;; every writer that was not one of the records above.
+(extend-protocol IPrettyWriter
+  Object
+  (-write [w x]
+    (if (or (char? x) (number? x))
+      (.write w (int x))
+      (.write w ^String x))
+    nil)
+  (-pflush [w] (.flush w) nil))
 
 ;;======================================================================
 ;; column writer
@@ -323,7 +370,7 @@
           (and (not (= (:type token) :fill))
                @(:done-nl (:logical-block token))))
     (emit-nl this token)
-    (if-let [tws (getf :trailing-white-space)]
+    (when-let [tws (getf :trailing-white-space)]
       (-write (getf :base) tws)))
   (setf :trailing-white-space nil))
 
@@ -333,8 +380,8 @@
   ;; a buffered separator before a line break can't leak a trailing space).
   ;; Only whitespace still pending after the last token is force-written.
   (doseq [token tokens]
-    (if-not (= (:type-tag token) :nl-t)
-      (if-let [tws (getf :trailing-white-space)]
+    (when-not (= (:type-tag token) :nl-t)
+      (when-let [tws (getf :trailing-white-space)]
         (-write (getf :base) tws)))
     (write-token this token)
     (setf :trailing-white-space (:trailing-white-space token)))
@@ -398,17 +445,17 @@
   (reset! (:intra-block-nl lb) true)
   (reset! (:done-nl lb) true)
   (loop [lb (:parent lb)]
-    (if lb
-      (do (reset! (:done-nl lb) true)
-          (reset! (:intra-block-nl lb) true)
-          (recur (:parent lb))))))
+    (when lb
+      (reset! (:done-nl lb) true)
+      (reset! (:intra-block-nl lb) true)
+      (recur (:parent lb)))))
 
 (defn- emit-nl [this nl]
   (-write (getf :base) (pp-newline))
   (setf :trailing-white-space nil)
   (let [lb (:logical-block nl)
         prefix (:per-line-prefix lb)]
-    (if prefix
+    (when prefix
       (-write (getf :base) prefix))
     (let [istr (apply str (repeat (- @(:indent lb) (count prefix)) \space))]
       (-write (getf :base) istr))
@@ -420,46 +467,45 @@
 
 (defn- write-token-string [this tokens]
   (let [[a b] (split-at-newline tokens)]
-    (if a (write-tokens this a false))
-    (if b
+    (when a (write-tokens this a false))
+    (when b
       (let [[section remainder] (get-section b)
-            newl (first b)]
-        (let [do-nl (emit-nl? newl this section (get-sub-section b))
-              result (if do-nl
-                       (do
-                         (emit-nl this newl)
-                         (next b))
-                       b)
-              long-section (not (tokens-fit? this result))
-              result (if long-section
-                       (let [rem2 (write-token-string this section)]
-                         (if (= rem2 section)
-                           (do
-                             (write-tokens this section false)
-                             remainder)
-                           (into [] (concat rem2 remainder))))
-                       result)]
-          result)))))
+            newl (first b)
+            do-nl (emit-nl? newl this section (get-sub-section b))
+            result (if do-nl
+                     (do
+                       (emit-nl this newl)
+                       (next b))
+                     b)
+            long-section (not (tokens-fit? this result))
+            result (if long-section
+                     (let [rem2 (write-token-string this section)]
+                       (if (= rem2 section)
+                         (do
+                           (write-tokens this section false)
+                           remainder)
+                         (into [] (concat rem2 remainder))))
+                     result)]
+        result))))
 
 (defn- write-line [this]
   (loop [buffer (getf :buffer)]
     (setf :buffer (into [] buffer))
-    (if (not (tokens-fit? this buffer))
+    (when (not (tokens-fit? this buffer))
       (let [new-buffer (write-token-string this buffer)]
-        (if-not (identical? buffer new-buffer)
+        (when-not (identical? buffer new-buffer)
           (recur new-buffer))))))
 
 (defn- add-to-buffer [this token]
   (setf :buffer (conj (getf :buffer) token))
-  (if (not (tokens-fit? this (getf :buffer)))
+  (when (not (tokens-fit? this (getf :buffer)))
     (write-line this)))
 
 (defn- write-buffered-output [this]
   (write-line this)
-  (if-let [buf (getf :buffer)]
-    (do
-      (write-tokens this buf true)
-      (setf :buffer []))))
+  (when-let [buf (getf :buffer)]
+    (write-tokens this buf true)
+    (setf :buffer [])))
 
 (defn- write-white-space [this]
   (when-let [tws (getf :trailing-white-space)]
@@ -485,7 +531,7 @@
         (doseq [l (next (butlast lines))]
           (-write (getf :base) l)
           (-write (getf :base) (pp-newline))
-          (if prefix
+          (when prefix
             (-write (getf :base) prefix)))
         (setf :buffering :writing)
         (last lines)))))
@@ -559,7 +605,7 @@
       (do
         (write-white-space this)
         (when-let [cb (getf :logical-block-callback)] (cb :start))
-        (if prefix
+        (when prefix
           (-write (getf :base) prefix))
         (let [col (get-column (getf :base))]
           (reset! (:start-col lb) col)
@@ -575,7 +621,7 @@
     (if (= (getf :mode) :writing)
       (do
         (write-white-space this)
-        (if suffix
+        (when suffix
           (-write (getf :base) suffix))
         (when-let [cb (getf :logical-block-callback)] (cb :end)))
       (let [oldpos (getf :pos)
@@ -621,10 +667,9 @@
 (def ^:dynamic ^{:private true} *current-level* 0)
 (def ^:dynamic ^{:private true} *current-length* nil)
 
-;; jolt has no bindable clojure.core/*print-length* / *print-level* vars; define
-;; them here so the printer-control machinery can bind and read them.
-(def ^:dynamic *print-length* nil)
-(def ^:dynamic *print-level* nil)
+;; *print-length* / *print-level* are clojure.core's, as on the JVM: pprint used
+;; to define its own pair, so (binding [*print-length* 3] (pprint …)) — the core
+;; var — was silently ignored.
 
 (declare ^{:arglists '([n])} format-simple-number)
 
@@ -659,7 +704,7 @@
       (if length-reached
         (-write *out* "...")
         (do
-          (if *current-length* (set! *current-length* (inc *current-length*)))
+          (when *current-length* (set! *current-length* (inc *current-length*)))
           (*print-pprint-dispatch* object))))
     length-reached))
 
@@ -670,8 +715,8 @@
   (let [options (merge {:stream true} (apply hash-map kw-args))]
     (binding [clojure.pprint/*print-base* (get options :base clojure.pprint/*print-base*)
               clojure.pprint/*print-circle* (get options :circle clojure.pprint/*print-circle*)
-              clojure.pprint/*print-length* (get options :length clojure.pprint/*print-length*)
-              clojure.pprint/*print-level* (get options :level clojure.pprint/*print-level*)
+              clojure.core/*print-length* (get options :length clojure.core/*print-length*)
+              clojure.core/*print-level* (get options :level clojure.core/*print-level*)
               clojure.pprint/*print-lines* (get options :lines clojure.pprint/*print-lines*)
               clojure.pprint/*print-miser-width* (get options :miser-width clojure.pprint/*print-miser-width*)
               clojure.pprint/*print-pprint-dispatch* (get options :dispatch clojure.pprint/*print-pprint-dispatch*)
@@ -692,24 +737,27 @@
             (write-out object))
           (binding [*out* base-writer]
             (pr object)))
-        (if (true? optval)
+        (when (true? optval)
           (clojure.core/print (str sb)))
-        (if (nil? optval)
+        (when (nil? optval)
           (str sb))))))
 
 (defn pprint
   "Pretty print object. With one arg, prints to *out* (captured by with-out-str).
   The 2-arg form writes to the supplied pretty-writer."
   ([object]
+   ;; print after the binding ends, so the text goes to the caller's *out*.
+   ;; clojure.core/print can't write into a StringBufferWriter: it has -write
+   ;; but no write method, so the text would fall through to stdout.
    (let [sb (StringBuilder.)]
      (binding [*out* (->StringBufferWriter sb)]
-       (pprint object *out*)
-       (clojure.core/print (str sb)))))
+       (pprint object *out*))
+     (clojure.core/print (str sb))))
   ([object writer]
    (with-pretty-writer writer
      (binding [*print-pretty* true]
        (write-out object))
-     (if (not (= 0 (get-column *out*)))
+     (when (not (= 0 (get-column *out*)))
        (-write *out* "\n")))))
 
 (defn set-pprint-dispatch [function]
@@ -717,7 +765,7 @@
   nil)
 
 (defn- check-enumerated-arg [arg choices]
-  (if-not (choices arg)
+  (when-not (choices arg)
     (throw (Exception. (str "Bad argument: " arg ". It must be one of " choices)))))
 
 (defn- level-exceeded []
@@ -822,7 +870,7 @@
           (= raw-val :remaining-arg-count)
           [(count (:rest navigator)) navigator]
 
-          true
+          :else
           [raw-val navigator])]
     [[param [real-param offset]] new-navigator]))
 
@@ -839,9 +887,9 @@
 (defn- format-simple-number [n]
   (cond
     (integer? n) (if (= *print-base* 10)
-                   (str n (if *print-radix* "."))
+                   (str n (when *print-radix* "."))
                    (str
-                     (if *print-radix* (or (get special-radix-markers *print-base*) (str "#" *print-base* "r")))
+                     (when *print-radix* (or (get special-radix-markers *print-base*) (str "#" *print-base* "r")))
                      (opt-base-str *print-base* n)))
     :else nil))
 
@@ -907,7 +955,7 @@
             signed-str (cond
                          neg (str "-" group-str)
                          (:at params) (str "+" group-str)
-                         true group-str)
+                         :else group-str)
             padded-str (if (< (count signed-str) (:mincol params))
                          (str (apply str (repeat (- (:mincol params) (count signed-str))
                                                  (:padchar params)))
@@ -964,7 +1012,7 @@
 (defn- round-str [m e d w]
   (if (or d w)
     (let [len (count m)
-          w (if w (max 2 w))
+          w (when w (max 2 w))
           round-pos (cond
                       d (+ e d 1)
                       (>= e 0) (max (inc e) (dec w))
@@ -1020,7 +1068,7 @@
         add-sign (or (:at params) (neg? arg))
         append-zero (and (not d) (<= (dec (count mantissa)) scaled-exp))
         [rounded-mantissa scaled-exp expanded] (round-str mantissa scaled-exp
-                                                          d (if w (- w (if add-sign 1 0))))
+                                                          d (when w (- w (if add-sign 1 0))))
         fixed-repr (get-fixed rounded-mantissa (if expanded (inc scaled-exp) scaled-exp) d)
         fixed-repr (if (and w d
                             (>= d 1)
@@ -1039,14 +1087,14 @@
         (if (and (> full-len w) (:overflowchar params))
           (print (apply str (repeat w (:overflowchar params))))
           (print (str (apply str (repeat (- w full-len) (:padchar params)))
-                      (if add-sign sign)
-                      (if prepend-zero "0")
+                      (when add-sign sign)
+                      (when prepend-zero "0")
                       fixed-repr
-                      (if append-zero "0")))))
-      (print (str (if add-sign sign)
-                  (if prepend-zero "0")
+                      (when append-zero "0")))))
+      (print (str (when add-sign sign)
+                  (when prepend-zero "0")
                   fixed-repr
-                  (if append-zero "0"))))
+                  (when append-zero "0"))))
     navigator))
 
 (defn- dollar-float [params navigator offsets]
@@ -1061,9 +1109,9 @@
         full-repr (str (apply str (repeat (- n (.indexOf fixed-repr (int \.))) \0)) fixed-repr)
         full-len (+ (count full-repr) (if add-sign 1 0))]
     (print (str
-             (if (and (:colon params) add-sign) (if (neg? arg) \- \+))
+             (when (and (:colon params) add-sign) (if (neg? arg) \- \+))
              (apply str (repeat (- w full-len) (:padchar params)))
-             (if (and (not (:colon params)) add-sign) (if (neg? arg) \- \+))
+             (when (and (not (:colon params)) add-sign) (if (neg? arg) \- \+))
              full-repr))
     navigator))
 
@@ -1079,7 +1127,7 @@
         base-char (bit-and as-int 127)
         meta (bit-and as-int 128)
         special (get special-chars base-char)]
-    (if (> meta 0) (print "Meta-"))
+    (when (> meta 0) (print "Meta-"))
     (print (cond
              special special
              (< base-char 32) (str "Control-" (char (+ base-char 64)))
@@ -1174,6 +1222,8 @@
         (str (subs s 0 i) (clojure.string/upper-case (subs s i (inc i))) (subs s (inc i)))
         :else (recur (inc i))))))
 
+(declare execute-sub-format)
+
 (defn- modify-case [transform params navigator offsets]
   (let [clause (first (:clauses params))
         sb (StringBuilder.)]
@@ -1228,7 +1278,7 @@
 (defn- check-arg-conditional [params arg-navigator offsets]
   (let [[arg navigator] (next-arg arg-navigator)
         clauses (:clauses params)
-        clause (if arg (first clauses))]
+        clause (when arg (first clauses))]
     (if arg
       (if clause
         (execute-sub-format clause arg-navigator (:base-args params))
@@ -1250,7 +1300,7 @@
     (loop [count 0
            args args
            last-pos -1]
-      (if (and (not max-count) (= (:pos args) last-pos) (> count 1))
+      (when (and (not max-count) (= (:pos args) last-pos) (> count 1))
         (throw (Exception. "~{ construct not consuming any arguments: Infinite loop!")))
       (if (or (and (empty? (:rest args))
                    (or (not (:colon (:right-params params))) (> count 0)))
@@ -1291,7 +1341,7 @@
     (loop [count 0
            navigator navigator
            last-pos -1]
-      (if (and (not max-count) (= (:pos navigator) last-pos) (> count 1))
+      (when (and (not max-count) (= (:pos navigator) last-pos) (> count 1))
         (throw (Exception. "~@{ construct not consuming any arguments: Infinite loop!")))
       (if (or (and (empty? (:rest navigator))
                    (or (not (:colon (:right-params params))) (> count 0)))
@@ -1375,24 +1425,23 @@
         pad (max minpad (quot total-pad slots))
         extra-pad (- total-pad (* pad slots))
         pad-str (apply str (repeat pad (:padchar params)))]
-    (if (and eol-str (> (+ (get-column (:base (deref (.-fields *out*)))) min-remaining result-columns)
-                        max-columns))
+    (when (and eol-str (> (+ (get-column (:base (deref (.-fields *out*)))) min-remaining result-columns)
+                          max-columns))
       (print eol-str))
     (loop [slots slots
            extra-pad extra-pad
            strs strs
            pad-only (or (:colon params)
                         (and (= (count strs) 1) (not (:at params))))]
-      (if (seq strs)
-        (do
-          (print (str (if (not pad-only) (first strs))
-                      (if (or pad-only (next strs) (:at params)) pad-str)
-                      (if (pos? extra-pad) (:padchar params))))
-          (recur
-            (dec slots)
-            (dec extra-pad)
-            (if pad-only strs (next strs))
-            false))))
+      (when (seq strs)
+        (print (str (when (not pad-only) (first strs))
+                    (when (or pad-only (next strs) (:at params)) pad-str)
+                    (when (pos? extra-pad) (:padchar params))))
+        (recur
+          (dec slots)
+          (dec extra-pad)
+          (if pad-only strs (next strs))
+          false)))
     navigator))
 
 ;;----------------------------------------------------------------------
@@ -1408,7 +1457,7 @@
 
 (defn fresh-line []
   (if (instance? PrettyWriter *out*)
-    (if (not (= 0 (get-column (:base (deref (.-fields *out*))))))
+    (when (not (= 0 (get-column (:base (deref (.-fields *out*))))))
       (prn))
     (prn)))
 
@@ -1520,13 +1569,12 @@
     [:base [nil Long] :mincol [0 Long] :padchar [\space Character] :commachar [\, Character]
      :commainterval [3 Long]]
     #{:at :colon :both} {}
-    (do
-      (cond
-        (first (:base params)) #(format-integer (:base %1) %1 %2 %3)
-        (and (:at params) (:colon params)) format-old-roman
-        (:at params) format-new-roman
-        (:colon params) format-ordinal-english
-        true format-cardinal-english)))
+    (cond
+      (first (:base params)) #(format-integer (:base %1) %1 %2 %3)
+      (and (:at params) (:colon params)) format-old-roman
+      (:at params) format-new-roman
+      (:colon params) format-ordinal-english
+      :else format-cardinal-english))
 
   (\C
     [:char-format [nil Character]]
@@ -1560,7 +1608,7 @@
     #{:pretty} {}
     (fn [params arg-navigator offsets]
       (let [cnt (:count params)]
-        (if (pos? cnt) (fresh-line))
+        (when (pos? cnt) (fresh-line))
         (dotimes [i (dec cnt)]
           (prn)))
       arg-navigator))
@@ -1585,7 +1633,7 @@
     []
     #{:colon :at} {}
     (fn [params arg-navigator offsets]
-      (if (:at params)
+      (when (:at params)
         (prn))
       arg-navigator))
 
@@ -1642,7 +1690,7 @@
       (:at params)
       check-arg-conditional
 
-      true
+      :else
       choice-conditional))
 
   (\; [:min-remaining [nil Long] :max-columns [nil Long]]
@@ -1663,7 +1711,7 @@
       (:at params)
       iterate-main-list
 
-      true
+      :else
       iterate-sublist))
 
   (\} [] #{:colon} {} nil)
@@ -1692,7 +1740,7 @@
           arg1
           (if (= arg1 0) [exit navigator] navigator)
 
-          true
+          :else
           (if (if (:colon params)
                 (empty? (:rest (:base-args params)))
                 (empty? (:rest navigator)))
@@ -1762,7 +1810,7 @@
      (and (= (count p) 1) (contains? #{\v \V} (nth p 0))) :parameter-from-args
      (and (= (count p) 1) (= \# (nth p 0))) :remaining-arg-count
      (and (= (count p) 2) (= \' (nth p 0))) (nth p 1)
-     true (Long/parseLong p))
+     :else (Long/parseLong p))
    offset])
 
 (def ^{:private true} flag-defs {\: :colon, \@ :at})
@@ -1784,20 +1832,20 @@
 
 (defn- check-flags [dirdef flags]
   (let [allowed (:flags dirdef)]
-    (if (and (not (:at allowed)) (:at flags))
+    (when (and (not (:at allowed)) (:at flags))
       (format-error (str "\"@\" is an illegal flag for format directive \"" (:directive dirdef) "\"")
                     (nth (:at flags) 1)))
-    (if (and (not (:colon allowed)) (:colon flags))
+    (when (and (not (:colon allowed)) (:colon flags))
       (format-error (str "\":\" is an illegal flag for format directive \"" (:directive dirdef) "\"")
                     (nth (:colon flags) 1)))
-    (if (and (not (:both allowed)) (:at flags) (:colon flags))
+    (when (and (not (:both allowed)) (:at flags) (:colon flags))
       (format-error (str "Cannot combine \"@\" and \":\" flags for format directive \""
                          (:directive dirdef) "\"")
                     (min (nth (:colon flags) 1) (nth (:at flags) 1))))))
 
 (defn- map-params [dirdef params flags offset]
   (check-flags dirdef flags)
-  (if (> (count params) (count (:params dirdef)))
+  (when (> (count params) (count (:params dirdef)))
     (format-error
       (cl-format
         nil
@@ -1806,8 +1854,8 @@
       (second (first params))))
   (doall
     (map #(let [val (first %1)]
-            (if (not (or (nil? val) (contains? special-params val)
-                         (instance? (second (second %2)) val)))
+            (when (not (or (nil? val) (contains? special-params val)
+                           (instance? (second (second %2)) val)))
               (format-error (str "Parameter " (name (first %2))
                                  " has bad type in directive \"" (:directive dirdef) "\": "
                                  (class val))
@@ -1824,13 +1872,13 @@
   (let [[raw-params [rest offset]] (extract-params s offset)
         [_ [rest offset flags]] (extract-flags rest offset)
         directive (first rest)
-        dirdef (if directive
+        dirdef (when directive
                  (or (get directive-table (first (clojure.string/upper-case (str directive))))
                      (get directive-table directive)))
-        params (if dirdef (map-params dirdef (map translate-param raw-params) flags offset))]
-    (if (not directive)
+        params (when dirdef (map-params dirdef (map translate-param raw-params) flags offset))]
+    (when (not directive)
       (format-error "Format string ended in the middle of a directive" offset))
-    (if (not dirdef)
+    (when (not dirdef)
       (format-error (str "Directive \"" directive "\" is undefined") offset))
     [(->compiled-directive ((:generator-fn dirdef) params offset) dirdef params offset)
      (let [remainder (subs rest 1)
@@ -1882,7 +1930,7 @@
             (separator? this)
             [nil [:separator nil nil remainder]]
 
-            true
+            :else
             [this remainder]))))
     remainder))
 
@@ -1913,7 +1961,7 @@
                 "The else clause (\"~:;\") is only allowed in the first position for this directive."
                 offset)
 
-              true
+              :else
               (if (= :first (:else bracket-info))
                 [true [(merge-with concat clause-map {:else [clause] :else-params else-params})
                        false remainder]]
@@ -1929,7 +1977,7 @@
               (format-error "A separator (\"~;\") is in a bracket type that doesn't support it."
                             offset)
 
-              true
+              :else
               [true [(merge-with concat clause-map {:clauses [clause]})
                      false remainder]]))))
       [{:clauses []} false remainder])))
@@ -1958,7 +2006,7 @@
                 (cond
                   (neg? tilde) [(compile-raw-string s offset) ["" (+ offset (count s))]]
                   (zero? tilde) (compile-directive (subs s 1) (inc offset))
-                  true
+                  :else
                   [(compile-raw-string (subs s 0 tilde) offset) [(subs s tilde) (+ tilde offset)]]))))
           [format-str 0])))))
 
@@ -1974,7 +2022,13 @@
 
 (defn- execute-format
   ([stream format args]
+   ;; true means *out*. Inside a pretty-print (a dispatch fn calling
+   ;; (cl-format true ...)) that is the active pretty writer, and output must go
+   ;; straight into it as on the JVM: buffering it separately loses the column
+   ;; and hands pretty directives (~:@_) a writer with no logical blocks.
+   ;; Elsewhere *out* is a host port, so the text is buffered and printed.
    (let [sb (StringBuilder.)
+         stream (if (and (true? stream) (pretty-writer? *out*)) *out* stream)
          real-stream (if (or (not stream) (true? stream))
                        (->StringBufferWriter sb)
                        stream)
@@ -1986,12 +2040,13 @@
        (try
          (execute-format format args)
          (finally
-           (if-not (identical? real-stream wrapped-stream)
-             (-pflush wrapped-stream))))
-       (cond
-         (not stream) (str sb)
-         (true? stream) (clojure.core/print (str sb))
-         :else nil))))
+           (when-not (identical? real-stream wrapped-stream)
+             (-pflush wrapped-stream)))))
+     ;; outside the binding, for the same reason as pprint's one-arg form
+     (cond
+       (not stream) (str sb)
+       (true? stream) (clojure.core/print (str sb))
+       :else nil)))
   ([format args]
    (map-passing-context
      (fn [element context]
@@ -2038,7 +2093,7 @@
           (recur (next alis)))))))
 
 (defn- pprint-list [alis]
-  (if-not (pprint-reader-macro alis)
+  (when-not (pprint-reader-macro alis)
     (pprint-simple-list alis)))
 
 (defn- pprint-vector [avec]
@@ -2053,24 +2108,29 @@
 
 
 (defn- pprint-map [amap]
-  (pprint-logical-block :prefix "{" :suffix "}"
-    (print-length-loop [aseq (seq amap)]
-      (when aseq
-        (pprint-logical-block
-          (write-out (ffirst aseq))
-          (-write *out* " ")
-          (pprint-newline :linear)
-          (set! *current-length* 0)
-          (write-out (fnext (first aseq))))
-        (when (next aseq)
-          (-write *out* ", ")
-          (pprint-newline :linear)
-          (recur (next aseq)))))))
+  (let [[ns lift-map] (when (not (record? amap))
+                        (#'clojure.core/lift-ns amap))
+        amap (or lift-map amap)
+        prefix (if ns (str "#:" ns "{") "{")]
+    (pprint-logical-block :prefix prefix :suffix "}"
+      (print-length-loop [aseq (seq amap)]
+        (when aseq
+          (pprint-logical-block
+            (write-out (ffirst aseq))
+            (-write *out* " ")
+            (pprint-newline :linear)
+            (set! *current-length* 0) ; always print both parts of the [k v] pair
+            (write-out (fnext (first aseq))))
+          (when (next aseq)
+            (-write *out* ", ")
+            (pprint-newline :linear)
+            (recur (next aseq))))))))
 
 (defn- pprint-simple-default [obj]
   (-write *out* (pr-str obj)))
 
 (def pprint-set (formatter-out "~<#{~;~@{~w~^ ~:_~}~;}~:>"))
+(def pprint-pqueue (formatter-out "~<<-(~;~@{~w~^ ~_~}~;)-<~:>"))
 
 ;; simple-dispatch and code-dispatch are multimethods on class, like the
 ;; reference, so libraries can extend them: core.logic's nominal namespace does
@@ -2088,15 +2148,208 @@
 (defmethod simple-dispatch clojure.lang.IPersistentVector [obj] (pprint-vector obj))
 (defmethod simple-dispatch clojure.lang.IPersistentMap [obj] (pprint-map obj))
 (defmethod simple-dispatch clojure.lang.IPersistentSet [obj] (pprint-set obj))
-(defmethod simple-dispatch clojure.lang.PersistentQueue [obj] (pprint-simple-default obj))
+(defmethod simple-dispatch clojure.lang.PersistentQueue [obj] (pprint-pqueue obj))
 (defmethod simple-dispatch clojure.lang.ISeq [obj] (pprint-list obj))
 (defmethod simple-dispatch clojure.lang.IDeref [obj] (pprint-simple-default obj))
 (defmethod simple-dispatch nil [obj] (-write *out* (pr-str nil)))
 (defmethod simple-dispatch :default [obj] (pprint-simple-default obj))
 
 ;;; code dispatch
+;;
+;; The reference's code table (clojure/pprint/dispatch.clj *code-table*): a list
+;; whose head names a known form gets that form's layout -- defn keeps its name
+;; and params on the first line, let pairs its bindings, cond pairs its clauses,
+;; (fn* [..] ..) prints as #(..) with % params, and so on. Anything else is a
+;; plain code list.
 
 (declare ^{:arglists '([alis])} pprint-simple-code-list)
+
+(defn- brackets
+  "Figure out which kind of brackets to use"
+  [form]
+  (if (vector? form)
+    ["[" "]"]
+    ["(" ")"]))
+
+(defn- pprint-ns-reference
+  "Pretty print a single reference (import, use, etc.) from a namespace decl"
+  [reference]
+  (if (sequential? reference)
+    (let [[start end] (brackets reference)
+          [keyw & args] reference]
+      (pprint-logical-block :prefix start :suffix end
+        ((formatter-out "~w~:i") keyw)
+        (loop [args args]
+          (when (seq args)
+            ((formatter-out " "))
+            (let [arg (first args)]
+              (if (sequential? arg)
+                (let [[start end] (brackets arg)]
+                  (pprint-logical-block :prefix start :suffix end
+                    (if (and (= (count arg) 3) (keyword? (second arg)))
+                      (let [[ns kw lis] arg]
+                        ((formatter-out "~w ~w ") ns kw)
+                        (if (sequential? lis)
+                          ((formatter-out (if (vector? lis)
+                                            "~<[~;~@{~w~^ ~:_~}~;]~:>"
+                                            "~<(~;~@{~w~^ ~:_~}~;)~:>"))
+                           lis)
+                          (write-out lis)))
+                      (apply (formatter-out "~w ~:i~@{~w~^ ~:_~}") arg)))
+                  (when (next args)
+                    ((formatter-out "~_"))))
+                (do
+                  (write-out arg)
+                  (when (next args)
+                    ((formatter-out "~:_"))))))
+            (recur (next args))))))
+    (when reference (write-out reference))))
+
+(defn- pprint-ns
+  "The pretty print dispatch chunk for the ns macro"
+  [alis]
+  (if (next alis)
+    (let [[ns-sym ns-name & stuff] alis
+          [doc-str stuff] (if (string? (first stuff))
+                            [(first stuff) (next stuff)]
+                            [nil stuff])
+          [attr-map references] (if (map? (first stuff))
+                                  [(first stuff) (next stuff)]
+                                  [nil stuff])]
+      (pprint-logical-block :prefix "(" :suffix ")"
+        ((formatter-out "~w ~1I~@_~w") ns-sym ns-name)
+        (when (or doc-str attr-map (seq references))
+          ((formatter-out "~@:_")))
+        (when doc-str
+          (cl-format true "\"~a\"~:[~;~:@_~]" doc-str (or attr-map (seq references))))
+        (when attr-map
+          ((formatter-out "~w~:[~;~:@_~]") attr-map (seq references)))
+        (loop [references references]
+          (pprint-ns-reference (first references))
+          (when-let [references (next references)]
+            (pprint-newline :linear)
+            (recur references)))))
+    (write-out alis)))
+
+;; something that looks like a simple def
+(def ^{:private true} pprint-hold-first (formatter-out "~:<~w~^ ~@_~w~^ ~_~@{~w~^ ~_~}~:>"))
+
+;; the params and body of a defn with a single arity
+(defn- single-defn [alis has-doc-str?]
+  (when (seq alis)
+    (if has-doc-str?
+      ((formatter-out " ~_"))
+      ((formatter-out " ~@_")))
+    ((formatter-out "~{~w~^ ~_~}") alis)))
+
+;; the param and body sublists of a defn with multiple arities
+(defn- multi-defn [alis has-doc-str?]
+  (when (seq alis)
+    ((formatter-out " ~_~{~w~^ ~_~}") alis)))
+
+(defn- pprint-defn [alis]
+  (if (next alis)
+    (let [[defn-sym defn-name & stuff] alis
+          [doc-str stuff] (if (string? (first stuff))
+                            [(first stuff) (next stuff)]
+                            [nil stuff])
+          [attr-map stuff] (if (map? (first stuff))
+                             [(first stuff) (next stuff)]
+                             [nil stuff])]
+      (pprint-logical-block :prefix "(" :suffix ")"
+        ((formatter-out "~w ~1I~@_~w") defn-sym defn-name)
+        (when doc-str
+          ((formatter-out " ~_~w") doc-str))
+        (when attr-map
+          ((formatter-out " ~_~w") attr-map))
+        ;; the multi-defn case works for malformed defns too
+        (cond
+          (vector? (first stuff)) (single-defn stuff (or doc-str attr-map))
+          :else (multi-defn stuff (or doc-str attr-map)))))
+    (pprint-simple-code-list alis)))
+
+(defn- pprint-binding-form [binding-vec]
+  (pprint-logical-block :prefix "[" :suffix "]"
+    (print-length-loop [binding binding-vec]
+      (when (seq binding)
+        (pprint-logical-block binding
+          (write-out (first binding))
+          (when (next binding)
+            (-write *out* " ")
+            (pprint-newline :miser)
+            (write-out (second binding))))
+        (when (next (rest binding))
+          (-write *out* " ")
+          (pprint-newline :linear)
+          (recur (next (rest binding))))))))
+
+(defn- pprint-let [alis]
+  (let [base-sym (first alis)]
+    (pprint-logical-block :prefix "(" :suffix ")"
+      (if (and (next alis) (vector? (second alis)))
+        (do
+          ((formatter-out "~w ~1I~@_") base-sym)
+          (pprint-binding-form (second alis))
+          ((formatter-out " ~_~{~w~^ ~_~}") (next (rest alis))))
+        (pprint-simple-code-list alis)))))
+
+(def ^{:private true} pprint-if (formatter-out "~:<~1I~w~^ ~@_~w~@{ ~_~w~}~:>"))
+
+(defn- pprint-cond [alis]
+  (pprint-logical-block :prefix "(" :suffix ")"
+    (pprint-indent :block 1)
+    (write-out (first alis))
+    (when (next alis)
+      (-write *out* " ")
+      (pprint-newline :linear)
+      (print-length-loop [alis (next alis)]
+        (when alis
+          (pprint-logical-block alis
+            (write-out (first alis))
+            (when (next alis)
+              (-write *out* " ")
+              (pprint-newline :miser)
+              (write-out (second alis))))
+          (when (next (rest alis))
+            (-write *out* " ")
+            (pprint-newline :linear)
+            (recur (next (rest alis)))))))))
+
+(defn- pprint-condp [alis]
+  (if (> (count alis) 3)
+    (pprint-logical-block :prefix "(" :suffix ")"
+      (pprint-indent :block 1)
+      (apply (formatter-out "~w ~@_~w ~@_~w ~_") alis)
+      (print-length-loop [alis (seq (drop 3 alis))]
+        (when alis
+          (pprint-logical-block alis
+            (write-out (first alis))
+            (when (next alis)
+              (-write *out* " ")
+              (pprint-newline :miser)
+              (write-out (second alis))))
+          (when (next (rest alis))
+            (-write *out* " ")
+            (pprint-newline :linear)
+            (recur (next (rest alis)))))))
+    (pprint-simple-code-list alis)))
+
+;; the symbols bound by an enclosing #() anonymous function
+(def ^:dynamic ^{:private true} *symbol-map* {})
+
+(defn- pprint-anon-func [alis]
+  (let [args (second alis)
+        nlis (first (rest (rest alis)))]
+    (if (vector? args)
+      (binding [*symbol-map* (if (= 1 (count args))
+                               {(first args) "%"}
+                               (into {}
+                                     (map
+                                       #(vector %1 (str \% %2))
+                                       args
+                                       (range 1 (inc (count args))))))]
+        ((formatter-out "~<#(~;~@{~w~^ ~_~}~;)~:>") nlis))
+      (pprint-simple-code-list alis))))
 
 (defn- pprint-simple-code-list [alis]
   (pprint-logical-block :prefix "(" :suffix ")"
@@ -2109,14 +2362,51 @@
           (pprint-newline :linear)
           (recur (next alis)))))))
 
+;; Take a map with symbols as keys and add versions with no namespace.
+(defn- two-forms [amap]
+  (into {}
+        (mapcat
+          identity
+          (for [x amap]
+            [x [(symbol (name (first x))) (second x)]]))))
+
+(defn- add-core-ns [amap]
+  (let [core "clojure.core"]
+    (into {}
+          (map #(let [[s f] %]
+                  (if (not (or (namespace s) (special-symbol? s)))
+                    [(symbol core (name s)) f]
+                    %))
+               amap))))
+
+(def ^:dynamic ^{:private true} *code-table*
+  (two-forms
+    (add-core-ns
+      {'def pprint-hold-first, 'defonce pprint-hold-first,
+       'defn pprint-defn, 'defn- pprint-defn, 'defmacro pprint-defn, 'fn pprint-defn,
+       'let pprint-let, 'loop pprint-let, 'binding pprint-let,
+       'with-local-vars pprint-let, 'with-open pprint-let, 'when-let pprint-let,
+       'if-let pprint-let, 'doseq pprint-let, 'dotimes pprint-let,
+       'when-first pprint-let,
+       'if pprint-if, 'if-not pprint-if, 'when pprint-if, 'when-not pprint-if,
+       'cond pprint-cond, 'condp pprint-condp,
+       'fn* pprint-anon-func,
+       '. pprint-hold-first, '.. pprint-hold-first, '-> pprint-hold-first,
+       'locking pprint-hold-first, 'struct pprint-hold-first,
+       'struct-map pprint-hold-first, 'ns pprint-ns})))
+
 (defn- pprint-code-list [alis]
-  (if-not (pprint-reader-macro alis)
-    (pprint-simple-code-list alis)))
+  (when-not (pprint-reader-macro alis)
+    (if-let [special-form (*code-table* (first alis))]
+      (special-form alis)
+      (pprint-simple-code-list alis))))
 
 (defn- pprint-code-symbol [sym]
-  (if *print-suppress-namespaces*
-    (print (name sym))
-    (pr sym)))
+  (if-let [arg-num (sym *symbol-map*)]
+    (print arg-num)
+    (if *print-suppress-namespaces*
+      (print (name sym))
+      (pr sym))))
 
 (defmulti code-dispatch
   "The pretty print dispatch function for pretty printing Clojure code."
@@ -2125,7 +2415,7 @@
 (defmethod code-dispatch clojure.lang.IPersistentVector [obj] (pprint-vector obj))
 (defmethod code-dispatch clojure.lang.IPersistentMap [obj] (pprint-map obj))
 (defmethod code-dispatch clojure.lang.IPersistentSet [obj] (pprint-set obj))
-(defmethod code-dispatch clojure.lang.PersistentQueue [obj] (pprint-simple-default obj))
+(defmethod code-dispatch clojure.lang.PersistentQueue [obj] (pprint-pqueue obj))
 (defmethod code-dispatch clojure.lang.ISeq [obj] (pprint-code-list obj))
 (defmethod code-dispatch clojure.lang.Symbol [obj] (pprint-code-symbol obj))
 (defmethod code-dispatch clojure.lang.IDeref [obj] (pprint-simple-default obj))

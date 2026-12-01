@@ -1,13 +1,13 @@
 # The aspect root remains attached to v0.8.3; the current upstream release is
-# merged into that append-only line. See the v0.8.6 retag epoch record.
+# merged into that append-only line. See the v0.8.32 epoch record.
 schema=3
 canonical_branch=integration/aspects
 upstream_repository=https://github.com/jolt-lang/jolt.git
 upstream_base_commit=343f730922cf16fafe673b466cedcdcfe0596854
 upstream_base_tree=39ba588512ec3c970db3a708393426199bd88520
-upstream_release=v0.8.6
+upstream_release=v0.8.32
 upstream_release_base_commit=2017f1518a14ee64c8665e6d92571397da092a14
-upstream_release_commit=c2a494272cf82785ec8803426b495366000de572
-upstream_tree=21490693b24ad8fc86f4e37ec01489d876dc4994
+upstream_release_commit=220082caa0b27c021ee35857fdaf09226e38a54e
+upstream_tree=c0c8204a04582fd65dcf9a6ac5b823b3512c6a91
 aspect_root_commit=eaf4ae8588feaf88bfba7a727d50d08d7ee5945a
-verified_ancestor=3d4b7d0a702238229871a141ab42ac4bb4c3ced0
+verified_ancestor=a6c6aeb8e48c1137a37e1a1b7623636c1d374a99

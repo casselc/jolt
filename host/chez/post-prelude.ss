@@ -1,5 +1,45 @@
 ;; post-prelude overrides — loaded AFTER the assembled clojure.core
 ;; prelude, so these win over the overlay's own def-var!.
+
+;; An identity guard can capture a procedure without making its Var a runtime
+;; root. The linked call sites keep their own Vars alive and take ordinary
+;; dispatch on a guard miss. Capture before app code can change the root. A
+;; missing or unbound Var gets a private token, so even a call through a
+;; non-procedure such as #f cannot accidentally enable the fast path.
+(define (capture-optional-guard-procedure ns name)
+  (let* ((cell (var-cell-lookup ns name))
+         (root (and cell (var-cell-root cell))))
+    (if (procedure? root) root (gensym "missing-guard-procedure"))))
+
+(define jolt-vector-filter-map-comp
+  (capture-optional-guard-procedure "clojure.core" "comp"))
+
+(define jolt-assoc-in-original
+  (capture-optional-guard-procedure "clojure.core" "assoc-in"))
+
+;; Guard the linked root read at each scalar update site. The update guard
+;; and the memo run on every loop write, so they are spliced (as
+;; jolt-identical? is) rather than called.
+(define jolt-loop-map-standard-update
+  (capture-optional-guard-procedure "clojure.core" "update"))
+(define-syntax jolt-loop-map-update?
+  (syntax-rules ()
+    ((_ f) (eq? f jolt-loop-map-standard-update))))
+
+;; A version is the original map or a memo shared by continuations of the
+;; same write. Competing or resumed escapes publish one persistent map.
+(define-syntax jolt-loop-map-memo
+  (syntax-rules ()
+    ((_) (box #f))))
+(define (jolt-loop-map-value version)
+  (if (box? version) (unbox version) version))
+(define (jolt-loop-map-save! memo m)
+  (if (sa-box-cas! memo #f m) m (unbox memo)))
+
+;; Inspect the same seed procedure the ordinary destructurer would invoke.
+(define (jolt-loop-map-standard-seq? proc)
+  (eq? proc jolt-seq?))
+
 ;;
 ;; A few clojure.core predicates are implemented in the overlay by inspecting a
 ;; tagged value's :jolt/type key (e.g. (get x :jolt/type)). That key doesn't
@@ -16,11 +56,10 @@
 (def-var! "clojure.core" "remove-watch" jolt-remove-watch)
 (def-var! "clojure.core" "set-validator!" jolt-set-validator!)
 (def-var! "clojure.core" "get-validator" jolt-get-validator)
-;; volatiles: a Chez volatile is a jvol record, but the overlay vreset!/vswap!/
+;; volatiles: a Chez volatile is a jvol record, but the overlay vreset!/
 ;; volatile? drive it via jolt.host/ref-put!+get / :jolt/type (tagged-table only).
 ;; Override with the native versions (defined in natives-transduce.ss).
 (def-var! "clojure.core" "vreset!" jolt-vreset!)
-(def-var! "clojure.core" "vswap!" jolt-vswap!)
 (def-var! "clojure.core" "volatile?" jolt-volatile-pred?)
 ;; bound?: the overlay reads (get v :root) — nil on a Chez var-cell record, so it
 ;; would wrongly report every var unbound. Native version (defined in vars.ss).
@@ -41,7 +80,7 @@
 ;; wraps the overlay (which still handles delay/lazy-seq/atom) for non-futures.
 (def-var! "clojure.core" "future-done?" jolt-native-future-done?)
 (def-var! "clojure.core" "future-cancelled?" jolt-native-future-cancelled?)
-(def-var! "clojure.core" "future?" jolt-future?)
+(def-var! "clojure.core" "future?" jolt-any-future?)
 (def-var! "clojure.core" "promise" jolt-promise-new)
 (def-var! "clojure.core" "deliver" jolt-deliver)
 ;; agents: the overlay (50-io) is a synchronous shim (agent = atom, send applies
@@ -50,7 +89,7 @@
 (def-var! "clojure.core" "agent" jolt-agent-new)
 (def-var! "clojure.core" "agent?" jolt-agent?)
 (def-var! "clojure.core" "send" jolt-agent-send)
-(def-var! "clojure.core" "send-off" jolt-agent-send)
+(def-var! "clojure.core" "send-off" jolt-agent-send-off)
 (def-var! "clojure.core" "await" jolt-agent-await)
 (def-var! "clojure.core" "agent-error" jolt-agent-error)
 (def-var! "clojure.core" "restart-agent" jolt-agent-restart)
@@ -66,9 +105,9 @@
         ;; a record/reify implementing clojure.lang.IPending answers via its
         ;; isRealized method (the JVM casts to IPending and calls it); the
         ;; result is boolean-cast like any interface-boolean return.
-        ((and (jrec? x) (find-method-any-protocol (jrec-tag x) "isRealized"))
+        ((and (jrec? x) (find-method-any-protocol (jrec-rtag x) "isRealized"))
          => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
-        ((and (reified-methods x) (hashtable-ref (reified-methods x) "isRealized" #f))
+        ((reify-method-ref x "isRealized")
          => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
         ;; a seq cell answers by its forced flag: the rest of a realized lazy
         ;; chain is a cseq under jolt's seq model, and (realized? (rest s)) after
@@ -76,20 +115,28 @@
         ;; whose message renders the (possibly infinite) seq.
         ;; a PLAIN seq (list/cons/range — not a lazy-seq wrapper) is not an
         ;; IPending on the JVM: realized? throws.
-        ((or (cseq? x) (empty-list-t? x))
+        ;; ...and neither is a java.util.concurrent.Future that is not a clojure
+        ;; future (a FutureTask, a CompletableFuture): the overlay would read it
+        ;; through its own future? test and answer false.
+        ;; ...except an Iterate (iterate, the unbounded range) or a Cycle, which
+        ;; are IPending: a cell's first element is computed with the cell, so
+        ;; each answers true, as the JVM's do once their first is known.
+        ((and (cseq? x) (let ((k (cseq-kind x))) (or (fx=? k sk-iterate) (fx=? k sk-cycle)))) #t)
+        ((or (cseq? x) (empty-list-t? x) (jolt-java-future? x))
          (jolt-throw (jolt-host-throwable
                       "java.lang.ClassCastException"
                       (string-append "class " (guard (e (#t "?")) (jolt-class-name x))
                                      " cannot be cast to class clojure.lang.IPending"))))
         (else (jolt-invoke overlay-realized? x))))))
-;; clojure.edn/read over a reader: drain the jhost reader, then read through the
-;; overlay read-string so the opts map (:readers/:default/:eof) is honored.
+;; clojure.edn/read over a reader: one form off a jhost reader (io.ss
+;; chez-edn-read), with the opts map (:readers/:default/:eof) honored.
 (def-var! "clojure.edn" "read"
   (case-lambda
-    ((reader) (chez-edn-read reader))
+    ((reader) (jolt-invoke (var-deref "clojure.edn" "read") empty-pmap reader))
     ((opts reader)
-     (jolt-invoke (var-deref "clojure.edn" "read-string") opts
-                  (if (reader-jhost? reader) (drain-reader reader) (jolt-str-render-one reader))))))
+     (if (reader-jhost? reader)
+         (chez-edn-read opts reader)
+         (jolt-invoke (var-deref "clojure.edn" "read-string") opts (jolt-str-render-one reader))))))
 ;; line-seq: a jhost reader (io/reader result) -> drain+split; a map-reader (the
 ;; overlay's :read-line-fn model, e.g. with-in-str) -> the overlay version.
 (let ((overlay-line-seq (var-deref "clojure.core" "line-seq")))
@@ -100,13 +147,14 @@
 ;; path (so they stay native) but the overlay (20-coll.clj) still carries an
 ;; all-flonum int?/double? (int? -> integer?, double? -> not-integer) that
 ;; misclassifies exact rationals (e.g. (double? 1/2) -> true). Re-assert the
-;; native tower-correct versions so they win over those overlay defs. int?/double?
-;; alias integer?/float?. == is value-equality. (ratio?/rational? are now correct
-;; in the overlay, built on jolt.host tower tests, so they need no re-assertion.)
+;; native tower-correct versions so they win over those overlay defs. double?
+;; is a Double only; int? an integer in long range. == is value-equality.
+;; (ratio?/rational? are now correct in the overlay, built on jolt.host tower
+;; tests, so they need no re-assertion.)
 (def-var! "clojure.core" "integer?" jolt-integer?)
-(def-var! "clojure.core" "int?" jolt-integer?)
+(def-var! "clojure.core" "int?" jolt-int?)
 (def-var! "clojure.core" "float?" jolt-float?)
-(def-var! "clojure.core" "double?" jolt-float?)
+(def-var! "clojure.core" "double?" jolt-double?)
 ;; ratio?/rational? now live (correctly) in the overlay, so they no longer need a
 ;; native re-assertion here. decimal? stays (bigdec re-binds it).
 (def-var! "clojure.core" "decimal?" jolt-decimal?)
@@ -155,29 +203,38 @@
 ;; reader; everything else (the *in* reify) delegates to the overlay.
 ;; The 2-arity is Clojure's (read opts stream): :eof in opts is the end-of-input
 ;; value, and its ABSENCE is what makes EOF throw — {:eof nil} reads nil at EOF.
+;; End of input raises inside the read (host-reader-read's EOF-ERROR?), so over a
+;; LineNumberingPushbackReader it is the reference's ReaderException like any
+;; other read error.
+(define (host-read-eof-opt? opts kw-eof)
+  (and (pmap? opts) (jolt-truthy? (jolt-contains? opts kw-eof))))
 (let ((ov-read (var-deref "clojure.core" "read"))
       (kw-eof (keyword #f "eof")))
   (def-var! "clojure.core" "read"
     (case-lambda
-      (() (jolt-invoke ov-read))
+      ;; through the var, not ov-read: the overlay's ([] (read *in*)) calls its
+      ;; own 1-arity directly, skipping the host-reader test below, so
+      ;; (binding [*in* (LineNumberingPushbackReader. …)] (read)) missed it.
+      (() (jolt-invoke (var-deref "clojure.core" "read") (var-deref "clojure.core" "*in*")))
       ((stream)
        (if (reader-jhost? stream)
-           (let-values (((form found?) (host-reader-read-form stream)))
-             (if found? form (jolt-throw (jolt-ex-info "EOF while reading" empty-pmap))))
+           (let-values (((form found? text) (host-reader-read stream #f #f #t)))
+             form)
            (jolt-invoke ov-read stream)))
+      ;; :features and :read-cond hold for the read (reader.ss
+      ;; rdr-call-with-read-opts); the overlay's arity binds them itself
       ((opts stream)
        (if (reader-jhost? stream)
-           (let-values (((form found?) (host-reader-read-form stream)))
-             (cond (found? form)
-                   ((and (pmap? opts) (jolt-contains? opts kw-eof)) (jolt-get opts kw-eof))
-                   (else (jolt-throw (jolt-ex-info "EOF while reading" empty-pmap)))))
+           (let* ((eof? (host-read-eof-opt? opts kw-eof)))
+             (let-values (((form found? text)
+                           (rdr-call-with-read-opts opts
+                             (lambda () (host-reader-read stream #f #f (not eof?))))))
+               (if found? form (jolt-get opts kw-eof))))
            (jolt-invoke ov-read opts stream)))
       ((stream e? ev)
        (if (reader-jhost? stream)
-           (let-values (((form found?) (host-reader-read-form stream)))
-             (cond (found? form)
-                   ((jolt-truthy? e?) (jolt-throw (jolt-ex-info "EOF while reading" empty-pmap)))
-                   (else ev)))
+           (let-values (((form found? text) (host-reader-read stream #f #f (jolt-truthy? e?))))
+             (if found? form ev))
            (jolt-invoke ov-read stream e? ev)))
       ;; the 4th argument is the JVM reader's recursive? bookkeeping, not ours
       ((stream e? ev recursive?)
@@ -199,46 +256,24 @@
       (kw-eof (keyword #f "eof")))
   (def-var! "clojure.core" "read+string"
     (case-lambda
-      (() (jolt-invoke ov-rps))
+      ;; through the var, for the reason read's 0-arity above gives
+      (() (jolt-invoke (var-deref "clojure.core" "read+string") (var-deref "clojure.core" "*in*")))
       ((stream) (jolt-invoke (var-deref "clojure.core" "read+string") stream #t jolt-nil))
       ((opts stream)
-       (if (and (pmap? opts) (jolt-contains? opts kw-eof))
-           (jolt-invoke (var-deref "clojure.core" "read+string") stream #f (jolt-get opts kw-eof))
-           (jolt-invoke (var-deref "clojure.core" "read+string") stream #t jolt-nil)))
+       (rdr-call-with-read-opts opts
+         (lambda ()
+           (if (and (pmap? opts) (jolt-contains? opts kw-eof))
+               (jolt-invoke (var-deref "clojure.core" "read+string") stream #f (jolt-get opts kw-eof))
+               (jolt-invoke (var-deref "clojure.core" "read+string") stream #t jolt-nil)))))
       ((stream e? ev recursive?)
        (jolt-invoke (var-deref "clojure.core" "read+string") stream e? ev))
+      ;; the text is the reference's (.trim (.getString stream)): what the read
+      ;; consumed, whitespace off both ends
       ((stream e? ev)
        (if (reader-jhost? stream)
-           (let* ((s (drain-reader stream)) (pr (jolt-parse-next s)))
-             (if (jolt-nil? pr)
-                 (begin (reader-refill! stream "")
-                        (if (jolt-truthy? e?) (jolt-throw (jolt-ex-info "EOF while reading" empty-pmap))
-                            (jolt-vector ev "")))
-                 (let ((rest (jolt-nth pr 1)))
-                   (reader-refill! stream rest)
-                   (jolt-vector (jolt-nth pr 0) (substring s 0 (- (string-length s) (string-length rest)))))))
+           (let-values (((form found? text) (host-reader-read stream #f #f (jolt-truthy? e?) #t)))
+             (jolt-vector (if found? form ev) (jstring-trim text)))
            (jolt-invoke ov-rps stream e? ev))))))
-
-;; inst? / inst-ms are host instance checks (the JVM's Inst protocol covers
-;; java.util.Date, its java.sql subclasses, and java.time.Instant). The overlay's
-;; tagged-:jolt/type read crashes on a sorted collection (get dispatches into the
-;; comparator with an incomparable key) and misses the Instant shim.
-;; A java.time.Instant is the base library's opaque value — a host tagged-table
-;; carrying :jolt.time/type = :jolt.time/instant and its epoch-nanos under :nanos
-;; (stdlib/jolt/time/instant.clj). Recognize it the same way host-table.ss spots a
-;; sorted map, so inst?/inst-ms cover an Instant without loading anything.
-(let ((kw-jt-type    (keyword "jolt.time" "type"))
-      (kw-jt-instant (keyword "jolt.time" "instant"))
-      (kw-nanos      (keyword #f "nanos")))
-  (let ((instant? (lambda (x) (and (htable? x) (jolt=2 (jolt-ref-get x kw-jt-type) kw-jt-instant)))))
-    (def-var! "clojure.core" "inst?"
-      (lambda (x) (if (or (jinst? x) (instant? x)) #t #f)))
-    (let ((ov-inst-ms (var-deref "clojure.core" "inst-ms")))
-      (def-var! "clojure.core" "inst-ms"
-        (lambda (x)
-          (cond ((jinst? x) (jinst-ms x))
-                ((instant? x) (quotient (exact (truncate (jolt-ref-get x kw-nanos))) 1000000))
-                (else (jolt-invoke ov-inst-ms x))))))))
 
 ;; A throwable is not a collection, function, or meta carrier on the JVM. The
 ;; ex-info record type is NOT a pmap, so pmap?/coll?/seqable?/ifn?/associative?
@@ -253,10 +288,17 @@
   (lambda (e) e))
 (def-var! "clojure.core" "ex-data"
   (lambda (e) (if (jolt-ex-info-record? e) (jolt-ex-info-record-data e) jolt-nil)))
+;; a proxy over a Throwable class is one too: its getMessage / getCause answer,
+;; the proxy's own when it writes them (ex-message is Throwable.getMessage)
+(define (throwable-proxy? e) (and (jreify? e) (jreify-delegate e) (jolt-ex-info-record? (jreify-delegate e))))
 (def-var! "clojure.core" "ex-message"
-  (lambda (e) (if (jolt-ex-info-record? e) (jolt-ex-info-record-message e) jolt-nil)))
+  (lambda (e) (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-message e))
+                    ((throwable-proxy? e) (record-method-dispatch e "getMessage" jolt-nil))
+                    (else jolt-nil))))
 (def-var! "clojure.core" "ex-cause"
-  (lambda (e) (if (jolt-ex-info-record? e) (jolt-ex-info-record-cause e) jolt-nil)))
+  (lambda (e) (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-cause e))
+                    ((throwable-proxy? e) (record-method-dispatch e "getCause" jolt-nil))
+                    (else jolt-nil))))
 ;; Throwable->map: the seed prelude version reads ex-data/ex-message/ex-cause
 ;; through the old var-deref chain; re-assert with the native versions.
 ;; seqable? additionally covers the iterable java.util shims (Iterable on the JVM)
@@ -292,20 +334,54 @@
 ;; (a bare deftype stays out of all of them; records already answer via
 ;; jrec-record?).
 (define (jrec-iface-pred? x iface)
-  (and (jrec? x) (not (jrec-record? x))
-       (eq? #t (instance-check (jolt-symbol #f iface) x))))
+  (and (jrec? x) (not (jrec-record? x)) (jrec-type-isa? x iface) #t))
+;; the same question of a reify: what it declares, or what that extends
+(define (reify-iface-pred? x iface)
+  (and (jreify? x)
+       (or (reify-declares-class? (jreify-protos x) iface) (reify-class-isa? x iface))
+       #t))
 (for-each
   (lambda (p)
     (let ((nm (car p)) (iface (cdr p)))
       (let ((prev (var-deref "clojure.core" nm)))
         (def-var! "clojure.core" nm
           (lambda (x) (if (jrec-iface-pred? x iface) #t (jolt-invoke1 prev x)))))))
-  '(("coll?" . "clojure.lang.IPersistentCollection")
-    ("map?" . "clojure.lang.IPersistentMap")
+  '(("map?" . "clojure.lang.IPersistentMap")
     ("vector?" . "clojure.lang.IPersistentVector")
     ("set?" . "clojure.lang.IPersistentSet")
-    ("associative?" . "clojure.lang.Associative")
-    ("sequential?" . "clojure.lang.Sequential")))
+    ("associative?" . "clojure.lang.Associative")))
+;; count of a reify collection with no count of its own walks its seq, as
+;; RT.countFrom does for an IPersistentCollection that is not Counted. Last in
+;; the arm walk, so no host collection's count passes through it first.
+(register-count-arm-last!
+  (lambda (c) (and (jreify? c) (not (reify-method-ref c "count"))
+                   (reify-iface-pred? c "clojure.lang.IPersistentCollection")))
+  (lambda (c) (jolt-count (jolt-seq c))))
+;; coll? of a reify too: a reify seq is a collection (ISeq extends
+;; IPersistentCollection), as seq? below says it is a seq
+(let ((prev (var-deref "clojure.core" "coll?")))
+  (def-var! "clojure.core" "coll?"
+    (lambda (x)
+      (if (or (jrec-iface-pred? x "clojure.lang.IPersistentCollection")
+              (reify-iface-pred? x "clojure.lang.IPersistentCollection"))
+          #t
+          (jolt-invoke1 prev x)))))
+
+;; seq?: Clojure's is (instance? clojure.lang.ISeq x), so a deftype or reify
+;; declaring ISeq is a seq — instaparse's and data.finger-tree's seq types are,
+;; and (sequence s) / (seq? s) on one answered as if it were a collection. Set on
+;; jolt-seq? itself, not only the var, so the runtime's own callers (sequence,
+;; stream sources, ffi candidate lists) agree with the predicate. A record is
+;; never one: defrecord's IPersistentCollection methods collide with ISeq's.
+(define pp-iseq-name "clojure.lang.ISeq")
+(set! jolt-seq?
+  (lambda (x)
+    ;; predicates.ss's and lazy-bridge.ss's jolt-seq?, inline
+    (or (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)
+        (and (or (jrec? x) (jreify? x))
+             (or (jrec-iface-pred? x pp-iseq-name)
+                 (reify-iface-pred? x pp-iseq-name))))))
+(def-var! "clojure.core" "seq?" jolt-seq?)
 
 ;; counted?: Clojure's is (instance? clojure.lang.Counted x), and jolt now models
 ;; that interface, so the ONE statement of which things count in O(1) is the class
@@ -318,8 +394,9 @@
 ;; A native closure for the same reason sequential? below is one: the overlay
 ;; spelling routes every call through four more overlay fn invocations, and
 ;; counted? sits on core's own count/into fast paths.
+;; Installed as host-table.ss's jolt-counted? too, which core's own paths call.
 (let ((prev (var-deref "clojure.core" "counted?")))
-  (def-var! "clojure.core" "counted?"
+  (set! jolt-counted?
     (lambda (x)
       (cond ((pvec? x) #t)              ; vectors, subvec views, map entries
             ((pmap? x) #t)
@@ -335,7 +412,8 @@
              #f)
             ;; sorted colls, records and deftypes declaring Counted stay with the
             ;; overlay, which answers them through map?/set?/instance?.
-            (else (jolt-invoke1 prev x))))))
+            (else (jolt-invoke1 prev x)))))
+  (def-var! "clojure.core" "counted?" jolt-counted?))
 
 ;; ident?: the overlay's (or (keyword? x) (symbol? x)) pays two overlay var
 ;; calls (~130ns) for two native predicates; dispatch-heavy code (honeysql's
@@ -355,7 +433,10 @@
             ((jolt-lazyseq? x) #t)
             ((empty-list-t? x) #t)
             ((jolt-queue? x) #t)
-            ((jrec-iface-pred? x "clojure.lang.Sequential") #t)
+            ;; a deftype or reify is sequential? only as it is Sequential, which
+            ;; ISeq is not: the overlay's (seq? x) arm would say a seq type is
+            ((jrec? x) (and (not (jrec-record? x)) (jrec-type-isa? x "clojure.lang.Sequential") #t))
+            ((jreify? x) (reify-iface-pred? x "clojure.lang.Sequential"))
             ((or (pmap? x) (pset? x) (string? x) (symbol-t? x) (keyword-t? x)
                  (number? x) (char? x) (boolean? x) (jolt-nil? x) (procedure? x))
              #f)

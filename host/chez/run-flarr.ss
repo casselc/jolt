@@ -162,6 +162,117 @@
 (gate-check "(8) byte-array aset OOB throws AIOOBE"
             (ev "(try (aset (byte-array 2) 5 (byte 1)) (catch ArrayIndexOutOfBoundsException e :aioobe))")
             (keyword #f "aioobe"))
+;; ...and the unboxed paths, whose bounds check is the backing primitive's own:
+;; the condition is classed AIOOBE in host-faults.ss, and its message has to be
+;; the JVM's too, not Chez's "flvector-ref: 5 is not a valid index for #vfl(...)".
+(gate-check "(8) ^doubles read OOB carries the JVM message"
+            (ev "(try (let [^doubles a (double-array 3)] (aget a 5)) (catch ArrayIndexOutOfBoundsException e (ex-message e)))")
+            "Index 5 out of bounds for length 3")
+(gate-check "(8) ^doubles write OOB carries the JVM message"
+            (ev "(try (let [^doubles a (double-array 3)] (aset a 7 1.0)) (catch ArrayIndexOutOfBoundsException e (ex-message e)))")
+            "Index 7 out of bounds for length 3")
+(gate-check "(8) ^longs read OOB carries the JVM message"
+            (ev "(try (let [^longs a (long-array 2)] (aget a 4)) (catch ArrayIndexOutOfBoundsException e (ex-message e)))")
+            "Index 4 out of bounds for length 2")
+(gate-check "(8) ^bytes read OOB carries the JVM message"
+            (ev "(try (let [^bytes a (byte-array 4)] (aget a 9)) (catch ArrayIndexOutOfBoundsException e (ex-message e)))")
+            "Index 9 out of bounds for length 4")
+(gate-check "(8) ^doubles read past the int range is RT.intCast's overflow"
+            (ev "(try (let [^doubles a (double-array 4)] (aget a 9223372036854775807)) (catch ArithmeticException e (ex-message e)))")
+            "integer overflow")
+;; an index that is not a long reads as RT.intCast's longCast does, hinted or
+;; not (JDK 21): NaN is 0, a ratio truncates, a double past the long range is
+;; longCast's own refusal, named by the double
+(gate-check "(8) aget with a NaN index reads index 0"
+            (ev "(pr-str [(aget (double-array [7.0 8.0]) (identity ##NaN)) (let [^doubles a (double-array [7.0 8.0])] (aget a (identity ##NaN)))])")
+            "[7.0 7.0]")
+(gate-check "(8) aset with a ratio index truncates it"
+            (ev "(let [a (long-array 3)] (aset a (identity 3/2) 7) (pr-str (vec a)))") "[0 7 0]")
+(gate-check "(8) an index past the long range is longCast's IllegalArgumentException"
+            (ev "(try (aget (double-array 3) (identity -1e19)) (catch IllegalArgumentException e (ex-message e)))")
+            "Value out of range for long: -1.0E19")
 (gate-check "(8) get on an array stays non-throwing OOB (returns default)"
             (ev "(get (int-array 3) 99 :d)") (keyword #f "d"))
+;; --- the array kind survives the optimizing passes ---------------------------
+;; The rows above emit straight from the analyzer. A `jolt build` runs the
+;; inline fixpoint first, which rebuilds let bindings: flatten hoists a
+;; let-valued init, a splice replaces an invoke init. The kind used to ride on
+;; the init node as a key, so a rebuilt init dropped it and every (aget a i)
+;; fell back to jolt-nth. standard-clojure-style's format loop binds its kind
+;; array exactly this way (an init that fills the array, then returns it).
+(define run-passes (var-deref "jolt.passes" "run-passes"))
+(define (emit-opt src)
+  (emit (run-passes (anode src) (make-analyze-ctx "user") U)))
+(set-optimize! #t)
+(set-direct-link-flag! #t)
+(let ((e (emit-opt "(def _ (fn [n i] (let [^longs a (let [b (long-array n)] (aset b 0 1) b)] (aget a i))))")))
+  (gate-check "(9) ^longs local over a let init, flattened: still jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t)
+  (gate-check "(9) ...and no jolt-nth" (gate-sub? e "jolt-nth") #f))
+(let ((e (emit-opt "(def _ (fn [n i] (let [^objects a (let [b (object-array n)] b)] (fn [] (aget a i)))))")))
+  (gate-check "(9a) ^objects local captured by a closure, flattened: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+(let ((e (emit-opt "(def _ (fn [n ^long i] (let [^doubles a (let [b (double-array n)] b)] (+ 1.0 (aget a i)))))")))
+  (gate-check "(9b) ^doubles local over a let init, flattened: unboxed read" (gate-sub? e "flvector-ref") #t))
+;; A spliced callee takes its array params through the same carrier: the
+;; splice binds each hinted param once, wrapped in a :coerce of its kind, as it
+;; does a ^double/^long one. Before, an array-hinted fn was refused as an inline
+;; candidate outright, because the copy came out on jolt-nth.
+(jolt-compile-eval "(defn flarr-cell [^longs a i] (aget a i))" "user")
+(jolt-compile-eval "(defn flarr-dot [^doubles a ^doubles b ^long n] (loop [i 0 s 0.0] (if (< i n) (recur (inc i) (+ s (* (aget a i) (aget b i)))) s)))" "user")
+(emit-opt "(defn flarr-cell [^longs a i] (aget a i))")
+(emit-opt "(defn flarr-dot [^doubles a ^doubles b ^long n] (loop [i 0 s 0.0] (if (< i n) (recur (inc i) (+ s (* (aget a i) (aget b i)))) s)))")
+(let ((e (emit-opt "(defn flarr-use-1 [x j] (inc (flarr-cell x j)))")))
+  (gate-check "(9c) an array-hinted callee is spliced" (gate-sub? e "flarr-cell") #f)
+  (gate-check "(9c) ...and its copy reads with jolt-vaget" (gate-sub? e "jolt-vaget") #t)
+  (gate-check "(9c) ...not jolt-nth" (gate-sub? e "jolt-nth") #f))
+(let ((e (emit-opt "(defn flarr-use-2 [x y] (flarr-dot x y 3))")))
+  (gate-check "(9d) a ^doubles loop callee is spliced" (gate-sub? e "flarr-dot") #f)
+  (gate-check "(9d) ...and its copy stays unboxed" (gate-sub? e "flvector-ref") #t)
+  (gate-check "(9d) ...not jolt-nth" (gate-sub? e "jolt-nth") #f))
+(gate-check "(9e) the spliced copy answers what the call did"
+            (ev "(let [a (double-array [1.0 2.0 3.0])] (flarr-dot a a 3))") 14.0)
+;; (10) An array a constructor made is that kind of array with no hint: the
+;; local bound to (double-array n) read through jolt-nth / jolt-aset3 / jolt-n+,
+;; 30 ns an access where the hinted copy is 2.
+(let ((e (emit-num "(def _ (fn [^long n ^long i] (let [a (double-array n)] (aset a i 1.5) (+ 1.0 (aget a i)))))")))
+  (gate-check "(10) unhinted (double-array n) local: unboxed read" (gate-sub? e "flvector-ref") #t)
+  (gate-check "(10) ...and unboxed write" (gate-sub? e "flvector-set!") #t)
+  (gate-check "(10) ...no jolt-nth" (gate-sub? e "jolt-nth") #f)
+  (gate-check "(10) ...no generic aset" (gate-sub? e "jolt-aset") #f))
+(let ((e (emit-num "(def _ (fn [^long n ^long i] (let [a (float-array n)] (aget a i))))")))
+  (gate-check "(10a) float-array local: the flvector read" (gate-sub? e "flvector-ref") #t))
+(let ((e (emit-num "(def _ (fn [n i] (let [a (long-array n)] (aget a i))))")))
+  (gate-check "(10b) long-array local: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+(let ((e (emit-num "(def _ (fn [n i] (let [a (int-array n)] (aget a i))))")))
+  (gate-check "(10c) int-array local: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+(let ((e (emit-num "(def _ (fn [n i] (let [a (object-array n)] (aget a i))))")))
+  (gate-check "(10d) object-array local: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+(let ((e (emit-num "(def _ (fn [n i v] (let [a (byte-array n)] (aset a i v))))")))
+  (gate-check "(10e) byte-array local: the narrowing store" (gate-sub? e "jolt-baset") #t))
+(let ((e (emit-num "(def _ (fn [xs i] (let [a (double-array xs)] (+ 1.0 (aget a i)))))")))
+  (gate-check "(10f) (double-array coll) is the same kind" (gate-sub? e "jolt-nth") #f))
+;; a local of the same name that is NOT the constructor's result stays generic
+(let ((e (emit-num "(def _ (fn [n i] (let [a (double-array n) a (vec a)] (aget a i))))")))
+  (gate-check "(10g) a rebound local is not the array" (gate-sub? e "flvector-ref") #f))
+;; ...and a loop that carries the array keeps the kind while every recur passes one
+(let ((e (emit-num "(def _ (fn [^long n] (loop [a (double-array n) i 0] (if (< i n) (do (aset a i 2.0) (recur a (inc i))) (aget a 0)))))")))
+  (gate-check "(10h) a loop-carried array local stays unboxed" (gate-sub? e "flvector-set!") #t))
+;; a masked index -- (bit-and i 1023) over a :long i -- is a :long, so the access
+;; is the inline flvector-ref rather than the jolt-flaget call
+(let ((e (emit-num "(def _ (fn [^long n ^long i] (let [a (double-array n) j (bit-and i 1023)] (aset a j (+ (aget a j) 1.5)))))")))
+  (gate-check "(10m) a bit-and of longs indexes inline" (gate-sub? e "jolt-flaget") #f)
+  (gate-check "(10m) ...and stores inline" (gate-sub? e "jolt-flaset") #f))
+(gate-check "(10n) values: bit-and index"
+            (ev "(let [a (double-array 8) j (bit-and 13 7)] (aset a j 2.5) (aget a 5))") 2.5)
+(gate-check "(10i) values: int stored, double read back"
+            (ev "(let [a (double-array 3)] (aset a 1 2) (aget a 1))") 2.0)
+(gate-check "(10j) values: long-array"
+            (ev "(let [a (long-array 3)] (aset a 2 7) (aget a 2))") 7)
+(gate-check "(10k) values: byte-array narrows"
+            (ev "(let [a (byte-array 2)] (aset a 0 (unchecked-byte 200)) (aget a 0))") -56)
+(let ((e (emit-opt "(def _ (fn [^long n] (let [a (double-array 1024)] (loop [i 0] (when (< i n) (let [j (bit-and i 1023)] (aset a j (+ (aget a j) 1.5))) (recur (inc i)))) (aget a 7))))")))
+  (gate-check "(10l) the --opt pipeline keeps the constructed kind" (gate-sub? e "flvector-ref") #t)
+  (gate-check "(10l) ...no jolt-nth" (gate-sub? e "jolt-nth") #f))
+(set-direct-link-flag! #f)
+(set-optimize! #f)
+
 (gate-summary "flarr")

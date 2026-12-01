@@ -27,13 +27,8 @@
 (define (ev s) (jolt-compile-eval s "user"))
 
 ;; The overlay defines go/go-loop and the pass; load it the way the R4 gate does.
-(define overlay-src
-  (call-with-input-file "stdlib/clojure/core/async.clj"
-    (lambda (p)
-      (let loop ((acc '()))
-        (let ((c (read-char p)))
-          (if (eof-object? c) (list->string (reverse acc)) (loop (cons c acc))))))))
-(jolt-load-string overlay-src)
+(load "host/chez/gate-async-overlay.ss")
+(gate-load-async-overlay!)
 
 (ev "(require '[clojure.core.async
                 :refer [go go-loop chan <! >! <!! >!! close! alts! *go-backend*]])")
@@ -274,17 +269,19 @@
 ;; found: jolt lowers a backtick as a special form, the JVM's reader expands it
 ;; during read, so special-syms never named it.
 (ev "(def sm-rewrites #{\"do\" \"let*\" \"if\" \"loop*\" \"recur\"})")
+;; a special form the analyzer dispatches only qualified, by the spelling it does
+(ev "(def sm-dispatched {\"load-time-value\" 'jolt.host/load-time-value})")
 (gate-check "every analyzer special form is rewritten or opaque to the pass"
             (ev (string-append
-                 "(pr-str (sort (remove (fn [s] (contains? clojure.core.async/sm-opaque (symbol s)))"
-                 "                      (remove sm-rewrites jolt.analyzer/handled))))"))
+                 "(pr-str (sort (remove (fn [s] (contains? @#'clojure.core.async/sm-opaque (get sm-dispatched s (symbol s))))"
+                 "                      (remove sm-rewrites @#'jolt.analyzer/handled))))"))
             "()")
 ;; and the other direction is not asserted on purpose: sm-opaque names heads the
 ;; analyzer handles elsewhere (new, ., case*, deftype*, reify*, import*, catch,
 ;; finally), and listing extras only ever costs a park its cheap representation.
 (gate-check "the pass rewrites exactly the five heads it claims"
             (ev (string-append
-                 "(pr-str (sort (filter (fn [s] (contains? clojure.core.async/sm-opaque (symbol s)))"
+                 "(pr-str (sort (filter (fn [s] (contains? @#'clojure.core.async/sm-opaque (symbol s)))"
                  "                      sm-rewrites)))"))
             "()")
 
@@ -309,12 +306,53 @@
 ;; by never descending into try or fn*.
 (ev "(def ch (clojure.core.async/chan))")
 (ev "(defn helper-take [c] (clojure.core.async/<! c))")
-(define (emit-scheme src) (jolt-analyze-emit-form (jolt-ce-read src) "user"))
-
 ;; The two spellings a rewritten park site emits to. Pinned by a check below, so a
 ;; rename or a direct-linked build cannot make the scan blind instead of failing.
 (define sm-call-take "(var-deref \"clojure.core.async\" \"__sm-take\")")
 (define sm-call-put  "(var-deref \"clojure.core.async\" \"__sm-put\")")
+;; <!! / >!!'s own kind, the cheap park with the interrupt arm (sm.ss)
+(define sm-call-take!! "(var-deref \"clojure.core.async\" \"__sm-take!!\")")
+(define sm-call-put!!  "(var-deref \"clojure.core.async\" \"__sm-put!!\")")
+
+;; A form with a constant pool (a def, or a top-level form holding a fn) reads a
+;; var through a cell the pool binds once — (_kc$N (jolt-var "ns" "name")) at the
+;; top, (var-cell-deref _kc$N) at the site — instead of the per-access var-deref.
+;; Rewrite each park op's cell reads back to the canonical spelling, so every
+;; check below reads one spelling whichever way the site was emitted. The "does
+;; contain a park site" pins still fail if a future spelling escapes this.
+(define (string-replace-all s from to)
+  (let ((n (string-length s)) (m (string-length from)))
+    (let loop ((i 0) (acc '()) (start 0))
+      (cond ((fx>? (fx+ i m) n)
+             (apply string-append (reverse (cons (substring s start n) acc))))
+            ((string=? (substring s i (fx+ i m)) from)
+             (loop (fx+ i m) (cons to (cons (substring s start i) acc)) (fx+ i m)))
+            (else (loop (fx+ i 1) acc start))))))
+(define (canonical-park-spellings s)
+  (fold-left
+   (lambda (s op)
+     (let* ((bind-tail (string-append " (jolt-var \"clojure.core.async\" \"" (car op) "\"))"))
+            (n (string-length s)) (m (string-length bind-tail)))
+       ;; each "(_kc$N" immediately followed by bind-tail names a cell for this op
+       (let loop ((i 0) (s s))
+         (let ((j (let find ((k i)) (cond ((fx>? (fx+ k m) (string-length s)) #f)
+                                          ((string=? (substring s k (fx+ k m)) bind-tail) k)
+                                          (else (find (fx+ k 1)))))))
+           (if (not j)
+               s
+               (let* ((open (let back ((k (fx- j 1))) (if (char=? (string-ref s k) #\() k (back (fx- k 1)))))
+                      (cell (substring s (fx+ open 1) j)))
+                 ;; a reference reads the cell, a call opens with jolt-var-fn
+                 ;; (backend emit-open-call); both are this op
+                 (loop (fx+ j m)
+                       (string-replace-all
+                        (string-replace-all s (string-append "(var-cell-deref " cell ")") (cdr op))
+                        (string-append "(jolt-var-fn " cell ")") (cdr op)))))))))
+   s
+   (list (cons "__sm-take" sm-call-take) (cons "__sm-put" sm-call-put)
+         (cons "__sm-take!!" sm-call-take!!) (cons "__sm-put!!" sm-call-put!!))))
+(define (emit-scheme src)
+  (canonical-park-spellings (jolt-analyze-emit-form (jolt-ce-read src) "user")))
 
 ;; Is a rewritten park site inside some dynamic-wind's balanced extent? One
 ;; left-to-right scan: `winds` holds the depth each open wind started at, so a
@@ -333,13 +371,20 @@
          (or (pair? winds) (loop (fx+ i (string-length sm-call-take)) depth winds)))
         ((at? i sm-call-put)
          (or (pair? winds) (loop (fx+ i (string-length sm-call-put)) depth winds)))
+        ((at? i sm-call-take!!)
+         (or (pair? winds) (loop (fx+ i (string-length sm-call-take!!)) depth winds)))
+        ((at? i sm-call-put!!)
+         (or (pair? winds) (loop (fx+ i (string-length sm-call-put!!)) depth winds)))
         ((char=? (string-ref s i) #\")
          (let skip ((j (fx+ i 1)))
            (cond ((fx>=? j n) #f)
                  ((char=? (string-ref s j) #\\) (skip (fx+ j 2)))
                  ((char=? (string-ref s j) #\") (loop (fx+ j 1) depth winds))
                  (else (skip (fx+ j 1))))))
-        ((at? i "(dynamic-wind") (loop (fx+ i 1) (fx+ depth 1) (cons depth winds)))
+        ;; a try's finally is jolt-wind-inline on Chez and its catch jolt-guard,
+        ;; each pushing a winder of its own (rt.ss); dynamic-wind on Gambit
+        ((or (at? i "(dynamic-wind") (at? i "(jolt-wind-inline") (at? i "(jolt-guard"))
+         (loop (fx+ i 1) (fx+ depth 1) (cons depth winds)))
         ((char=? (string-ref s i) #\() (loop (fx+ i 1) (fx+ depth 1) winds))
         ((char=? (string-ref s i) #\))
          (let ((d (fx- depth 1)))
@@ -370,6 +415,10 @@
             (gate-sub? (emit-scheme "(go (<! ch))") sm-call-take) #t)
 (gate-check "1c. and the put spelling too"
             (gate-sub? (emit-scheme "(go (>! ch 1))") sm-call-put) #t)
+(gate-check "1c. and <!!'s interruptible spelling"
+            (gate-sub? (emit-scheme "(go (<!! ch))") sm-call-take!!) #t)
+(gate-check "1c. and >!!'s"
+            (gate-sub? (emit-scheme "(go (>!! ch 1))") sm-call-put!!) #t)
 
 (for-each
  (lambda (p)
@@ -389,7 +438,31 @@
   ;; a rewritten park BEFORE a wind, and a wind inside a continuation the pass
   ;; built: legal, and the shape most likely to trip a sloppier check
   (cons "a park, then a wind"     "(go (do (<! ch) (try :a (finally :b))))")
-  (cons "a wind, then a park"     "(go (do (try :a (finally :b)) (<! ch)))")))
+  (cons "a wind, then a park"     "(go (do (try :a (finally :b)) (<! ch)))")
+  (cons "a blocking take"         "(go (<!! ch))")
+  (cons "a blocking put"          "(go (>!! ch 1))")
+  (cons "a blocking take in a try" "(go (try (<!! ch) (finally :x)))")))
+
+;; --- 1e. no cheap park inside a HANDLER ---------------------------------------
+;; The interruptible cheap park (sm.ss jolt-sm-commit!/intr) raises
+;; InterruptedException from the driver's re-entry, not from the <!! as written,
+;; so no handler live at the park is live at the raise. That is only the capture
+;; path's outcome if no rewritten park ever sits inside a handler — and a
+;; try/catch with no finally emits no dynamic-wind, so 1c cannot see one. The pass
+;; guarantees it by keeping `try` opaque; these check the emission.
+(define (count-sub s sub)
+  (let ((n (string-length s)) (m (string-length sub)))
+    (let loop ((i 0) (c 0))
+      (cond ((fx>? (fx+ i m) n) c)
+            ((string=? (substring s i (fx+ i m)) sub) (loop (fx+ i m) (fx+ c 1)))
+            (else (loop (fx+ i 1) c))))))
+(gate-check "1e. a <!! inside try/catch is not rewritten"
+            (gate-sub? (emit-scheme "(go (try (<!! ch) (catch Exception e :x)))") sm-call-take!!) #f)
+(gate-check "1e. a >!! inside try/catch is not rewritten"
+            (gate-sub? (emit-scheme "(go (try (>!! ch 1) (catch Exception e :x)))") sm-call-put!!) #f)
+(gate-check "1e. beside a try, only the park outside it is rewritten"
+            (count-sub (emit-scheme "(go (do (<!! ch) (try (<!! ch) (catch Exception e :x))))")
+                       sm-call-take!!) 1)
 
 ;; --- 1d. the winds the scan above CANNOT see --------------------------------
 ;; What 1c reads is the emitted Scheme, so it only ever sees a wind the BACK END
@@ -604,8 +677,17 @@
 ;; sm-cps-seq's ordering can go wrong silently
 (gate-check "put: channel and value in source order, k last"
             (gate-sub? x-put "__sm-put ch 1 k__") #t)
-(gate-check ">!! is the same op to the pass"
-            (gate-sub? (go-expansion "(go (clojure.core.async/>!! ch 1))") "__sm-put") #t)
+;; >!! and <!! are park ops of their OWN kind: Thread.interrupt throws out of
+;; them and not out of <! / >!, so they rewrite to the ops whose cheap park has
+;; the interrupt arm, and <! / >! do not (async.clj sm-park-kind).
+(gate-check ">!! -> __sm-put!!"
+            (gate-sub? (go-expansion "(go (clojure.core.async/>!! ch 1))") "__sm-put!!") #t)
+(gate-check "<!! -> __sm-take!!"
+            (gate-sub? (go-expansion "(go (clojure.core.async/<!! ch))") "__sm-take!!") #t)
+(gate-check "<! -> not the interruptible op"
+            (gate-sub? (go-expansion "(go (clojure.core.async/<! ch))") "__sm-take!!") #f)
+(gate-check ">! -> not the interruptible op"
+            (gate-sub? (go-expansion "(go (clojure.core.async/>! ch 1))") "__sm-put!!") #f)
 (gate-check "put through a call -> go-spawn"
             (gate-sub? (go-expansion "(go (helper-put ch 1))") "__sm-") #f)
 

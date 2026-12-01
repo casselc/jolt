@@ -2,7 +2,7 @@
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing run-tests thrown-with-msg?]]
+            [clojure.test :refer [deftest is testing run-tests]]
             [jolt.aspects :as aspects]
             [jolt.fibers :as fibers]
             [jolt.ir :as ir]
@@ -951,8 +951,8 @@
              (catch Exception e (ex-message e)))))))
 
 (deftest selection-provider-schema
-  (let [provider-symbols (ns-resolve 'jolt.aspects 'selection-provider-symbols)
-        selection-consumers (ns-resolve 'jolt.aspects 'selection-consumers)]
+  (let [selection-consumers (ns-resolve 'jolt.aspects 'selection-consumers)
+        provider-symbols #(mapv :provider-var (selection-consumers %))]
     (is (= ['provider.one/aspect-provider]
            (provider-symbols {:resource "a.edn" :provider 'provider.one})))
     (is (= ['provider.one/aspect-provider 'provider.two/custom]

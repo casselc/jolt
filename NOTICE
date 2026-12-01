@@ -1,0 +1,193 @@
+Jolt
+Copyright (c) Dmitri Sotnikov and contributors.
+Licensed under the Eclipse Public License 2.0 (LICENSE).
+
+Jolt includes and derives from the third-party works listed below. Each part
+stays under the license its authors gave it; the full texts are in licenses/.
+A file that carries code from one of these works says so in its header.
+
+
+Embedded in every jolt binary
+-----------------------------
+
+Chez Scheme
+  https://github.com/cisco/ChezScheme
+  Copyright 1984-2026 Cisco Systems, Inc.
+  Apache License 2.0: licenses/Apache-2.0.txt
+  Chez Scheme's own notice, which also covers the zlib and LZ4 libraries it
+  builds with: licenses/ChezScheme-NOTICE.txt
+
+zlib
+  Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler
+  zlib license: licenses/zlib.txt
+
+LZ4
+  Copyright (c) 2011-2020, Yann Collet
+  BSD 2-Clause license: licenses/BSD-2-lz4.txt
+
+irregex (vendor/irregex)
+  https://github.com/ashinn/irregex
+  Copyright (c) 2005-2024 Alex Shinn
+  BSD-style license: licenses/BSD-irregex.txt
+  jolt replaces five irregex procedures with modified copies:
+  host/chez/regex-dfa.ss (nfa->dfa, irregex-search/matches,
+  dfa-match/shortest) and host/chez/java/regex-anchor-sre.scm
+  (sre->procedure, cset-union); host/chez/regex-dfa-upstream.scm and
+  host/chez/regex-anchor-sre-upstream.scm pin the originals.
+
+MIR (vendor/mir) - the JIT that compiles native regions outside a build
+  https://github.com/vnmakarov/mir
+  Copyright (c) 2018-2024 Vladimir Makarov
+  MIT License: licenses/MIT-mir.txt
+
+babashka.fs (vendor/fs) - the implementation behind jolt.fs
+  https://github.com/babashka/fs
+  Copyright (c) Michiel Borkent
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+
+babashka.process (vendor/process) - the implementation behind jolt.process
+  https://github.com/babashka/process
+  Copyright (c) Michiel Borkent
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+
+babashka.cli (vendor/cli) - the implementation behind jolt.cli
+  https://github.com/babashka/cli
+  Copyright (c) 2022 babashka
+  MIT License: licenses/MIT-babashka-cli.txt
+
+Grenadine (vendor/grenadine, vendor/grenadine-generated)
+  https://github.com/clojurestar/grenadine
+  Derived from tools.deps, Copyright (c) Rich Hickey and contributors
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+  Grenadine also includes code from Apache Maven, Copyright 2001-2019 The
+  Apache Software Foundation, under the Apache License 2.0
+  (licenses/Apache-2.0.txt); its notice: licenses/Apache-Maven-NOTICE.txt
+
+
+Code adapted into jolt's own sources
+------------------------------------
+
+babashka
+  https://github.com/babashka/babashka
+  Copyright (c) Michiel Borkent
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+  jolt-core/jolt/tasks.clj follows babashka's task semantics, and its
+  babashka.cli dispatch for :exec-fn / :cmd tasks is adapted from
+  src/babashka/impl/tasks.clj.
+
+Clojure
+  https://github.com/clojure/clojure
+  Copyright (c) Rich Hickey and contributors
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+  jolt's clojure.core overlay and its clojure.* standard library namespaces
+  implement Clojure's API and carry its docstrings throughout; the files
+  ported from a Clojure source file name it in their headers. clojure.repl is in part
+  Copyright (c) Chris Houser.
+  Ported files: stdlib/clojure/pprint.clj stdlib/clojure/main.clj
+  stdlib/clojure/repl.clj stdlib/clojure/reflect.clj stdlib/clojure/instant.clj
+  stdlib/clojure/template.clj stdlib/clojure/walk.clj stdlib/clojure/set.clj
+  stdlib/clojure/string.clj stdlib/clojure/test.clj stdlib/clojure/zip.clj
+  stdlib/clojure/data.clj stdlib/clojure/datafy.clj stdlib/clojure/stacktrace.clj
+  stdlib/clojure/java/shell.clj stdlib/clojure/java/javadoc.clj
+  stdlib/clojure/java/browse.clj stdlib/clojure/core/reducers.clj
+  jolt-core/clojure/core/20-coll.clj
+  jolt-core/clojure/core/30-macros.clj jolt-core/clojure/core/50-io.clj
+  jolt-core/clojure/core/60-gvec.clj jolt-core/clojure/core/90-docs.clj
+
+nrepl/bencode
+  https://github.com/nrepl/bencode
+  Copyright (c) Meikel Brandmeyer, Oleksandr Yakushev
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+  compatibility/bencode/core.clj is bencode.core from version 1.2.0,
+  unchanged, the version babashka bundles.
+
+cheshire
+  https://github.com/dakrone/cheshire
+  Copyright (c) 2011 Matthew Lee Hinman
+  MIT License: licenses/MIT-cheshire.txt
+  compatibility/cheshire/core.clj implements cheshire's public API (its
+  names, arities, options and pretty-printer defaults) and matches its
+  output. It is written over clojure.data.json, with no Jackson.
+
+jsonista
+  https://github.com/metosin/jsonista
+  Copyright (c) Metosin Oy
+  Eclipse Public License 2.0: licenses/EPL-2.0.txt
+  compatibility/jsonista/core.clj implements jsonista's public API (its
+  names, arities and object-mapper options) and matches jsonista 0.3.8's
+  output. It is written over clojure.data.json, with no Jackson; its
+  docstrings for read-value, write-value-as-string, write-value-as-bytes
+  and write-value are jsonista's.
+
+ClojureScript
+  https://github.com/clojure/clojurescript
+  Copyright (c) Rich Hickey and contributors
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+  jolt-core/clojure/core/25-sorted.clj (PersistentTreeMap) and
+  jolt-core/clojure/core/40-lazy.clj (lazy sequence functions).
+
+core.async
+  https://github.com/clojure/core.async
+  Copyright (c) Rich Hickey and contributors
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+  stdlib/clojure/core/async.clj and stdlib/clojure/core/async/flow.clj.
+
+tools.deps
+  https://github.com/clojure/tools.deps
+  Copyright (c) Rich Hickey and contributors
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+  jolt-core/jolt/deps/edn.clj and jolt-core/jolt/deps/ext.clj.
+
+jasentaa
+  https://github.com/rm-hull/jasentaa
+  Copyright (c) 2016 Richard Hull
+  MIT License: licenses/MIT-jasentaa.txt
+  stdlib/jolt/parser.clj and stdlib/jolt/parser/.
+
+clojure-cli.repl
+  https://github.com/clojure/clojure-cli.repl
+  Copyright (c) 2026 Jarrod Taylor and contributors
+  Eclipse Public License 1.0: licenses/EPL-1.0.txt
+  The token scanner, doc preview and Enter rule in stdlib/jolt/line_editor.clj.
+
+Parinfer (parinfer.js 3.13.1)
+  https://github.com/parinfer/parinfer.js
+  Copyright (c) 2015 Shaun Williams and contributors
+  MIT License: licenses/MIT-parinfer.txt
+  stdlib/jolt/parinfer.clj, and the case suite in test/chez/parinfer-cases.edn.
+
+infix
+  https://github.com/rm-hull/infix
+  Copyright (c) 2016 Richard Hull
+  MIT License: licenses/MIT-infix.txt
+  stdlib/jolt/infix.clj and stdlib/jolt/infix/.
+
+clj-reload (1.0.0)
+  https://github.com/tonsky/clj-reload
+  Copyright (c) 2024 Nikita Prokopov
+  MIT License: licenses/MIT-clj-reload.txt
+  stdlib/jolt/reload.clj and stdlib/jolt/reload/, and the test suites and
+  fixtures in test/chez/reload/.
+
+Racket treelist
+  https://github.com/racket/racket (racket/collects/racket/treelist.rkt)
+  Copyright (c) PLT Design Inc. and contributors
+  MIT License: licenses/MIT-racket.txt
+  The RRB vector in host/chez/collections.ss.
+
+Carp
+  https://github.com/carp-lang/Carp
+  Copyright (c) Erik Svedäng and contributors
+  Apache License 2.0: licenses/Apache-2.0.txt
+  The ownership checker in stdlib/jolt/native/memory.clj ports src/Memory.hs;
+  the region language and C emission follow src/Emit.hs.
+
+Ferret
+  https://github.com/nakkaya/ferret
+  Copyright (c) 2019, Nurullah Akkaya
+  BSD 2-Clause license: licenses/BSD-2-ferret.txt
+  jolt.native/defextern's headers follow Ferret's native-header, and a native
+  helper's per-platform bodies port its defnative / on (#if guards, an
+  _ENABLED define, and #error on a platform no body covers), in
+  stdlib/jolt/native/emit.clj. Native region
+  stack arrays take the idea, not the code, of its escape analysis.

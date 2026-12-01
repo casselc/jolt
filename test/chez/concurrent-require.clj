@@ -43,10 +43,9 @@
 ;;   E. two threads entering one require cycle from opposite ends report it instead
 ;;      of hanging, and one of them still completes. This is where the JVM gives up
 ;;      and deadlocks; the loader walks its wait-for graph before blocking.
-;;   F. a (dosync (require ...)) that has to wait does not deadlock the loader. It
-;;      parks holding stm-lock, so nothing a load does may ever need stm-lock back.
-;;      Found by modelling the lock graph rather than by running anything: the cycle
-;;      is stm-lock -> the load being waited on -> stm-lock, and it hung outright.
+;;   F. a (dosync (require ...)) that has to wait does not deadlock the loader: the
+;;      transaction holds no lock while it waits, and a load takes nothing the STM
+;;      holds.
 ;;   G. a require inside a transaction dedups, and an aborted transaction does not
 ;;      un-load a namespace that really loaded. The mark is two tables and buffering
 ;;      one of them in the txn log split them apart in both directions.
@@ -72,9 +71,14 @@
 
 (ns concurrent-require)
 
+;; A require that fails raises a CompilerException whose cause is the failure,
+;; as RT.load does on the JVM; the message these properties look for is the cause's.
+(defn- cause-message [e]
+  (str (.getMessage (loop [t e] (if-let [c (ex-cause t)] (recur c) t)))))
+
 (def n-threads 8)
 (def n-distinct 12)
-(def tmp-root (str "/tmp/jolt-ldrtest-" (System/currentTimeMillis)))
+(def tmp-root (str (System/getProperty "java.io.tmpdir") "/jolt-ldrtest-" (System/currentTimeMillis)))
 
 ;; The target. defonce keeps the SAME atom across a second load while the swap!
 ;; below it runs again, so the counter reads 2 if the file was loaded twice — it
@@ -218,7 +222,7 @@
           ;; resolved AFTER require returns: property B
           (swap! saw conj (some? (resolve 'ldrtest.target/sentinel)))
           (catch Throwable e
-            (swap! errs conj (str (.getMessage e)))))))
+            (swap! errs conj (cause-message e))))))
     (let [loads (deref @(resolve 'ldrtest.target/counter))
           sentinels @saw]
       (cond-> []
@@ -286,7 +290,7 @@
         run (fn [ns-name]
               (future (while (not @go?) (Thread/sleep 1))
                       (try (require (symbol (str "ldrtest." ns-name))) [:ok nil]
-                           (catch Throwable e [:err (str (.getMessage e))]))))
+                           (catch Throwable e [:err (cause-message e)]))))
         fx (run "x")
         fy (run "y")]
     (reset! go? true)
@@ -318,14 +322,10 @@
 
 ;; Property F: a (dosync (require ...)) that has to wait must not deadlock the loader.
 ;;
-;; jolt-sync holds stm-lock across the whole transaction body, and condition-wait
-;; releases ldr-load-mu and nothing else, so a dosync that parks in step 2 sits there
-;; holding stm-lock. If a load ever needed stm-lock to finish, the two would wait on
-;; each other forever. It did: ldr-mark-loaded! went through the STM, so the rollback
-;; on a failing load re-took it, and this test hung outright. The mark writes the
-;; ambient transaction's log when there is one and takes a leaf mutex otherwise, so
-;; the edge does not exist. The load here THROWS on purpose — that is the path with
-;; the wide window.
+;; A transaction waiting on another thread's load holds nothing, and the mark a load
+;; writes goes through a leaf mutex rather than the STM, so a load never waits on a
+;; transaction. The load here THROWS on purpose — the rollback is the path with the
+;; wide window.
 (defn- dosync-wait-failures []
   (let [plain (future (try (require 'ldrtest.boom) :loaded
                            (catch Throwable _ :threw)))
@@ -338,8 +338,7 @@
     (cond-> []
       (or (= :timeout s1) (= :timeout s2))
       (conj (str "a (dosync (require ...)) waiting on another thread's load"
-                 " deadlocked: the transaction holds stm-lock while parked and the"
-                 " load needed it back")))))
+                 " deadlocked")))))
 
 ;; Property G: a require inside a transaction dedups like any other, and an aborted
 ;; transaction does not undo a load that really happened.
@@ -405,7 +404,7 @@
         other (do (Thread/sleep 60)
                   (future (try (require 'ldrtest.parky)
                                (some? (resolve 'ldrtest.parky/after))
-                               (catch Throwable e (str (.getMessage e))))))
+                               (catch Throwable e (cause-message e)))))
         [s r] (deref-timeout (future (<!! out)) 15000)
         [s2 r2] (deref-timeout other 15000)]
     (cond-> []
@@ -448,7 +447,7 @@
                      (go-spawn (fn []
                                  (try (require 'ldrtest.sibling)
                                       (if (resolve 'ldrtest.sibling/after) :whole :half)
-                                      (catch Throwable e (str (.getMessage e))))))))
+                                      (catch Throwable e (cause-message e)))))))
         a (ask)
         ;; inside the load and parked by now, not merely queued behind it
         b (do (Thread/sleep 60) (ask))
@@ -475,11 +474,11 @@
 ;; requiring-resolve became a plain require.
 (defn- require-lock-failures []
   (let [b (future (try (require 'ldrtest.rly) :ok
-                       (catch Throwable e (str (.getMessage e)))))
+                       (catch Throwable e (cause-message e))))
         _ (loop [n 0]
             (when (and (not @rl-y-started) (< n 5000)) (Thread/sleep 1) (recur (inc n))))
         a (future (try (some? (requiring-resolve 'ldrtest.rlx/foo))
-                       (catch Throwable e (str (.getMessage e)))))
+                       (catch Throwable e (cause-message e))))
         ;; long enough for A to be waiting on rly, which is where it holds a lock if
         ;; it holds one at all
         _ (Thread/sleep 200)
@@ -537,3 +536,7 @@
                "siblings, requiring-resolve takes no process-wide lock"))))
 
 (-main)
+
+;; Done with the agent system's pools (futures, agents): end them, as a JVM
+;; program does, or their idle workers hold the process up for their keep-alive.
+(shutdown-agents)

@@ -8,9 +8,8 @@
 ;;     for a wrong arity, a non-procedure root or an app var, the site keeps the
 ;;     var-routed jolt-invoke.
 ;;   * an interop call on an UNPROVEN receiver tests the receiver at the site and
-;;     takes the string/keyword/StringBuilder direct form, with
-;;     record-method-dispatch as the slow arm; a method with no direct form keeps
-;;     the plain dispatch.
+;;     takes the string/keyword direct form, with record-method-dispatch as the
+;;     slow arm; a method with no direct form keeps the plain dispatch.
 ;;   * the unchecked-* family lowers to its helpers (jolt-uncadd2, jolt-uncinc)
 ;;     and unchecked-long/-int are casts that type their result :long, so a loop
 ;;     written in the hinted-Clojure idiom keeps fixnum counters.
@@ -38,6 +37,11 @@
 (define (emit-nodl src) (emit-top-form (numeric-annotate (anode src))))
 (define (run-emit scm) (eval (read (open-input-string scm)) (interaction-environment)))
 (define (ev s) (jolt-compile-eval s "user"))
+;; A var-routed call is jolt-invokeN, or jolt-invoke-tN in tail position or
+;; traced code (seq.ss: the N form puts the trace site slot back on return).
+(define (invoke-sub? e n)
+  (or (gate-sub? e (string-append "jolt-invoke" n))
+      (gate-sub? e (string-append "jolt-invoke-t" n))))
 (define (call name . args) (apply jolt-invoke (var-deref "user" name) args))
 (define (raises? thunk) (guard (e (#t #t)) (thunk) #f))
 
@@ -46,10 +50,13 @@
 ;; binding, and a redefinition writes through to that binding (rt.ss
 ;; var-root-set!), so the site follows it.
 (let ((e (emit-dl "(def usetrue (fn [x] (true? x)))")))
-  (gate-check "seed call applies the linked jv$ binding" (gate-sub? e "(jv$clojure.core$true? ") #t)
+  ;; through a local (backend calls.clj linked-call): a call of the top-level
+  ;; variable itself races a redefinition on another thread
+  (gate-check "seed call applies the linked jv$ binding" (gate-sub? e " jv$clojure.core/true?)) (if (#3%procedure? _lp$") #t)
+  (gate-check "seed call never applies the top-level variable" (gate-sub? e "(jv$clojure.core/true? ") #f)
   (gate-check "seed call hoists no root" (gate-sub? e "jolt-seed-root") #f)
-  (gate-check "seed call is a direct application, not jolt-invoke1" (gate-sub? e "jolt-invoke1") #f)
-  (gate-check "seed call does not deref the var cell" (gate-sub? e "var-cell-deref") #f)
+  (gate-check "seed call is a direct application, not jolt-invoke1" (invoke-sub? e "1") #f)
+  (gate-check "seed call does not deref the var cell" (or (gate-sub? e "var-cell-deref") (gate-sub? e "jolt-var-fn")) #f)
   (run-emit e)
   (gate-check "direct seed call answers true" (call "usetrue" #t) #t)
   (gate-check "direct seed call answers false" (call "usetrue" 1) #f)
@@ -62,22 +69,67 @@
 ;; its root is hoisted once at load, as before.
 (let ((e (emit-dl "(def usearraymap (fn [k v] (array-map k v)))")))
   (gate-check "an unlinked seed var hoists its root at load" (gate-sub? e "(jolt-seed-root (jolt-var \"clojure.core\" \"array-map\"))") #t)
-  (gate-check "an unlinked seed call is not jolt-invoke2" (gate-sub? e "jolt-invoke2") #f)
+  (gate-check "an unlinked seed call is not jolt-invoke2" (invoke-sub? e "2") #f)
   (run-emit e)
   (gate-check "the hoisted seed call answers" (jolt-get (call "usearraymap" (keyword #f "a") 1) (keyword #f "a") jolt-nil) 1))
 (let ((e (emit-nodl "(def usetrue2 (fn [x] (true? x)))")))
-  (gate-check "off direct-link the site stays var-routed" (gate-sub? e "jolt-invoke1") #t)
+  (gate-check "off direct-link the site stays var-routed" (invoke-sub? e "1") #t)
   (gate-check "off direct-link no root is bound" (gate-sub? e "jolt-seed-root") #f))
 (let ((e (emit-dl "(def wrongarity (fn [x] (true? x 1)))")))
-  (gate-check "a wrong arity keeps jolt-invoke (it owns the ArityException)" (gate-sub? e "jolt-invoke2") #t)
+  (gate-check "a wrong arity keeps jolt-invoke (it owns the ArityException)" (invoke-sub? e "2") #t)
   (gate-check "a wrong arity binds no root" (gate-sub? e "jolt-seed-root") #f))
 (let ((e (emit-dl "(def nonproc (fn [] (*print-length*)))")))
-  (gate-check "a non-procedure root keeps jolt-invoke" (gate-sub? e "jolt-invoke0") #t)
+  (gate-check "a non-procedure root keeps jolt-invoke" (invoke-sub? e "0") #t)
   (gate-check "a non-procedure root binds no root" (gate-sub? e "jolt-seed-root") #f))
 (ev "(defn helper [x] (+ x 1))")
 (let ((e (emit-dl "(def useapp (fn [] (helper 1)))")))
   (gate-check "an app var is not a seed var" (gate-sub? e "jolt-seed-root") #f))
-(gate-check "seed-callable?: clojure.core/true? at 1 arg names its binding" (seed-callable? jolt-nil "clojure.core" "true?" 1) "jv$clojure.core$true?")
+;; deref is NOT a lowered native. A library that rebinds clojure.core/deref for
+;; its own reference type (glimmer.ratom, so @ tracks a reactive cell) has to be
+;; seen by every @ compiled in the app, in a build as much as under `jolt run`;
+;; as a native op the site called jolt-deref itself and the rebind reached
+;; nothing. Under direct-link the site hoists the var's root at app load, like
+;; any other seed native: the boot asserts deref six times, once per
+;; set!-extended layer of jolt-deref, and that used to read as a redefinition
+;; (var-redefined?) and keep every app call var-routed — the overhead #1008
+;; chased by lowering it. A boot re-assertion is not an app redefinition: the
+;; mark is cleared when the runtime image finishes booting (rt.ss
+;; var-redefined-clear!, at hc-runtime-image-booted!), so a var the boot
+;; defined twice is one definition to everything compiled after it. The
+;; hoist runs after every dependency's top level, so the rebind is seen.
+(let ((e (emit-dl "(def usederef (fn [a] @a))")))
+  (gate-check "@ under direct-link does not call jolt-deref" (gate-sub? e "jolt-deref") #f)
+  (gate-check "@ under direct-link hoists deref's root at load" (gate-sub? e "(jolt-seed-root (jolt-var \"clojure.core\" \"deref\"))") #t)
+  (gate-check "@ under direct-link is not var-routed" (invoke-sub? e "1") #f)
+  ;; The rebind comes FIRST, as a library's does (its top level runs before any
+  ;; namespace that requires it loads), and the site loaded after it hoists the
+  ;; rebound root. A rebind after the site has loaded is invisible to it, as to
+  ;; every direct-linked seed call; `jolt run` never direct-links.
+  (let ((cell (jolt-var "clojure.core" "deref")) (orig (var-deref "clojure.core" "deref")))
+    (jolt-alter-var-root cell (lambda (old) (lambda (x) 'rebound)))
+    (run-emit e)
+    (gate-check "@ loaded after a rebind of deref sees the rebind" (call "usederef" 1) 'rebound)
+    (jolt-alter-var-root cell (lambda (old) orig))
+    (run-emit (emit-dl "(def usederef3 (fn [a] @a))"))
+    (gate-check "...and a site loaded after the restore sees the original" (call "usederef3" (jolt-atom-new 7)) 7)))
+(let ((e (emit-nodl "(def usederef2 (fn [a] @a))")))
+  (gate-check "@ off direct-link does not call jolt-deref" (gate-sub? e "jolt-deref") #f)
+  (gate-check "@ off direct-link is var-routed" (invoke-sub? e "1") #t))
+;; The same for the other boot-layered natives (49 of them: map? and coll?
+;; three times, __close four, var-get/with-meta/type/slurp/spit twice, …): each
+;; is one definition once the image has booted, and direct-calls.
+(gate-check "the boot's re-assertions are not redefinitions once the image has booted"
+            (var-redefined? "clojure.core" "deref") #f)
+(gate-check "seed-callable?: a boot-layered native answers #t" (seed-callable? jolt-nil "clojure.core" "map?" 1) #t)
+(let ((e (emit-dl "(def usemap? (fn [x] (map? x)))")))
+  (gate-check "a boot-layered native hoists its root under direct-link" (gate-sub? e "(jolt-seed-root (jolt-var \"clojure.core\" \"map?\"))") #t)
+  (run-emit e)
+  (gate-check "the hoisted layered native answers" (call "usemap?" (jolt-hash-map)) #t))
+;; ...and an APP var defined twice is still a redefinition after it.
+(ev "(defn twice [] 1)")
+(ev "(defn twice [] 2)")
+(gate-check "an app var defined twice is redefined" (var-redefined? "user" "twice") #t)
+(gate-check "seed-callable?: clojure.core/true? at 1 arg names its binding" (seed-callable? jolt-nil "clojure.core" "true?" 1) "jv$clojure.core/true?")
 (gate-check "seed-callable?: a runtime-defined seed var answers #t" (seed-callable? jolt-nil "clojure.core" "array-map" 2) #t)
 (gate-check "seed-callable?: wrong arity refused" (jolt-nil? (seed-callable? jolt-nil "clojure.core" "true?" 3)) #t)
 (gate-check "seed-callable?: a dynamic var refused" (jolt-nil? (seed-callable? jolt-nil "clojure.core" "*print-length*" 0)) #t)
@@ -95,12 +147,16 @@
   (gate-check "unhinted .length keeps the generic slow arm" (gate-sub? e "record-method-dispatch") #t)
   (run-emit e)
   (gate-check "a string receiver answers" (call "uselen" "abcd") 4)
-  (gate-check "a StringBuilder receiver takes its guarded direct arm"
+  (gate-check "a StringBuilder receiver still reaches the generic arm"
               (ev "(user/uselen (doto (StringBuilder.) (.append \"ab\")))") 2))
 (let ((e (emit-dl "(def usecharat (fn [s i] (.charAt s i)))")))
-  (gate-check "unhinted .charAt takes the direct form" (gate-sub? e "(string-ref _ht$") #t)
+  ;; the direct form is String.charAt's checked read, not a bare string-ref
+  (gate-check "unhinted .charAt takes the direct form" (gate-sub? e "(jolt-char-at _ht$") #t)
   (run-emit e)
-  (gate-check "unhinted .charAt on a string answers" (call "usecharat" "abc" 1) #\b))
+  (gate-check "unhinted .charAt on a string answers" (call "usecharat" "abc" 1) #\b)
+  (gate-check "unhinted .charAt out of range is the JVM's message"
+              (ev "(try (user/usecharat \"abc\" 3) (catch StringIndexOutOfBoundsException e (ex-message e)))")
+              "Index 3 out of bounds for length 3"))
 (let ((e (emit-dl "(def usename (fn [k] (.getName k)))")))
   (gate-check "unhinted .getName tests for a keyword" (gate-sub? e "(keyword-t? _ht$") #t)
   (gate-check "unhinted .getName takes the keyword direct form" (gate-sub? e "(keyword-t-name _ht$") #t)
@@ -117,89 +173,10 @@
   (gate-check "guarded site evaluates receiver then args once" (call "order") 2)
   (gate-check "...in source order" (jolt=2 (ev "@user/calls") (jolt-vector "hello" "l")) #t))
 
-;; Truthful interface hints stay guarded: String/StringBuilder take the direct
-;; arm, while another implementation keeps record dispatch. The interface tag
-;; is deliberately not a concrete-type proof in the analyzer.
-(let ((e (emit-dl "(def ifacechars (fn [^CharSequence s] [(.length s) (.charAt s 1) (.subSequence s 1 3)]))")))
-  (gate-check "^CharSequence tests for a String" (gate-sub? e "(string? _ht$") #t)
-  (gate-check "^CharSequence also tests for a StringBuilder" (gate-sub? e "(sb-jhost? _ht$") #t)
-  (gate-check "^CharSequence retains arbitrary-implementation fallback" (gate-sub? e "record-method-dispatch") #t)
-  (run-emit e)
-  (gate-check "String takes the guarded direct arm"
-              (jolt=2 (ev "(user/ifacechars \"abcd\")")
-                       (jolt-vector 4 #\b "bc")) #t)
-  (gate-check "StringBuilder takes its guarded direct arm"
-              (jolt=2 (ev "(user/ifacechars (StringBuilder. \"abcd\"))")
-                       (jolt-vector 4 #\b "bc")) #t)
-  (ev "(deftype Window [s] CharSequence (length [_] 3) (charAt [_ i] (.charAt s (+ i 1))) (subSequence [_ a b] (.substring s (+ a 1) (+ b 1))) (toString [_] (.substring s 1 4)))")
-  (gate-check "a non-String CharSequence reaches record dispatch"
-              (jolt=2 (ev "(user/ifacechars (Window. \"abcde\"))")
-                       (jolt-vector 3 #\c "cd")) #t))
-
-(let ((e (emit-dl "(def ifaceempty (fn [^CharSequence s] (.isEmpty s)))")))
-  (gate-check "^CharSequence isEmpty tests for a StringBuilder" (gate-sub? e "(sb-jhost? _ht$") #t)
-  (gate-check "^CharSequence isEmpty retains arbitrary-implementation fallback" (gate-sub? e "record-method-dispatch") #t)
-  (run-emit e)
-  (gate-check "empty StringBuilder takes the guarded isEmpty arm"
-              (call "ifaceempty" (ev "(StringBuilder.)")) #t)
-  (gate-check "nonempty StringBuilder takes the guarded isEmpty arm"
-              (call "ifaceempty" (ev "(StringBuilder. \"x\")")) #f))
-
-(let ((e (emit-dl "(def ifaceappend (fn [^Appendable out ^CharSequence s] (.append out s) (.append out s 1 3) out))")))
-  (gate-check "^Appendable tests for a StringBuilder" (gate-sub? e "(sb-jhost? _ht$") #t)
-  (gate-check "^Appendable also tests for an OutputStreamWriter" (gate-sub? e "(char-writer? _ht$") #t)
-  (gate-check "^Appendable also tests exactly StringWriter" (gate-sub? e "(string-writer? _ht$") #t)
-  (gate-check "one-arg append uses the direct builder primitive" (gate-sub? e "(sb-append! _ht$") #t)
-  (gate-check "range append shares append-range-text" (gate-sub? e "(append-range-text _ha$") #t)
-  (gate-check "writer range append writes directly without a substring" (gate-sub? e "(cw-append-range! _ht$") #t)
-  (gate-check "^Appendable retains arbitrary-implementation fallback" (gate-sub? e "record-method-dispatch") #t)
-  (run-emit e)
-  (gate-check "StringBuilder append is fluent and range-correct"
-              (ev "(.toString (user/ifaceappend (StringBuilder.) \"abcd\"))") "abcdbc")
-  (gate-check "StringWriter uses its own guarded append arm"
-              (ev "(.toString (user/ifaceappend (java.io.StringWriter.) \"abcd\"))") "abcdbc")
-  (gate-check "OutputStreamWriter takes the guarded direct arm"
-              (ev "(let [b (java.io.ByteArrayOutputStream.) w (java.io.OutputStreamWriter. b)] (user/ifaceappend w \"abcd\") (.flush w) (.toString b))")
-              "abcdbc")
-  (gate-check "range errors still throw through the guarded direct arm"
-              (raises? (lambda () (ev "(user/ifaceappend (StringBuilder.) \"a\")"))) #t))
-
-
-;; Receiver and every argument are evaluated once, in source order.
-(run-emit (emit-dl "(def sw-order-one (fn [w calls] (.append (do (swap! calls conj :receiver) w) (do (swap! calls conj :value) \"x\"))))"))
-(run-emit (emit-dl "(def sw-order-range (fn [w calls] (.append (do (swap! calls conj :receiver) w) (do (swap! calls conj :value) \"abcd\") (do (swap! calls conj :start) 1) (do (swap! calls conj :end) 3))))"))
-(gate-check "StringWriter one-arg evaluation order and return identity"
-  (ev "(let [w (StringWriter.) calls (atom []) result (user/sw-order-one w calls)] (= [true [:receiver :value] \"x\"] [(identical? w result) @calls (.toString w)]))")
-  #t)
-(gate-check "StringWriter range evaluation order and return identity"
-  (ev "(let [w (StringWriter.) calls (atom []) result (user/sw-order-range w calls)] (= [true [:receiver :value :start :end] \"bc\"] [(identical? w result) @calls (.toString w)]))")
-  #t)
-(gate-check "StringWriter semantic comparator rejects wrong argument order"
-  (ev "(let [w (StringWriter.) calls (atom []) result (user/sw-order-range w calls)] (= [true [:receiver :value :end :start] \"bc\"] [(identical? w result) @calls (.toString w)]))")
-  #f)
-(let ((e (emit-dl "(def sw-not-builder (fn [^Appendable out] (.length out) (.subSequence out 0 1)))")))
-  (gate-check "nonappend emits no StringWriter builder-method guard" (gate-sub? e "string-writer?") #f)
-  (gate-check "nonappend keeps method fallback" (gate-sub? e "record-method-dispatch") #t))
-(gate-check "arbitrary Appendable remains a real fallback"
-  (ev "(let [calls (atom []) out (reify java.lang.Appendable (append [this value] (swap! calls conj value) this))] (.append ^Appendable out \"fallback\") (= [\"fallback\"] @calls))")
-  #t)
-(gate-check "StringWriter nil, char, empty range and scalar Unicode"
-  (ev "(let [^Appendable w (StringWriter.)] (.append w nil) (.append w \\newline) (.append w \"abcd\" 2 2) (.append w \"漢😀\") (.toString w))")
-  "null\n漢😀")
-;; Exact family parity against the EXISTING generic method, not merely raised?.
-(define (sw-error-family thunk)
-  (guard (e (#t (jolt-class-name (jolt-unwrap-throw e))))
-    (thunk) "NO-ERROR"))
-(let* ((w (ev "(StringWriter.)"))
-       (generic (sw-error-family (lambda () (record-method-dispatch w "append" (jolt-vector "a" 1 3)))))
-       (direct (sw-error-family (lambda () (ev "(user/ifaceappend (StringWriter.) \"a\")")))))
-  (gate-check "generic invalid range actually errors" (string=? generic "NO-ERROR") #f)
-  (gate-check "StringWriter invalid range retains EXACT generic error family" direct generic))
-
 ;; ---- the unchecked family --------------------------------------------------
 (let ((e (emit-dl "(def uadd (fn [a b] (unchecked-add a b)))")))
   (gate-check "unchecked-add lowers to jolt-uncadd2" (gate-sub? e "(jolt-uncadd2 a b)") #t)
-  (gate-check "unchecked-add is not a var call" (gate-sub? e "var-cell-deref") #f)
+  (gate-check "unchecked-add is not a var call" (or (gate-sub? e "var-cell-deref") (gate-sub? e "jolt-var-fn")) #f)
   (run-emit e)
   (gate-check "unchecked-add wraps at 64 bits" (call "uadd" 9223372036854775807 1) -9223372036854775808))
 (let ((e (emit-dl "(def uinc (fn [a] (unchecked-inc a)))")))
@@ -207,7 +184,7 @@
 (let ((e (emit-dl "(def scan (fn [^String s] (let [n (long (.length s))] (loop [i (unchecked-long 0) acc 0] (if (>= i n) acc (recur (unchecked-inc i) (unchecked-add acc (unchecked-long (unchecked-int (.charAt s (unchecked-int i)))))))))))")))
   (gate-check "unchecked-long init types the loop counter :long" (gate-sub? e "jolt-l>=") #t)
   (gate-check "the counter's unchecked-inc stays on the wrapping helper" (gate-sub? e "jolt-uncinc") #t)
-  (gate-check "no cast in the loop is a var call" (gate-sub? e "var-cell-deref") #f)
+  (gate-check "no cast in the loop is a var call" (or (gate-sub? e "var-cell-deref") (gate-sub? e "jolt-var-fn")) #f)
   (gate-check "the long casts pass a fixnum through inline" (gate-sub? e "(fixnum? _lc$") #t)
   (run-emit e)
   (gate-check "the scan sums code points" (call "scan" "abc") 294))
@@ -241,4 +218,18 @@
                 (stub 1) #f)
               #t))
 
+;; A StringBuilder local takes the unsynchronized direct forms; a StringBuffer
+;; local takes the locking ones, because the JDK's StringBuffer methods are
+;; synchronized. Routing a StringBuffer through sb-append! would race.
+(let ((e (emit-dl "(def usesbld (fn [] (let [sb (StringBuilder.)] (.append sb \"x\") (.charAt sb 0) (.toString sb))))")))
+  (gate-check "a StringBuilder local appends unsynchronized" (gate-sub? e "(sb-append! ") #t)
+  (gate-check "...and never through the locking form" (gate-sub? e "sb-append*!") #f))
+(let ((e (emit-dl "(def usesbuf (fn [] (let [sb (StringBuffer.)] (.append sb \"x\") (.charAt sb 0) (.length sb) (.toString sb))))")))
+  (gate-check "a StringBuffer local appends under its lock" (gate-sub? e "(sb-append*! ") #t)
+  (gate-check "...reads under it too" (and (gate-sub? e "(sb-char-at* ") (gate-sub? e "(sb-length* ") (gate-sub? e "(sb-str* ")) #t)
+  (gate-check "...and never through the unsynchronized forms"
+              (or (gate-sub? e "(sb-append! ") (gate-sub? e "(sb-str ") (gate-sub? e "(sb-char-at ")) #f)
+  (run-emit e)
+  (gate-check "the locked direct forms answer" (call "usesbuf") "x"))
 (gate-summary "directcall")
+

@@ -602,26 +602,23 @@
     (run-threads 8 (lambda (i) (seq-more ts12-cell)) 30.0 "12. racing seq-more"))
 (ok "12. the tail thunk ran exactly once" (= 1 ts12-runs))
 (ok "12. and every reader sees the published tail" (= 1 (seq-first (seq-more ts12-cell))))
-(ok "12. the claim is released after the run" (not (cseq-lock ts12-cell)))
-;; stale values in the lock field
-(define ts12-runs2 0)
-(define ts12-stale
-  (make-cseq 0 (lambda () (set! ts12-runs2 (+ ts12-runs2 1)) (cseq-realized 2 jolt-nil)) #f sk-cons #f 0 #f (make-mutex)))
-(ok "12. a cell restored with a mutex in its lock field still forces"
-    (run-threads 4 (lambda (i) (seq-more ts12-stale)) 30.0 "12. stale mutex"))
-(ok "12. ...once" (and (= 1 ts12-runs2) (= 2 (seq-first (seq-more ts12-stale)))))
+(ok "12. the claim is released after the run" (not (tail-claim? (cseq-tail ts12-cell))))
+;; a claim left in the tail word by another process (a state image): its token is
+;; not this process's, so it is put back and the tail runs, once
 (define ts12-runs3 0)
 (define ts12-foreign
-  (make-cseq 0 (lambda () (set! ts12-runs3 (+ ts12-runs3 1)) (cseq-realized 3 jolt-nil)) #f sk-cons #f 0 #f (list 'forcing)))
-(ok "12. a cell restored with another process's claim token still forces"
-    (run-threads 4 (lambda (i) (seq-more ts12-foreign)) 30.0 "12. foreign token"))
+  (make-cseq 0 (make-tail-claim (lambda () (set! ts12-runs3 (+ ts12-runs3 1)) (cseq-realized 3 jolt-nil))
+                                'another-owner (list 'forcing))
+             sk-cons jolt-nil))
+(ok "12. a cell restored with another process's claim in its tail still forces"
+    (run-threads 4 (lambda (i) (seq-more ts12-foreign)) 30.0 "12. foreign claim"))
 (ok "12. ...once" (and (= 1 ts12-runs3) (= 3 (seq-first (seq-more ts12-foreign)))))
 ;; a raising thunk releases the claim
 (define ts12-raises 0)
 (define ts12-bad (cseq-lazy 0 (lambda () (set! ts12-raises (+ ts12-raises 1)) (error 'ts12 "boom"))))
 (define (ts12-try) (guard (e (#t 'raised)) (seq-more ts12-bad)))
 (ok "12. a raising tail thunk raises to its forcer" (eq? 'raised (ts12-try)))
-(ok "12. and leaves no claim behind" (not (cseq-lock ts12-bad)))
+(ok "12. and leaves no claim behind" (not (tail-claim? (cseq-tail ts12-bad))))
 (ok "12. so the next forcer runs it again" (and (eq? 'raised (ts12-try)) (= 2 ts12-raises)))
 ;; the same for a lazy node
 (define ts12-lruns 0)
@@ -699,6 +696,118 @@
     (jolt-future-deref
       (jolt-future-call (lambda () (or (rdr-edn-mode) (rdr-scan-mode)))))))
 (ok "15. a thread jolt forks reads in the default modes" (not ts15-inherited))
+;; ...and the reset is the fork itself (lazy-bridge.ss's fork-thread shadow), not
+;; something each spawn site remembers to do: a bare fork-thread from inside a
+;; read starts clean too, which is what covers core.async's go/thread/put!/take!,
+;; the subprocess pump and every spawn site added later.
+(define ts15-bare
+  (parameterize ((rdr-edn-mode #t) (rdr-scan-mode #t) (*txn* 'ts15-txn))
+    (let ((mu (make-mutex)) (cv (make-condition)) (got 'unset))
+      (fork-thread (lambda ()
+                     (let ((v (list (rdr-edn-mode) (rdr-scan-mode) (*txn*))))
+                       (with-mutex mu (set! got v) (condition-broadcast cv)))))
+      (with-mutex mu (let wait () (when (eq? got 'unset) (condition-wait cv mu) (wait))))
+      got)))
+(ok "15. a bare fork-thread starts from the default reader modes and no txn"
+    (equal? ts15-bare '(#f #f #f)))
+
+;; --- 16. collection metadata under concurrent with-meta / carry ---------------
+;; A collection's meta lives in a slot of its own record (natives-meta.ss):
+;; with-meta allocates a copy and a conj that carries meta forward copies the
+;; slot, so no thread shares anything with another here. The property that has
+;; to hold whatever the mechanism: every thread attaches meta to its own fresh
+;; vectors and reads it back through a carry while every other thread does the
+;; same, and no carry is ever LOST — a nil where the thread's own map was
+;; expected. (This was the side-table's seqlock proof when collections read
+;; that table; the side table still serves records, reifies and fns.)
+(printf "\n== 16. collection metadata: carries under concurrent with-meta ==\n")
+(define ts16-lost 0)
+(define ts16-lost-mu (make-mutex))
+(define ts16-done
+  (run-threads 8
+    (lambda (tid)
+      (let ((m (jolt-hash-map (keyword #f "t") tid)) (lost 0))
+        (let loop ((i 0))
+          (when (fx<? i 40000)
+            (let* ((v (jolt-with-meta (jolt-vector i tid) m))
+                   (c (jolt-conj v i))            ; carries v's meta onto a fresh vector
+                   (got (jolt-meta c)))
+              (unless (eq? got m) (set! lost (fx+ lost 1))))
+            (loop (fx+ i 1))))
+        (with-mutex ts16-lost-mu (set! ts16-lost (+ ts16-lost lost)))))
+    120 "16. 8 threads x 40k with-meta/conj/meta"))
+(ok "16. no carry lost its meta to a racing writer" (and ts16-done (= ts16-lost 0)))
+(ok "16. a value with no meta still reads nil after the churn"
+    (jolt-nil? (jolt-meta (jolt-vector 1 2 3))))
+
+;; --- 17. the class tables (host-static.ss) -----------------------------------
+;; class-statics-tbl and class-ctors-tbl are read lock-free by every class
+;; reference that misses a site cache, and written at run time from any thread:
+;; a library registering classes, a lazy shim loading, every deftype. They used
+;; to be written with no lock at all. Two threads inserting into one Chez
+;; hashtable lose entries, so the property is that no registration is lost when
+;; four threads register at once while four more resolve, and no lookup answers
+;; another class's entry. Unlocked, the survival check fails on 3 of 3 runs.
+(printf "\n== 17. the class tables under concurrent registration ==\n")
+(class-statics-merge! "t17.pkg.Stat" (list (cons "a" 1)))
+(class-statics-merge! "Stat" (list (cons "b" 2)))
+(ok "17. the qualified and the short name share one member table"
+    (let ((h (hashtable-ref class-statics-tbl "t17.pkg.Stat" #f)))
+      (and (eq? h (hashtable-ref class-statics-tbl "Stat" #f))
+           (eqv? 1 (hashtable-ref h "a" #f)) (eqv? 2 (hashtable-ref h "b" #f)))))
+(define ts17-n 600)
+(define ts17-bad 0)
+(define ts17-bad-mu (make-mutex))
+;; a distinct short name per class too: the statics table merges a class into
+;; the table its short name already reaches
+(define (ts17-name t i) (string-append "t17.W" (number->string t) "C" (number->string i)))
+(ok "17. registering and resolving threads all finished"
+    (run-threads 8
+      (lambda (t)
+        (if (fx<? t 4)
+            (let loop ((i 0))
+              (when (fx<? i ts17-n)
+                (let ((nm (ts17-name t i)))
+                  (class-ctor-set! nm (lambda () i))
+                  (class-statics-merge! nm (list (cons "v" i))))
+                (loop (fx+ i 1))))
+            (let loop ((r 0))
+              (when (fx<? r 20)
+                (let inner ((i 0))
+                  (when (fx<? i ts17-n)
+                    (let* ((nm (ts17-name (fx- t 4) i))
+                           (c (lookup-class class-ctors-tbl nm))
+                           (h (lookup-class class-statics-tbl nm)))
+                      (when (or (and c (not (eqv? i (c))))
+                                (and h (not (eqv? i (hashtable-ref h "v" i)))))
+                        (with-mutex ts17-bad-mu (set! ts17-bad (+ ts17-bad 1)))))
+                    (inner (fx+ i 1))))
+                (loop (fx+ r 1))))))
+      120 "17. 4 registering x 4 resolving threads"))
+(ok "17. no lookup answered another class's entry" (= ts17-bad 0))
+(ok "17. every ctor and every statics registration survived"
+    (let loop ((t 0) (i 0))
+      (cond ((fx=? t 4) #t)
+            ((fx=? i ts17-n) (loop (fx+ t 1) 0))
+            ((let ((nm (ts17-name t i)))
+               (and (hashtable-ref class-ctors-tbl nm #f)
+                    (let ((h (hashtable-ref class-statics-tbl nm #f)))
+                      (and h (eqv? i (hashtable-ref h "v" #f))))))
+             (loop t (fx+ i 1)))
+            (else #f))))
+;; The provider mark answers only for the context that set it. A Chez thread
+;; parameter is copied into a forked thread, so a pool worker a future started
+;; inside an install namespace kept that provider's mark for life.
+(define ts17-child-mark
+  (parameterize ((lib-loading-mark (cons 'ts17-provider (lib-ctx))))
+    (let ((mu (make-mutex)) (cv (make-condition)) (got 'unset))
+      (fork-thread (lambda ()
+                     (let ((v (lib-loading-provider)))
+                       (with-mutex mu (set! got v) (condition-broadcast cv)))))
+      (with-mutex mu (let wait () (when (eq? got 'unset) (condition-wait cv mu) (wait))))
+      (list (lib-loading-provider) got))))
+(ok "17. a forked thread does not inherit the provider mark"
+    (equal? ts17-child-mark '(ts17-provider #f)))
 
 (printf "\nthread-safety-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)

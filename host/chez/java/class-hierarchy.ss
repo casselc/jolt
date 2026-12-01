@@ -75,7 +75,41 @@
                         (cond ((null? ss) acc)
                               ((member (car ss) acc) (add (cdr ss) acc))
                               (else (add (cdr ss) (append acc (list (car ss)))))))))
+    ;; the name tables are derived from the rows too (jch-set-supers! resets
+    ;; them the same way); left alone, jch-known? missed a class registered here
+    (set! jch-known-cache #f)
+    (set! jch-simple->fqn-cache #f)
+    (set! jch-jvm-name-cache #f)
     (jch-invalidate!/locked)))
+
+;; Register a class no other class can name as a super yet — a reify form's or a
+;; proxy's generated class, made the moment it is first asked for. Adding such a
+;; leaf changes no other class's ancestry, so nothing derived from the graph goes
+;; stale: the epoch is not bumped (which would flush every dispatch cache, once
+;; per reify form evaluated), only the new name's own memo entries are dropped,
+;; and the name tables take it in place. A name the graph already has goes the
+;; ordinary way.
+(define (jch-register-leaf! name supers)
+  (let ((new? (jolt-with-mutex jch-cache-mutex
+                (and (not (hashtable-contains? jvm-class-parents name))
+                     (begin
+                       (hashtable-set! jvm-class-parents name supers)
+                       (hashtable-delete! jch-closure-cache name)
+                       (hashtable-delete! jch-tags-cache name)
+                       ;; the known-name table is published whole and read with no
+                       ;; lock: add to a copy and publish that
+                       (let ((k jch-known-cache))
+                         (when k
+                           (let ((c (hashtable-copy k #t)))
+                             (for-each (lambda (n) (hashtable-set! c n #t) (hashtable-set! c (jch-last-segment n) #t))
+                                       (cons name supers))
+                             (set! jch-known-cache c))))
+                       (set! jch-simple->fqn-cache #f)
+                       (set! jch-jvm-name-cache #f)
+                       #t)))))
+    (if new?
+        (jch-class-registered-hook name)
+        (jch-register-supers! name supers))))
 
 ;; A munged fn class name "ns$name" (jolt-class for a def'd fn) isn't in the
 ;; table; like the JVM (a fn extends clojure.lang.AFunction) its super is
@@ -168,12 +202,15 @@
 ;; ancestors? Object is every class's root. Matched by full name or last segment so
 ;; "IOException" and "java.io.IOException" both hit.
 (define (jch-isa? child wanted)
-  (let ((wseg (jch-last-segment wanted)))
+  ;; by simple name only when one side is a simple name: two dotted names are
+  ;; two classes unless they are the same name (a.R is not b.R)
+  (let ((wseg (jch-last-segment wanted)) (wdot? (memv #\. (string->list wanted))))
     (or (string=? wanted "java.lang.Object") (string=? wanted "Object")
         (let loop ((names (cons child (jch-closure child))))
           (cond ((null? names) #f)
                 ((or (string=? wanted (car names))
-                     (string=? wseg (jch-last-segment (car names)))) #t)
+                     (and (not (and wdot? (memv #\. (string->list (car names)))))
+                          (string=? wseg (jch-last-segment (car names))))) #t)
                 (else (loop (cdr names))))))))
 
 ;; Does the graph model WANTED at all (as a class or as any class's ancestor)? Used
@@ -315,19 +352,30 @@
 (define (jch-mark-interface! name)
   (unless (or (string=? name "java.lang.Object") (string=? name "Object"))
     (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-interface-set name #t))))
-(define (jch-interface? name) (hashtable-ref jch-interface-set name #f))
+;; an interface the graph marked, or one of java.base's (jdk-interfaces.ss)
+(define (jch-interface? name)
+  (or (hashtable-ref jch-interface-set name #f) (hashtable-ref jdk-public-interfaces name #f)))
+;; a java.* / javax.* / com.sun.* / jdk.* name that is not an interface: a JDK
+;; class, whether or not the graph models it (a proxy over java.util.TimerTask
+;; extends it). The interface table covers the com.sun.* and jdk.* packages
+;; the JDK exports, which are the ones a program can name.
+(define (jch-jdk-class? name)
+  (define (prefix? p) (let ((k (string-length p))) (and (fx>? (string-length name) k) (string=? (substring name 0 k) p))))
+  (and (string? name)
+       (or (prefix? "java.") (prefix? "javax.") (prefix? "com.sun.") (prefix? "jdk."))
+       (not (jch-interface? name))))
 (for-each jch-mark-interface!
           '("clojure.lang.Seqable" "clojure.lang.Sequential" "clojure.lang.Sorted"
             "clojure.lang.Reversible" "clojure.lang.Indexed" "clojure.lang.Counted"
             "clojure.lang.Named" "clojure.lang.Fn" "clojure.lang.IFn"
             "clojure.lang.IPersistentCollection" "clojure.lang.ISeq"
-            "clojure.lang.IChunkedSeq" "clojure.lang.IChunk"
+            "clojure.lang.IChunkedSeq" "clojure.lang.IChunk" "clojure.lang.IndexedSeq"
             "clojure.lang.IPending" "clojure.lang.IRef" "clojure.lang.IAtom"
             "clojure.lang.IAtom2" "clojure.lang.IBlockingDeref" "clojure.lang.IMapEntry"
             "clojure.lang.Associative" "clojure.lang.ILookup"
             "clojure.lang.IPersistentStack" "clojure.lang.IPersistentVector"
             "clojure.lang.IPersistentMap" "clojure.lang.IPersistentSet"
-            "clojure.lang.IPersistentList" "clojure.lang.IObj" "clojure.lang.IMeta"
+            "clojure.lang.IPersistentList" "clojure.lang.IObj" "clojure.lang.IMeta" "clojure.lang.IProxy"
             "clojure.lang.IDeref" "clojure.lang.IRecord" "clojure.lang.IType"
             "clojure.lang.IHashEq" "clojure.lang.IEditableCollection"
             "clojure.lang.IReference"
@@ -345,8 +393,11 @@
             ;; graph models, not by eye.
             "java.util.Queue" "java.util.Deque" "java.util.Map$Entry"
             "java.nio.file.Path" "java.nio.file.PathMatcher" "java.nio.file.Watchable"
+            "java.nio.file.DirectoryStream"
             ;; the typed.clojure rows (probed the same way)
             "java.util.RandomAccess" "java.util.Comparator" "java.util.SequencedCollection"
+            ;; the one interface java.util.regex.Matcher implements (#998)
+            "java.util.regex.MatchResult"
             "clojure.lang.ITransientCollection" "clojure.lang.ITransientAssociative"
             "clojure.lang.ITransientAssociative2" "clojure.lang.ITransientMap"
             "clojure.lang.ITransientVector" "clojure.lang.ITransientSet"))
@@ -355,10 +406,10 @@
 ;; Class.getModifiers is a JVM bitmask; jolt derives it from the graph rather than
 ;; from bytecode it does not have. Visibility is PUBLIC unless the class is in the
 ;; visibility table below (package-private contributes nothing, private its own
-;; bit); a nested class — a $ in a modeled name — is STATIC, since every nested
-;; class the graph models is a static nested class on the JVM and jolt models no
-;; inner (instance-bound) one; INTERFACE implies ABSTRACT the way javac emits it;
-;; and FINAL / ABSTRACT / ENUM come from the marks below.
+;; bit); a nested class — a $ in a modeled name — is STATIC unless it is marked
+;; INNER below (an instance-bound or anonymous class, which the JVM reports
+;; without the bit: TreeMap$Values, AbstractMap$2); INTERFACE implies ABSTRACT the
+;; way javac emits it; and FINAL / ABSTRACT / ENUM come from the marks below.
 ;;
 ;; The lists were derived by probing the reference JVM for every java.* class and
 ;; every nested class this graph models (Class/getModifiers on each), so they say
@@ -375,6 +426,7 @@
 (define jch-final-set (make-hashtable string-hash string=?))
 (define jch-abstract-set (make-hashtable string-hash string=?))
 (define jch-enum-set (make-hashtable string-hash string=?))
+(define jch-inner-set (make-hashtable string-hash string=?))
 ;; name -> the visibility bits that REPLACE public for that class
 (define jch-visibility-tbl (make-hashtable string-hash string=?))
 (define (jch-mark-final! name)
@@ -383,6 +435,8 @@
   (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-abstract-set name #t)))
 (define (jch-mark-enum! name)
   (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-enum-set name #t)))
+(define (jch-mark-inner! name)
+  (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-inner-set name #t)))
 (define (jch-mark-package-private! name)
   (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-visibility-tbl name 0)))
 (define (jch-mark-private! name)
@@ -396,7 +450,8 @@
 (define (jch-modifiers name)
   (let ((n (if (jch-known? name) (jch-fqn-of-simple name) name)))
     (+ (hashtable-ref jch-visibility-tbl n jch-mod-public)
-       (if (and (str-has-dollar? n) (jch-known-exact? n)) jch-mod-static 0)
+       (if (and (str-has-dollar? n) (jch-known-exact? n) (not (hashtable-ref jch-inner-set n #f)))
+           jch-mod-static 0)
        (if (jch-final? n) jch-mod-final 0)
        (if (jch-interface? n) jch-mod-interface 0)
        (if (jch-abstract? n) jch-mod-abstract 0)
@@ -406,15 +461,18 @@
             "java.lang.Boolean" "java.lang.Byte" "java.lang.Character"
             "java.lang.Class" "java.lang.Double" "java.lang.Float"
             "java.lang.Integer" "java.lang.Long" "java.lang.Math"
-            "java.lang.Short" "java.lang.String" "java.lang.StringBuilder"
-            "java.lang.System" "java.net.URI" "java.time.DayOfWeek"
+            "java.lang.Short" "java.lang.String" "java.lang.StringBuffer"
+            "java.lang.StringBuilder"
+            "java.lang.System" "java.net.URI" "java.net.URLDecoder"
+            "java.net.URLEncoder" "java.time.DayOfWeek"
             "java.time.Duration" "java.time.format.DateTimeFormatter" "java.time.Instant"
             "java.time.LocalDate" "java.time.LocalDateTime" "java.time.LocalTime"
             "java.time.Month" "java.time.OffsetDateTime" "java.time.OffsetTime"
             "java.time.Period" "java.time.temporal.ChronoField" "java.time.temporal.ChronoUnit"
             "java.time.Year" "java.time.YearMonth" "java.time.zone.ZoneRules"
             "java.time.ZonedDateTime" "java.time.ZoneOffset" "java.util.Base64"
-            "java.util.Locale" "java.util.regex.Pattern" "java.util.UUID"
+            "java.util.Locale" "java.util.regex.Matcher" "java.util.regex.Pattern"
+            "java.util.UUID"
             ;; clojure.lang's final classes, from their declarations
             "clojure.lang.ChunkBuffer" "clojure.lang.Volatile" "clojure.lang.Reduced"
             ;; the nested classes, probed: the four transient classes, the two
@@ -435,11 +493,7 @@
             "java.nio.ByteBuffer" "java.nio.charset.Charset" "java.nio.file.FileSystem"
             "java.time.Clock" "java.time.ZoneId" "java.util.TimeZone"
             ))
-(for-each jch-mark-enum!
-          '(
-            "java.time.DayOfWeek" "java.time.Month" "java.time.temporal.ChronoField"
-            "java.time.temporal.ChronoUnit" "java.lang.Thread$State"
-            ))
+;; the ENUM bit is set by java/enums.ss as each enum is declared
 ;; the package-private classes the graph models (all nested; probed): the four
 ;; transient classes and three of clojure.lang's seq classes
 (for-each jch-mark-package-private!
@@ -461,12 +515,20 @@
 ;; the interface chunk-first / chunk-rest are the contract of — a chunked seq is a
 ;; Sequential ISeq that can also hand out a whole block at a time
 (jch-register-supers! "clojure.lang.IChunkedSeq" '("clojure.lang.ISeq" "clojure.lang.Sequential"))
+;; an ISeq that knows its position; a deftype or reify declaring it is a seq
+(jch-register-supers! "clojure.lang.IndexedSeq" '("clojure.lang.ISeq" "clojure.lang.Sequential" "clojure.lang.Counted"))
 (jch-register-supers! "clojure.lang.Associative" '("clojure.lang.IPersistentCollection" "clojure.lang.ILookup"))
 (jch-register-supers! "clojure.lang.IPersistentStack" '("clojure.lang.IPersistentCollection"))
 (jch-register-supers! "clojure.lang.IPersistentVector" '("clojure.lang.Associative" "clojure.lang.Sequential"
                                                          "clojure.lang.IPersistentStack" "clojure.lang.Reversible"
                                                          "clojure.lang.Indexed"))
 (jch-register-supers! "clojure.lang.IPersistentMap" '("java.lang.Iterable" "clojure.lang.Associative" "clojure.lang.Counted"))
+(jch-register-supers! "clojure.lang.Indexed" '("clojure.lang.Counted"))
+(jch-register-supers! "clojure.lang.IKVReduce" '())
+(jch-register-supers! "clojure.lang.MapEquivalence" '())
+(jch-register-supers! "clojure.lang.Obj" '("clojure.lang.IObj" "java.io.Serializable"))
+(for-each jch-mark-interface! '("clojure.lang.IKVReduce" "clojure.lang.MapEquivalence"))
+(jch-mark-abstract! "clojure.lang.Obj")
 (jch-register-supers! "clojure.lang.IPersistentSet" '("clojure.lang.IPersistentCollection" "clojure.lang.Counted"))
 (jch-register-supers! "clojure.lang.IPersistentList" '("clojure.lang.Sequential" "clojure.lang.IPersistentStack"))
 (jch-register-supers! "clojure.lang.IObj" '("clojure.lang.IMeta"))
@@ -511,25 +573,42 @@
 ;; instead of restating it, and (bases Long) stays what the JVM reports.
 (jch-register-supers! "java.io.Serializable" '())
 ;; concrete collection classes
-(jch-register-supers! "clojure.lang.APersistentVector" '("clojure.lang.IPersistentVector" "java.lang.Iterable" "java.util.List" "java.util.RandomAccess" "java.lang.Comparable" "java.io.Serializable"))
+;; AFn and IHashEq close each abstract collection row, after the interfaces the
+;; rows have always listed, so a protocol extended to both IPersistentMap and IFn
+;; keeps dispatching a map to IPersistentMap.
+(jch-register-supers! "clojure.lang.APersistentVector" '("clojure.lang.IPersistentVector" "java.lang.Iterable" "java.util.List" "java.util.RandomAccess" "java.lang.Comparable" "java.io.Serializable"
+                                                         "clojure.lang.AFn" "clojure.lang.IHashEq"))
 (jch-register-supers! "clojure.lang.PersistentVector" '("clojure.lang.APersistentVector" "clojure.lang.IObj"
-                                                        "java.util.List" "java.lang.Comparable"))
+                                                        "java.util.List" "java.lang.Comparable"
+                                                        "clojure.lang.IReduce" "clojure.lang.IKVReduce"))
 ;; subvec's view class (issue #629): an APersistentVector, so every vector
 ;; check holds; not a PersistentVector, so concrete-class dispatch doesn't
 (jch-register-supers! "clojure.lang.APersistentVector$SubVector"
                       '("clojure.lang.APersistentVector" "clojure.lang.IObj"
-                        "java.util.List" "java.lang.Comparable"))
-(jch-register-supers! "clojure.lang.APersistentMap" '("clojure.lang.IPersistentMap" "java.util.Map" "java.lang.Iterable" "java.io.Serializable"))
-(jch-register-supers! "clojure.lang.PersistentArrayMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj"))
-(jch-register-supers! "clojure.lang.PersistentHashMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj"))
-(jch-register-supers! "clojure.lang.PersistentTreeMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj" "clojure.lang.Sorted" "clojure.lang.Reversible"))
-(jch-register-supers! "clojure.lang.APersistentSet" '("clojure.lang.IPersistentSet" "java.util.Collection" "java.util.Set" "java.io.Serializable"))
+                        "java.util.List" "java.lang.Comparable" "clojure.lang.IKVReduce"))
+(jch-register-supers! "clojure.lang.APersistentMap" '("clojure.lang.IPersistentMap" "java.util.Map" "java.lang.Iterable" "java.io.Serializable"
+                                                      "clojure.lang.MapEquivalence" "clojure.lang.AFn" "clojure.lang.IHashEq"))
+(jch-register-supers! "clojure.lang.PersistentArrayMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj" "clojure.lang.IKVReduce"))
+(jch-register-supers! "clojure.lang.PersistentHashMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj" "clojure.lang.IKVReduce"))
+(jch-register-supers! "clojure.lang.PersistentTreeMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj" "clojure.lang.Sorted" "clojure.lang.Reversible"
+                                                         "clojure.lang.IKVReduce"))
+(jch-register-supers! "clojure.lang.APersistentSet" '("clojure.lang.IPersistentSet" "java.util.Collection" "java.util.Set" "java.io.Serializable"
+                                                      "clojure.lang.AFn" "clojure.lang.IHashEq"))
 (jch-register-supers! "clojure.lang.PersistentHashSet" '("clojure.lang.APersistentSet" "clojure.lang.IObj"))
 (jch-register-supers! "clojure.lang.PersistentTreeSet" '("clojure.lang.APersistentSet" "clojure.lang.IObj" "clojure.lang.Sorted" "clojure.lang.Reversible"))
-(jch-register-supers! "clojure.lang.ASeq" '("clojure.lang.ISeq" "clojure.lang.Sequential" "java.util.List" "java.io.Serializable"))
-(jch-register-supers! "clojure.lang.PersistentList" '("clojure.lang.ASeq" "clojure.lang.IPersistentList" "java.util.List" "clojure.lang.Counted"))
-(jch-register-supers! "clojure.lang.PersistentList$EmptyList" '("clojure.lang.PersistentList"))
-(jch-register-supers! "clojure.lang.LazySeq" '("clojure.lang.ISeq" "clojure.lang.Sequential" "java.util.List" "clojure.lang.IObj"))
+(jch-register-supers! "clojure.lang.ASeq" '("clojure.lang.ISeq" "clojure.lang.Sequential" "java.util.List" "java.io.Serializable"
+                                             "clojure.lang.Obj" "clojure.lang.IHashEq"))
+(jch-register-supers! "clojure.lang.PersistentList" '("clojure.lang.ASeq" "clojure.lang.IPersistentList" "java.util.List" "clojure.lang.Counted"
+                                                      "clojure.lang.IReduce"))
+;; EmptyList is a static nested class of PersistentList, not a subclass: it
+;; extends Obj and implements the list interfaces itself, so () is not a
+;; PersistentList, an ASeq or an IReduce, and a protocol extended to either does
+;; not reach it.
+(jch-register-supers! "clojure.lang.PersistentList$EmptyList"
+                      '("clojure.lang.Obj" "clojure.lang.IPersistentList" "java.util.List" "clojure.lang.ISeq"
+                        "clojure.lang.Counted" "clojure.lang.IHashEq"))
+(jch-register-supers! "clojure.lang.LazySeq" '("clojure.lang.ISeq" "clojure.lang.Sequential" "java.util.List" "clojure.lang.IObj"
+                                                 "clojure.lang.Obj" "clojure.lang.IHashEq"))
 (jch-register-supers! "clojure.lang.Cons" '("clojure.lang.ASeq"))
 ;; ---- the concrete seq classes -------------------------------------------------
 ;; One record backs every seq on this host, so which of these a value IS comes from
@@ -547,41 +626,54 @@
 ;; A vector's own seq: Counted is real here — jolt-count reads (pvec-count - ci)
 ;; without walking, exactly what Counted promises (collections.ss jolt-count).
 (jch-register-supers! "clojure.lang.PersistentVector$ChunkedSeq"
-                      '("clojure.lang.ASeq" "clojure.lang.Counted"))
+                      '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduce"))
 ;; A standalone chunk plus an arbitrary, possibly lazy rest. NOT Counted — its
 ;; length is unknown without forcing, and ChunkedCons is not Counted on the JVM either.
 (jch-register-supers! "clojure.lang.ChunkedCons" '("clojure.lang.ASeq"))
-;; Array and string seqs are realized cell chains here, not indexed views, so
-;; count walks them: IndexedSeq (which extends Counted) is deliberately NOT
-;; claimed. The JVM's are Counted; jolt answers counted? false rather than
-;; promising an O(1) count it would then have to fake.
-(jch-register-supers! "clojure.lang.ArraySeq" '("clojure.lang.ASeq"))
+;; Array and string seqs and a vector's rseq are counted cells (seq.ss cseqn):
+;; each knows how many elements it heads, so jolt-count answers them without
+;; walking, as Counted promises — the JVM's ArraySeq and StringSeq are Counted
+;; through IndexedSeq, and RSeq directly. IndexedSeq itself is not claimed: it
+;; also promises index(), which nothing here answers.
+(jch-register-supers! "clojure.lang.ArraySeq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduce"))
 (for-each (lambda (prim) (jch-register-supers! (string-append "clojure.lang.ArraySeq$ArraySeq_" prim)
                                                '("clojure.lang.ArraySeq")))
           '("int" "long" "short" "double" "float" "boolean" "byte" "char"))
-(jch-register-supers! "clojure.lang.StringSeq" '("clojure.lang.ASeq"))
-;; rseq is a lazy descending walk, so likewise not Counted (the JVM's RSeq is).
-(jch-register-supers! "clojure.lang.APersistentVector$RSeq" '("clojure.lang.ASeq"))
+;; StringSeq reduces itself only from an init: IReduceInit, not IReduce
+(jch-register-supers! "clojure.lang.StringSeq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduceInit"))
+(jch-register-supers! "clojure.lang.APersistentVector$RSeq" '("clojure.lang.ASeq" "clojure.lang.Counted"))
 ;; The map/set seq views. PersistentArrayMap$Seq is Counted on the JVM; jolt
 ;; materializes it into a cell chain, so it is not claimed here either.
-(jch-register-supers! "clojure.lang.PersistentArrayMap$Seq" '("clojure.lang.ASeq"))
+(jch-register-supers! "clojure.lang.PersistentArrayMap$Seq" '("clojure.lang.ASeq" "clojure.lang.IReduce"))
 (jch-register-supers! "clojure.lang.PersistentHashMap$NodeSeq" '("clojure.lang.ASeq"))
 (jch-register-supers! "clojure.lang.PersistentTreeMap$Seq" '("clojure.lang.ASeq"))
 (jch-register-supers! "clojure.lang.APersistentMap$KeySeq" '("clojure.lang.ASeq"))
 (jch-register-supers! "clojure.lang.APersistentMap$ValSeq" '("clojure.lang.ASeq"))
 ;; A bounded range chunks by 32 like the JVM's (sk-chunked? says so, and the
-;; interface is grafted on from there). NOT Counted, though the JVM's is: jolt's
-;; range is one chunk followed by a lazy continuation, so it cannot answer its own
-;; length without realizing the whole thing.
-(jch-register-supers! "clojure.lang.LongRange" '("clojure.lang.ASeq"))
+;; interface is grafted on from there). Counted, as the JVM's is: jolt-count
+;; answers a range from its first chunk and the bounds its lazy continuation
+;; holds (seq.ss range-rest-count), without realizing anything. Once later chunks
+;; HAVE been realized it steps to the first unrealized one, 32 elements a step.
+(jch-register-supers! "clojure.lang.LongRange" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduce" "clojure.lang.IDrop"))
 ;; The non-all-longs range — (range 0 1.0 0.1) and friends. Same shape as
 ;; LongRange, and chunked for the same reason.
-(jch-register-supers! "clojure.lang.Range" '("clojure.lang.ASeq"))
-(jch-register-supers! "clojure.lang.Iterate" '("clojure.lang.ASeq"))
+(jch-register-supers! "clojure.lang.Range" '("clojure.lang.ASeq" "clojure.lang.IReduce"))
+;; iterate (and the unbounded range) and cycle are IPending — realized? answers
+;; for their first cell — and reduce themselves (IReduce), as on the JVM.
+(jch-register-supers! "clojure.lang.Iterate" '("clojure.lang.ASeq" "clojure.lang.IPending" "clojure.lang.IReduce"))
+(jch-register-supers! "clojure.lang.Cycle" '("clojure.lang.ASeq" "clojure.lang.IPending" "clojure.lang.IReduce"))
 ;; (range start end 0), which the JVM answers with Repeat.create(start). Lazy and
 ;; unbounded, so not chunked and not Counted.
-(jch-register-supers! "clojure.lang.Repeat" '("clojure.lang.ASeq"))
+(jch-register-supers! "clojure.lang.Repeat" '("clojure.lang.ASeq" "clojure.lang.IReduce" "clojure.lang.IDrop"))
+;; IReduce is IReduceInit's two-arity extension; IDrop is drop's fast path (1.12).
+(jch-register-supers! "clojure.lang.IReduce" '("clojure.lang.IReduceInit"))
+(jch-mark-interface! "clojure.lang.IReduce")
+(jch-register-supers! "clojure.lang.IDrop" '())
+(jch-mark-interface! "clojure.lang.IDrop")
 (jch-register-supers! "clojure.lang.PersistentQueue" '("clojure.lang.IPersistentList" "clojure.lang.IPersistentCollection" "java.util.Collection"))
+;; the reader's two literal wrappers: lookups on :tag/:form and :form/:splicing?
+(jch-register-supers! "clojure.lang.TaggedLiteral" '("clojure.lang.ILookup"))
+(jch-register-supers! "clojure.lang.ReaderConditional" '("clojure.lang.ILookup"))
 ;; scalars / named / callable
 (jch-register-supers! "clojure.lang.Keyword" '("clojure.lang.IFn" "clojure.lang.Named" "java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "clojure.lang.Symbol" '("clojure.lang.IObj" "clojure.lang.IFn" "clojure.lang.Named" "java.lang.Comparable" "java.io.Serializable"))
@@ -594,6 +686,47 @@
 ;; extends ARef.
 (jch-register-supers! "clojure.lang.IReference" '("clojure.lang.IMeta"))
 (jch-register-supers! "clojure.lang.AReference" '("clojure.lang.IReference"))
+;; Clojure 1.12: IDeref extends the five java.util.function suppliers, so every
+;; reference type (atom, delay, future, promise, var, volatile, reduced) is a
+;; Supplier — (.get (atom 1)) and (instance? Supplier (delay 1)).
+(jch-register-supers! "clojure.lang.IDeref"
+  '("java.util.function.Supplier" "java.util.function.BooleanSupplier"
+    "java.util.function.IntSupplier" "java.util.function.LongSupplier"
+    "java.util.function.DoubleSupplier"))
+;; The java.util.function interfaces themselves, so a reify of one is an instance
+;; of it, a ^Predicate / ^Function hint resolves to its FQN (the analyzer's
+;; functional-interface coercion of a hinted let binding reads that), and an
+;; :import of one names a class jolt models. UnaryOperator and BinaryOperator
+;; extend Function and BiFunction, as in the JDK.
+(for-each (lambda (n) (jch-register-supers! n '()) (jch-mark-interface! n))
+          '("java.util.function.Supplier" "java.util.function.BooleanSupplier"
+            "java.util.function.IntSupplier" "java.util.function.LongSupplier"
+            "java.util.function.DoubleSupplier"
+            "java.util.function.Function" "java.util.function.BiFunction"
+            "java.util.function.IntFunction" "java.util.function.LongFunction"
+            "java.util.function.DoubleFunction"
+            "java.util.function.Predicate" "java.util.function.BiPredicate"
+            "java.util.function.IntPredicate" "java.util.function.LongPredicate"
+            "java.util.function.DoublePredicate"
+            "java.util.function.Consumer" "java.util.function.BiConsumer"
+            "java.util.function.IntConsumer" "java.util.function.LongConsumer"
+            "java.util.function.DoubleConsumer" "java.util.function.ObjIntConsumer"
+            "java.util.function.ObjLongConsumer" "java.util.function.ObjDoubleConsumer"
+            "java.util.function.ToIntFunction" "java.util.function.ToLongFunction"
+            "java.util.function.ToDoubleFunction" "java.util.function.ToIntBiFunction"
+            "java.util.function.ToLongBiFunction" "java.util.function.ToDoubleBiFunction"
+            "java.util.function.IntUnaryOperator" "java.util.function.LongUnaryOperator"
+            "java.util.function.DoubleUnaryOperator" "java.util.function.IntBinaryOperator"
+            "java.util.function.LongBinaryOperator" "java.util.function.DoubleBinaryOperator"
+            "java.util.function.IntToLongFunction" "java.util.function.IntToDoubleFunction"
+            "java.util.function.LongToIntFunction" "java.util.function.LongToDoubleFunction"
+            "java.util.function.DoubleToIntFunction" "java.util.function.DoubleToLongFunction"))
+(for-each (lambda (n) (jch-register-supers! n '()) (jch-mark-interface! n))
+          '("java.io.FileFilter" "java.io.FilenameFilter"))
+(jch-register-supers! "java.util.function.UnaryOperator" '("java.util.function.Function"))
+(jch-mark-interface! "java.util.function.UnaryOperator")
+(jch-register-supers! "java.util.function.BinaryOperator" '("java.util.function.BiFunction"))
+(jch-mark-interface! "java.util.function.BinaryOperator")
 (jch-register-supers! "clojure.lang.IRef" '("clojure.lang.IDeref"))
 (jch-register-supers! "clojure.lang.ARef" '("clojure.lang.AReference" "clojure.lang.IRef"))
 (jch-register-supers! "clojure.lang.IAtom" '())
@@ -625,6 +758,12 @@
 (jch-register-supers! "java.lang.Exception" '("java.lang.Throwable"))
 (jch-register-supers! "java.lang.RuntimeException" '("java.lang.Exception"))
 (jch-register-supers! "clojure.lang.ExceptionInfo" '("java.lang.RuntimeException" "clojure.lang.IExceptionInfo"))
+;; what load-string / load-file raise for a form whose run threw (compile-eval.ss)
+(jch-register-supers! "clojure.lang.Compiler$CompilerException" '("java.lang.RuntimeException" "clojure.lang.IExceptionInfo"))
+;; what a read from a LineNumberingPushbackReader raises (reader.ss
+;; rdr-reader-exception); only the LispReader one carries ex-data
+(jch-register-supers! "clojure.lang.LispReader$ReaderException" '("java.lang.RuntimeException" "clojure.lang.IExceptionInfo"))
+(jch-register-supers! "clojure.lang.EdnReader$ReaderException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.lang.IllegalArgumentException" '("java.lang.RuntimeException"))
 (jch-register-supers! "clojure.lang.ArityException" '("java.lang.IllegalArgumentException"))
 (jch-register-supers! "java.lang.NumberFormatException" '("java.lang.IllegalArgumentException"))
@@ -639,6 +778,7 @@
 (jch-register-supers! "java.util.IllegalFormatFlagsException" '("java.util.IllegalFormatException"))
 (jch-register-supers! "java.util.IllegalFormatArgumentIndexException" '("java.util.IllegalFormatException"))
 (jch-register-supers! "java.util.DuplicateFormatFlagsException" '("java.util.IllegalFormatException"))
+(jch-register-supers! "java.util.IllegalFormatCodePointException" '("java.util.IllegalFormatException"))
 (jch-register-supers! "java.util.FormatFlagsConversionMismatchException" '("java.util.IllegalFormatException"))
 (jch-register-supers! "java.lang.IllegalStateException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.lang.UnsupportedOperationException" '("java.lang.RuntimeException"))
@@ -651,8 +791,17 @@
 (jch-register-supers! "java.io.UncheckedIOException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.concurrent.RejectedExecutionException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.concurrent.ExecutionException" '("java.lang.Exception"))
+;; The other three java.util.concurrent exceptions a caller constructs or matches
+;; on. TimeoutException was already thrown by the runtime (a timed Future.get, an
+;; invokeAny) and a catch naming it matched, but with no row here the ctor sweep
+;; gave it no constructor and it did not answer instance? Exception.
+(jch-register-supers! "java.util.concurrent.TimeoutException" '("java.lang.Exception"))
+(jch-register-supers! "java.util.concurrent.BrokenBarrierException" '("java.lang.Exception"))
+(jch-register-supers! "java.util.concurrent.CompletionException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.time.DateTimeException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.time.format.DateTimeParseException" '("java.time.DateTimeException"))
+(jch-register-supers! "java.time.temporal.UnsupportedTemporalTypeException" '("java.time.DateTimeException"))
+(jch-register-supers! "java.time.zone.ZoneRulesException" '("java.time.DateTimeException"))
 (jch-register-supers! "java.text.ParseException" '("java.lang.Exception"))
 (jch-register-supers! "java.lang.InterruptedException" '("java.lang.Exception"))
 (jch-register-supers! "java.io.IOException" '("java.lang.Exception"))
@@ -660,20 +809,103 @@
 (jch-register-supers! "java.io.FileNotFoundException" '("java.io.IOException"))
 (jch-register-supers! "java.io.UnsupportedEncodingException" '("java.io.IOException"))
 (jch-register-supers! "java.io.EOFException" '("java.io.IOException"))
+(jch-register-supers! "java.io.UTFDataFormatException" '("java.io.IOException"))
+;; java.util.zip's exception classes (JDK 21 ZipException.java,
+;; DataFormatException.java). Here, before host-static-classes.ss, so its
+;; Throwable sweep gives them constructors.
+(jch-register-supers! "java.util.zip.ZipException" '("java.io.IOException"))
+(jch-register-supers! "java.util.zip.DataFormatException" '("java.lang.Exception"))
 (jch-register-supers! "java.nio.file.FileSystemException" '("java.io.IOException"))
 (jch-register-supers! "java.nio.file.FileAlreadyExistsException" '("java.nio.file.FileSystemException"))
 (jch-register-supers! "java.nio.file.NoSuchFileException" '("java.nio.file.FileSystemException"))
 (jch-register-supers! "java.nio.file.AccessDeniedException" '("java.nio.file.FileSystemException"))
 (jch-register-supers! "java.nio.file.NotDirectoryException" '("java.nio.file.FileSystemException"))
 (jch-register-supers! "java.nio.file.NotLinkException" '("java.nio.file.FileSystemException"))
+(jch-register-supers! "java.nio.file.FileSystemLoopException" '("java.nio.file.FileSystemException"))
 (jch-register-supers! "java.nio.file.DirectoryNotEmptyException" '("java.nio.file.FileSystemException"))
+(jch-register-supers! "java.nio.file.AtomicMoveNotSupportedException" '("java.nio.file.FileSystemException"))
+(jch-register-supers! "java.nio.file.FileSystemNotFoundException" '("java.lang.RuntimeException"))
+(jch-register-supers! "java.nio.file.FileSystemAlreadyExistsException" '("java.lang.RuntimeException"))
+(jch-register-supers! "java.nio.file.ProviderNotFoundException" '("java.lang.RuntimeException"))
+(jch-register-supers! "java.nio.file.ProviderMismatchException" '("java.lang.IllegalArgumentException"))
+(jch-register-supers! "java.nio.file.InvalidPathException" '("java.lang.IllegalArgumentException"))
+(jch-register-supers! "java.nio.file.ClosedFileSystemException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.file.ClosedWatchServiceException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.file.ReadOnlyFileSystemException" '("java.lang.UnsupportedOperationException"))
+(jch-register-supers! "java.nio.channels.ClosedChannelException" '("java.io.IOException"))
+;; The channel interfaces and FileChannel's place among them, as java.base
+;; declares them; the channel FileChannel/open answers is the JDK's
+;; sun.nio.ch.FileChannelImpl.
+(jch-register-supers! "java.nio.channels.Channel" '("java.io.Closeable"))
+(jch-register-supers! "java.nio.channels.ReadableByteChannel" '("java.nio.channels.Channel"))
+(jch-register-supers! "java.nio.channels.WritableByteChannel" '("java.nio.channels.Channel"))
+(jch-register-supers! "java.nio.channels.ByteChannel" '("java.nio.channels.ReadableByteChannel" "java.nio.channels.WritableByteChannel"))
+(jch-register-supers! "java.nio.channels.SeekableByteChannel" '("java.nio.channels.ByteChannel"))
+(jch-register-supers! "java.nio.channels.GatheringByteChannel" '("java.nio.channels.WritableByteChannel"))
+(jch-register-supers! "java.nio.channels.ScatteringByteChannel" '("java.nio.channels.ReadableByteChannel"))
+(jch-register-supers! "java.nio.channels.InterruptibleChannel" '("java.nio.channels.Channel"))
+(for-each jch-mark-interface!
+          '("java.nio.channels.Channel" "java.nio.channels.ReadableByteChannel"
+            "java.nio.channels.WritableByteChannel" "java.nio.channels.ByteChannel"
+            "java.nio.channels.SeekableByteChannel" "java.nio.channels.GatheringByteChannel"
+            "java.nio.channels.ScatteringByteChannel" "java.nio.channels.InterruptibleChannel"))
+(jch-register-supers! "java.nio.channels.spi.AbstractInterruptibleChannel"
+                      '("java.nio.channels.Channel" "java.nio.channels.InterruptibleChannel"))
+(jch-register-supers! "java.nio.channels.FileChannel"
+                      '("java.nio.channels.spi.AbstractInterruptibleChannel" "java.nio.channels.SeekableByteChannel"
+                        "java.nio.channels.GatheringByteChannel" "java.nio.channels.ScatteringByteChannel"))
+(jch-register-supers! "sun.nio.ch.FileChannelImpl" '("java.nio.channels.FileChannel"))
+;; FileChannel.lock/tryLock (nio-file.ss): the lock is the JDK's FileLockImpl,
+;; and the channel and lock failures sit where the JDK puts them.
+(jch-register-supers! "java.nio.channels.FileLock" '("java.lang.AutoCloseable"))
+(jch-register-supers! "sun.nio.ch.FileLockImpl" '("java.nio.channels.FileLock"))
+(jch-register-supers! "java.nio.channels.OverlappingFileLockException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.NonReadableChannelException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.NonWritableChannelException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.AsynchronousCloseException" '("java.nio.channels.ClosedChannelException"))
+(jch-register-supers! "java.nio.channels.FileLockInterruptionException" '("java.io.IOException"))
+;; The socket channels jolt.socket provides (SocketChannel, ServerSocketChannel)
+;; and the failures they raise, where java.base puts them.
+(jch-register-supers! "java.nio.channels.NetworkChannel" '("java.nio.channels.Channel"))
+(jch-mark-interface! "java.nio.channels.NetworkChannel")
+(jch-register-supers! "java.nio.channels.SelectableChannel" '("java.nio.channels.spi.AbstractInterruptibleChannel"))
+(jch-register-supers! "java.nio.channels.spi.AbstractSelectableChannel" '("java.nio.channels.SelectableChannel"))
+(jch-register-supers! "java.nio.channels.SocketChannel"
+                      '("java.nio.channels.spi.AbstractSelectableChannel" "java.nio.channels.ByteChannel"
+                        "java.nio.channels.ScatteringByteChannel" "java.nio.channels.GatheringByteChannel"
+                        "java.nio.channels.NetworkChannel"))
+(jch-register-supers! "java.nio.channels.ServerSocketChannel"
+                      '("java.nio.channels.spi.AbstractSelectableChannel" "java.nio.channels.NetworkChannel"))
+(jch-register-supers! "sun.nio.ch.SocketChannelImpl" '("java.nio.channels.SocketChannel"))
+(jch-register-supers! "sun.nio.ch.ServerSocketChannelImpl" '("java.nio.channels.ServerSocketChannel"))
+(jch-register-supers! "java.nio.channels.UnsupportedAddressTypeException" '("java.lang.IllegalArgumentException"))
+(jch-register-supers! "java.nio.channels.UnresolvedAddressException" '("java.lang.IllegalArgumentException"))
+(jch-register-supers! "java.nio.channels.AlreadyBoundException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.NotYetBoundException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.NotYetConnectedException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.AlreadyConnectedException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.IllegalBlockingModeException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.net.JarURLConnection" '("java.net.URLConnection"))
 (jch-register-supers! "java.net.UnknownHostException" '("java.io.IOException"))
 (jch-register-supers! "java.net.SocketException" '("java.io.IOException"))
 (jch-register-supers! "java.net.ConnectException" '("java.net.SocketException"))
+(jch-register-supers! "java.net.BindException" '("java.net.SocketException"))
+(jch-register-supers! "java.net.NoRouteToHostException" '("java.net.SocketException"))
+(jch-register-supers! "java.net.PortUnreachableException" '("java.net.SocketException"))
+(jch-register-supers! "java.net.ProtocolException" '("java.io.IOException"))
 (jch-register-supers! "java.net.SocketTimeoutException" '("java.io.InterruptedIOException"))
+(jch-register-supers! "java.net.UnixDomainSocketAddress" '("java.net.SocketAddress"))
+(jch-register-supers! "java.net.StandardProtocolFamily" '("java.lang.Enum" "java.net.ProtocolFamily"))
 (jch-register-supers! "java.net.MalformedURLException" '("java.io.IOException"))
 (jch-register-supers! "java.net.URISyntaxException" '("java.lang.Exception"))
 (jch-register-supers! "javax.net.ssl.SSLException" '("java.io.IOException"))
+;; java.net.http: the two exceptions a java.net.http caller raises or matches on.
+;; Both are plain IOException subclasses on the JDK, and host-static-classes.ss's
+;; ctor sweep derives (HttpTimeoutException. "msg") from these rows — the class
+;; token already resolved and catch already matched, so only construction was
+;; missing (jolt#950).
+(jch-register-supers! "java.net.http.HttpTimeoutException" '("java.io.IOException"))
+(jch-register-supers! "java.net.http.HttpConnectTimeoutException" '("java.net.http.HttpTimeoutException"))
 (jch-register-supers! "java.nio.charset.UnsupportedCharsetException" '("java.lang.IllegalArgumentException"))
 (jch-register-supers! "java.nio.charset.IllegalCharsetNameException" '("java.lang.IllegalArgumentException"))
 (jch-register-supers! "java.io.CharConversionException" '("java.io.IOException"))
@@ -684,6 +916,8 @@
 (jch-register-supers! "java.nio.BufferUnderflowException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.lang.Error" '("java.lang.Throwable"))
 (jch-register-supers! "java.lang.AssertionError" '("java.lang.Error"))
+;; what a transaction throws to retry itself (refs.ss): an Error, past (catch Exception e)
+(jch-register-supers! "clojure.lang.LockingTransaction$RetryEx" '("java.lang.Error"))
 (jch-register-supers! "java.lang.ArrayIndexOutOfBoundsException" '("java.lang.IndexOutOfBoundsException"))
 (jch-register-supers! "java.lang.StringIndexOutOfBoundsException" '("java.lang.IndexOutOfBoundsException"))
 (jch-register-supers! "java.lang.ReflectiveOperationException" '("java.lang.Exception"))
@@ -694,6 +928,24 @@
 (jch-register-supers! "java.lang.CloneNotSupportedException" '("java.lang.Exception"))
 (jch-register-supers! "java.util.concurrent.CancellationException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.sql.SQLException" '("java.lang.Exception"))
+(jch-register-supers! "java.sql.BatchUpdateException" '("java.sql.SQLException"))
+;; The rest of the java.sql.SQLException family JDBC drivers throw (next.jdbc
+;; code catches these by name). Every one takes SQLException's
+;; (reason, SQLState, vendorCode, cause) ctors, which host-static-classes.ss
+;; registers for everything that is-a SQLException.
+(jch-register-supers! "java.sql.SQLWarning" '("java.sql.SQLException"))
+(jch-register-supers! "java.sql.SQLTransientException" '("java.sql.SQLException"))
+(jch-register-supers! "java.sql.SQLNonTransientException" '("java.sql.SQLException"))
+(jch-register-supers! "java.sql.SQLRecoverableException" '("java.sql.SQLException"))
+(jch-register-supers! "java.sql.SQLTimeoutException" '("java.sql.SQLTransientException"))
+(jch-register-supers! "java.sql.SQLTransactionRollbackException" '("java.sql.SQLTransientException"))
+(jch-register-supers! "java.sql.SQLTransientConnectionException" '("java.sql.SQLTransientException"))
+(jch-register-supers! "java.sql.SQLNonTransientConnectionException" '("java.sql.SQLNonTransientException"))
+(jch-register-supers! "java.sql.SQLDataException" '("java.sql.SQLNonTransientException"))
+(jch-register-supers! "java.sql.SQLFeatureNotSupportedException" '("java.sql.SQLNonTransientException"))
+(jch-register-supers! "java.sql.SQLIntegrityConstraintViolationException" '("java.sql.SQLNonTransientException"))
+(jch-register-supers! "java.sql.SQLInvalidAuthorizationSpecException" '("java.sql.SQLNonTransientException"))
+(jch-register-supers! "java.sql.SQLSyntaxErrorException" '("java.sql.SQLNonTransientException"))
 (jch-register-supers! "java.lang.LinkageError" '("java.lang.Error"))
 (jch-register-supers! "java.lang.ClassCircularityError" '("java.lang.LinkageError"))
 (jch-register-supers! "java.lang.IncompatibleClassChangeError" '("java.lang.LinkageError"))
@@ -743,12 +995,38 @@
 (jch-register-supers! "java.io.Flushable" '())
 (jch-register-supers! "java.io.InputStream" '("java.io.Closeable"))
 (jch-register-supers! "java.io.OutputStream" '("java.io.Closeable" "java.io.Flushable"))
+;; The concrete stream classes jolt constructs (io-streams.ss). Each modeled
+;; one is a row here, so isa?/supers on the class token and a protocol
+;; extended to the class both answer — a constructor with no row left
+;; (isa? java.io.FileInputStream java.io.InputStream) false and (supers …) nil.
+(jch-register-supers! "java.io.FileInputStream" '("java.io.InputStream"))
+(jch-register-supers! "java.io.ByteArrayInputStream" '("java.io.InputStream"))
+(jch-register-supers! "java.io.PipedInputStream" '("java.io.InputStream"))
+(jch-register-supers! "java.io.FilterInputStream" '("java.io.InputStream"))
+(jch-register-supers! "java.io.BufferedInputStream" '("java.io.FilterInputStream"))
+(jch-register-supers! "java.io.DataInputStream" '("java.io.FilterInputStream" "java.io.DataInput"))
+(jch-register-supers! "java.io.PushbackInputStream" '("java.io.FilterInputStream"))
+(jch-register-supers! "java.io.SequenceInputStream" '("java.io.InputStream"))
+(jch-register-supers! "java.io.FileOutputStream" '("java.io.OutputStream"))
+(jch-register-supers! "java.io.ByteArrayOutputStream" '("java.io.OutputStream"))
+(jch-register-supers! "java.io.PipedOutputStream" '("java.io.OutputStream"))
+(jch-register-supers! "java.io.BufferedOutputStream" '("java.io.FilterOutputStream"))
+(jch-register-supers! "java.io.DataOutputStream" '("java.io.FilterOutputStream" "java.io.DataOutput"))
 (jch-register-supers! "java.io.Reader" '("java.io.Closeable" "java.lang.Readable"))
 (jch-register-supers! "java.lang.Readable" '())
 (jch-register-supers! "java.io.Writer" '("java.io.Closeable" "java.io.Flushable" "java.lang.Appendable"))
-(jch-register-supers! "java.io.File" '())
+(jch-register-supers! "java.io.File" '("java.io.Serializable" "java.lang.Comparable"))
 (jch-register-supers! "java.io.StringReader" '("java.io.Reader"))
-(jch-register-supers! "java.io.PushbackReader" '("java.io.Reader"))
+(jch-register-supers! "java.io.FilterReader" '("java.io.Reader"))
+(jch-register-supers! "java.io.PushbackReader" '("java.io.FilterReader"))
+;; the classes Files.newInputStream/newOutputStream and Process's streams are
+;; (JDK 21; the Windows ProcessImpl answers buffered streams over its pipes)
+(jch-register-supers! "sun.nio.ch.ChannelInputStream" '("java.io.InputStream"))
+(jch-register-supers! "sun.nio.ch.ChannelOutputStream" '("java.io.OutputStream"))
+(jch-register-supers! "java.lang.ProcessImpl$ProcessPipeInputStream" '("java.io.BufferedInputStream"))
+(jch-register-supers! "java.lang.ProcessImpl$ProcessPipeOutputStream" '("java.io.BufferedOutputStream"))
+(jch-register-supers! "java.lang.ProcessBuilder$NullInputStream" '("java.io.InputStream"))
+(jch-register-supers! "java.lang.ProcessBuilder$NullOutputStream" '("java.io.OutputStream"))
 (jch-register-supers! "clojure.lang.LineNumberingPushbackReader" '("java.io.PushbackReader"))
 (jch-register-supers! "java.io.PrintWriter" '("java.io.Writer"))
 ;; System/out and System/err are PrintStreams — byte streams, not the PrintWriter
@@ -756,18 +1034,46 @@
 ;; hands them to anything taking an OutputStream.
 (jch-register-supers! "java.io.FilterOutputStream" '("java.io.OutputStream"))
 (jch-register-supers! "java.io.PrintStream" '("java.io.FilterOutputStream" "java.lang.Appendable"))
+;; java.util.zip (host/chez/java/zlib.ss and zip-*.ss implement them; JDK 21
+;; class declarations).
+(jch-register-supers! "java.util.zip.Checksum" '())
+(jch-mark-interface! "java.util.zip.Checksum")
+(jch-register-supers! "java.util.zip.CRC32" '("java.util.zip.Checksum"))
+(jch-register-supers! "java.util.zip.Adler32" '("java.util.zip.Checksum"))
+(jch-register-supers! "java.util.zip.Inflater" '())
+(jch-register-supers! "java.util.zip.Deflater" '())
+(jch-register-supers! "java.util.zip.ZipEntry" '("java.lang.Cloneable"))
+(jch-register-supers! "java.util.jar.JarEntry" '("java.util.zip.ZipEntry"))
+(jch-register-supers! "java.util.jar.JarFile$JarFileEntry" '("java.util.jar.JarEntry"))
+(jch-register-supers! "java.util.jar.JarFile" '("java.util.zip.ZipFile"))
+(jch-register-supers! "java.util.jar.Attributes" '("java.util.Map" "java.lang.Cloneable"))
+(jch-register-supers! "java.util.jar.Manifest" '("java.lang.Cloneable"))
+(jch-register-supers! "java.util.zip.InflaterInputStream" '("java.io.FilterInputStream"))
+(jch-register-supers! "java.util.zip.DeflaterInputStream" '("java.io.FilterInputStream"))
+(jch-register-supers! "java.util.zip.GZIPInputStream" '("java.util.zip.InflaterInputStream"))
+(jch-register-supers! "java.util.zip.ZipInputStream" '("java.util.zip.InflaterInputStream"))
+(jch-register-supers! "java.util.zip.ZipFile" '("java.io.Closeable"))
+;; the two stream classes ZipFile.getInputStream answers with (ZipFile.java)
+(jch-register-supers! "java.util.zip.ZipFile$ZipFileInputStream" '("java.io.InputStream"))
+(jch-register-supers! "java.util.zip.ZipFile$ZipFileInflaterInputStream" '("java.util.zip.InflaterInputStream"))
+(jch-register-supers! "java.util.zip.DeflaterOutputStream" '("java.io.FilterOutputStream"))
+(jch-register-supers! "java.util.zip.GZIPOutputStream" '("java.util.zip.DeflaterOutputStream"))
+(jch-register-supers! "java.util.zip.ZipOutputStream" '("java.util.zip.DeflaterOutputStream"))
 (jch-register-supers! "java.io.OutputStreamWriter" '("java.io.Writer"))
 (jch-register-supers! "java.io.FileWriter" '("java.io.OutputStreamWriter"))
 (jch-register-supers! "java.io.InputStreamReader" '("java.io.Reader"))
+(jch-register-supers! "java.io.FileReader" '("java.io.InputStreamReader"))
 (jch-register-supers! "java.io.BufferedReader" '("java.io.Reader"))
+(jch-register-supers! "java.io.BufferedWriter" '("java.io.Writer"))
 (jch-register-supers! "java.io.StringWriter" '("java.io.Writer"))
 ;; StringBuilder is a CharSequence and an Appendable, which is what lets count/seq/
 ;; nth and the regex entry points take one the way they take a String.
-(jch-register-supers! "java.lang.StringBuilder" '("java.lang.CharSequence" "java.lang.Appendable"))
+;; Comparable<StringBuilder> since JDK 11, like StringBuffer below
+(jch-register-supers! "java.lang.StringBuilder" '("java.lang.CharSequence" "java.lang.Appendable" "java.lang.Comparable"))
 (jch-register-supers! "java.lang.Appendable" '())
 (jch-register-supers! "java.util.StringTokenizer" '())
 (jch-register-supers! "java.nio.charset.Charset" '())
-(jch-register-supers! "java.nio.CharBuffer" '("java.lang.CharSequence" "java.lang.Appendable"))
+(jch-register-supers! "java.nio.CharBuffer" '("java.nio.Buffer" "java.lang.Comparable" "java.lang.CharSequence" "java.lang.Appendable" "java.lang.Readable"))
 (jch-register-supers! "java.nio.charset.CharsetDecoder" '())
 (jch-register-supers! "java.nio.charset.CharsetEncoder" '())
 (jch-register-supers! "java.nio.charset.CoderResult" '())
@@ -787,18 +1093,181 @@
 (jch-register-supers! "clojure.lang.IChunk" '("clojure.lang.Indexed"))
 (jch-register-supers! "clojure.lang.Namespace" '("java.io.Serializable"))
 (jch-register-supers! "java.util.regex.Pattern" '("java.io.Serializable"))
+;; The matcher's BEHAVIOR was complete (re-matcher/.find/.group/.region over
+;; matcher-t, host/chez/regex.ss, #906/#907) but the type had no NAME: (class m)
+;; was :object, instance? was false, and SCI could not analyze a source that
+;; imports or hints Matcher — which clojure.tools.reader's commons.clj does, so
+;; the whole tools.reader family (rewrite-clj, edamame, cljfmt) was unloadable
+;; under SCI. Matcher is final and implements MatchResult; the value arms that
+;; make a matcher-t ANSWER the name are in host-class.ss (class), protocols.ss
+;; (protocol dispatch) and records-interop.ss (instance?). #998.
+(jch-register-supers! "java.util.regex.MatchResult" '())
+(jch-register-supers! "java.util.regex.Matcher" '("java.util.regex.MatchResult"))
 (jch-register-supers! "java.net.URI" '())
+;; The two www-form-urlencoded utility classes. Their statics have worked since
+;; #83 (host-static-classes.ss), but nothing put the NAMES in the graph, so
+;; Class/forName, :import, a type hint and instance? all missed them while the
+;; compiled static call worked — and SCI, which resolves the qualifier of
+;; java.net.URLDecoder/decode as a classname first, could not reach the static at
+;; all (kmet's lsp-adapter). Both are final utility classes whose only super is
+;; Object, like java.util.Base64. #999.
+(jch-register-supers! "java.net.URLEncoder" '())
+(jch-register-supers! "java.net.URLDecoder" '())
 (jch-register-supers! "java.util.ArrayList" '("java.util.List" "java.util.RandomAccess"))
+(jch-register-supers! "java.util.Arrays$ArrayList" '("java.util.List" "java.util.RandomAccess"))
 (jch-register-supers! "java.util.Queue" '("java.util.Collection"))
+;; the two blocking queues concurrency.ss models: without a row here they were
+;; no BlockingQueue, Queue or Collection to instance?, so a (satisfies-ish) check
+;; a port makes before .put/.take refused the real thing
+(jch-register-supers! "java.util.concurrent.BlockingQueue" '("java.util.Queue"))
+(jch-register-supers! "java.util.AbstractQueue" '("java.util.AbstractCollection" "java.util.Queue"))
+(jch-register-supers! "java.util.concurrent.ArrayBlockingQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.LinkedBlockingQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.SynchronousQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue"))
 (jch-register-supers! "java.util.Deque" '("java.util.Queue" "java.util.SequencedCollection"))
 (jch-register-supers! "java.util.LinkedList" '("java.util.List" "java.util.Deque"))
 (jch-register-supers! "java.util.ArrayDeque" '("java.util.Deque"))
 (jch-register-supers! "java.util.HashMap" '("java.util.Map"))
+(jch-register-supers! "java.util.concurrent.ConcurrentMap" '("java.util.Map"))
+(jch-register-supers! "java.util.WeakHashMap" '("java.util.AbstractMap" "java.util.Map"))
+(jch-register-supers! "java.util.IdentityHashMap" '("java.util.AbstractMap" "java.util.Map" "java.io.Serializable" "java.lang.Cloneable"))
+(jch-register-supers! "java.util.concurrent.ConcurrentHashMap"
+                      '("java.util.AbstractMap" "java.util.concurrent.ConcurrentMap" "java.io.Serializable"))
+(jch-register-supers! "java.util.LinkedHashMap" '("java.util.HashMap" "java.util.SequencedMap"))
 ;; Properties is a Hashtable, which is a Map — System/getProperties answers
 ;; (instance? java.util.Map …) as well as (instance? java.util.Properties …).
 (jch-register-supers! "java.util.Hashtable" '("java.util.Map"))
 (jch-register-supers! "java.util.Properties" '("java.util.Hashtable"))
 (jch-register-supers! "java.util.HashSet" '("java.util.Set"))
+(jch-register-supers! "java.util.LinkedHashSet" '("java.util.HashSet" "java.util.SequencedSet"))
+;; the LinkedHashMap / LinkedHashSet views and entries (linked-hash.ss)
+(jch-register-supers! "java.util.LinkedHashMap$ReversedLinkedHashMapView" '("java.util.AbstractMap" "java.util.SequencedMap"))
+(jch-register-supers! "java.util.LinkedHashMap$LinkedKeySet" '("java.util.AbstractSet" "java.util.SequencedSet"))
+(jch-register-supers! "java.util.LinkedHashMap$LinkedValues" '("java.util.AbstractCollection" "java.util.SequencedCollection"))
+(jch-register-supers! "java.util.LinkedHashMap$LinkedEntrySet" '("java.util.AbstractSet" "java.util.SequencedSet"))
+(jch-register-supers! "java.util.LinkedHashMap$Entry" '("java.util.Map$Entry"))
+(jch-register-supers! "jdk.internal.util.NullableKeyValueHolder" '("java.util.Map$Entry"))
+(jch-register-supers! "java.util.LinkedHashSet$1ReverseLinkedHashSetView" '("java.util.AbstractSet" "java.util.SequencedSet"))
+(for-each (lambda (c) (jch-register-supers! c '("java.util.Iterator")))
+          '("java.util.LinkedHashMap$LinkedKeyIterator" "java.util.LinkedHashMap$LinkedValueIterator"
+            "java.util.LinkedHashMap$LinkedEntryIterator" "java.util.HashMap$KeyIterator"
+            "java.util.RegularEnumSet$EnumSetIterator" "java.util.JumboEnumSet$EnumSetIterator"
+            "java.util.EnumMap$KeyIterator" "java.util.EnumMap$ValueIterator" "java.util.EnumMap$EntryIterator"
+            "java.util.ArrayList$Itr" "java.util.LinkedList$ListItr" "java.util.ArrayDeque$DeqIterator"
+            "java.util.Arrays$ArrayItr" "java.util.ImmutableCollections$ListItr"))
+(jch-register-supers! "java.util.EnumMap$EntryIterator$Entry" '("java.util.Map$Entry"))
+;; java.util.TreeMap / TreeSet and the views they hand out (tree-map.ss), with
+;; the sorted/navigable/sequenced interfaces between them and Map / Set, and
+;; the Comparator objects Comparator/reverseOrder and naturalOrder return.
+;; Direct supers and modifiers probed on JDK 21.
+(jch-register-supers! "java.util.SequencedMap" '("java.util.Map"))
+(jch-register-supers! "java.util.SortedMap" '("java.util.SequencedMap"))
+(jch-register-supers! "java.util.NavigableMap" '("java.util.SortedMap"))
+(jch-register-supers! "java.util.SequencedSet" '("java.util.SequencedCollection" "java.util.Set"))
+(jch-register-supers! "java.util.SortedSet" '("java.util.Set" "java.util.SequencedSet"))
+(jch-register-supers! "java.util.NavigableSet" '("java.util.SortedSet"))
+(for-each jch-mark-interface!
+          '("java.util.SequencedMap" "java.util.SortedMap" "java.util.NavigableMap"
+            "java.util.SequencedSet" "java.util.SortedSet" "java.util.NavigableSet"))
+(jch-register-supers! "java.util.AbstractMap" '("java.util.Map"))
+(jch-register-supers! "java.util.AbstractCollection" '("java.util.Collection"))
+(jch-register-supers! "java.util.AbstractSet" '("java.util.AbstractCollection" "java.util.Set"))
+(jch-register-supers! "java.util.TreeMap"
+  '("java.util.AbstractMap" "java.util.NavigableMap" "java.lang.Cloneable" "java.io.Serializable"))
+(jch-register-supers! "java.util.TreeMap$NavigableSubMap"
+  '("java.util.AbstractMap" "java.util.NavigableMap" "java.io.Serializable"))
+(jch-register-supers! "java.util.TreeMap$AscendingSubMap" '("java.util.TreeMap$NavigableSubMap"))
+(jch-register-supers! "java.util.TreeMap$DescendingSubMap" '("java.util.TreeMap$NavigableSubMap"))
+(jch-register-supers! "java.util.TreeMap$KeySet" '("java.util.AbstractSet" "java.util.NavigableSet"))
+(jch-register-supers! "java.util.TreeMap$Values" '("java.util.AbstractCollection"))
+(jch-register-supers! "java.util.TreeMap$EntrySet" '("java.util.AbstractSet"))
+(jch-register-supers! "java.util.TreeMap$PrivateEntryIterator" '("java.util.Iterator"))
+(jch-register-supers! "java.util.TreeMap$Entry" '("java.util.Map$Entry"))
+;; java.util.Spliterator: an interface with no super-interfaces, which the
+;; sub-map key iterators implement
+(jch-register-supers! "java.util.Spliterator" '())
+(jch-mark-interface! "java.util.Spliterator")
+;; the concrete iterators and a sub-map's entry-set and values views
+(jch-register-supers! "java.util.TreeMap$EntryIterator" '("java.util.TreeMap$PrivateEntryIterator"))
+(jch-register-supers! "java.util.TreeMap$KeyIterator" '("java.util.TreeMap$PrivateEntryIterator"))
+(jch-register-supers! "java.util.TreeMap$ValueIterator" '("java.util.TreeMap$PrivateEntryIterator"))
+(jch-register-supers! "java.util.TreeMap$NavigableSubMap$SubMapIterator" '("java.util.Iterator"))
+(jch-register-supers! "java.util.TreeMap$NavigableSubMap$SubMapEntryIterator"
+  '("java.util.TreeMap$NavigableSubMap$SubMapIterator"))
+(jch-register-supers! "java.util.TreeMap$NavigableSubMap$DescendingSubMapEntryIterator"
+  '("java.util.TreeMap$NavigableSubMap$SubMapIterator"))
+(jch-register-supers! "java.util.TreeMap$NavigableSubMap$SubMapKeyIterator"
+  '("java.util.TreeMap$NavigableSubMap$SubMapIterator" "java.util.Spliterator"))
+(jch-register-supers! "java.util.TreeMap$NavigableSubMap$DescendingSubMapKeyIterator"
+  '("java.util.TreeMap$NavigableSubMap$SubMapIterator" "java.util.Spliterator"))
+(jch-register-supers! "java.util.TreeMap$NavigableSubMap$EntrySetView" '("java.util.AbstractSet"))
+(jch-register-supers! "java.util.TreeMap$AscendingSubMap$AscendingEntrySetView"
+  '("java.util.TreeMap$NavigableSubMap$EntrySetView"))
+(jch-register-supers! "java.util.TreeMap$DescendingSubMap$DescendingEntrySetView"
+  '("java.util.TreeMap$NavigableSubMap$EntrySetView"))
+(jch-register-supers! "java.util.AbstractMap$2" '("java.util.AbstractCollection"))
+(jch-register-supers! "java.util.AbstractMap$2$1" '("java.util.Iterator"))
+(define jch-treemap-iterator-classes
+  '("java.util.TreeMap$EntryIterator" "java.util.TreeMap$KeyIterator" "java.util.TreeMap$ValueIterator"
+    "java.util.TreeMap$NavigableSubMap$SubMapEntryIterator"
+    "java.util.TreeMap$NavigableSubMap$DescendingSubMapEntryIterator"
+    "java.util.TreeMap$NavigableSubMap$SubMapKeyIterator"
+    "java.util.TreeMap$NavigableSubMap$DescendingSubMapKeyIterator"))
+(for-each jch-mark-final! jch-treemap-iterator-classes)
+(for-each jch-mark-final!
+          '("java.util.TreeMap$AscendingSubMap$AscendingEntrySetView"
+            "java.util.TreeMap$DescendingSubMap$DescendingEntrySetView"))
+(for-each jch-mark-abstract!
+          '("java.util.TreeMap$NavigableSubMap$SubMapIterator" "java.util.TreeMap$NavigableSubMap$EntrySetView"))
+;; package-private and INNER (no static bit) on JDK 21, modifiers 0 / 16 / 1024
+(for-each (lambda (n) (jch-mark-package-private! n) (jch-mark-inner! n))
+          (append jch-treemap-iterator-classes
+                  '("java.util.TreeMap$PrivateEntryIterator" "java.util.TreeMap$Values" "java.util.TreeMap$EntrySet"
+                    "java.util.TreeMap$NavigableSubMap$SubMapIterator"
+                    "java.util.TreeMap$NavigableSubMap$EntrySetView"
+                    "java.util.TreeMap$AscendingSubMap$AscendingEntrySetView"
+                    "java.util.TreeMap$DescendingSubMap$DescendingEntrySetView"
+                    "java.util.AbstractMap$2" "java.util.AbstractMap$2$1")))
+(jch-register-supers! "java.util.AbstractMap$SimpleImmutableEntry" '("java.util.Map$Entry" "java.io.Serializable"))
+(jch-register-supers! "java.util.TreeSet"
+  '("java.util.AbstractSet" "java.util.NavigableSet" "java.lang.Cloneable" "java.io.Serializable"))
+;; EnumSet / EnumMap (enum-colls.ss): the two concrete EnumSet classes the JDK
+;; picks between by the universe's size, and EnumMap with its three views
+(jch-register-supers! "java.util.EnumSet" '("java.util.AbstractSet" "java.lang.Cloneable" "java.io.Serializable"))
+(jch-register-supers! "java.util.RegularEnumSet" '("java.util.EnumSet"))
+(jch-register-supers! "java.util.JumboEnumSet" '("java.util.EnumSet"))
+(jch-register-supers! "java.util.EnumMap" '("java.util.AbstractMap" "java.io.Serializable" "java.lang.Cloneable"))
+(jch-register-supers! "java.util.EnumMap$KeySet" '("java.util.AbstractSet"))
+(jch-register-supers! "java.util.EnumMap$Values" '("java.util.AbstractCollection"))
+(jch-register-supers! "java.util.EnumMap$EntrySet" '("java.util.AbstractSet"))
+(jch-mark-abstract! "java.util.EnumSet")
+(for-each jch-mark-final! '("java.util.RegularEnumSet" "java.util.JumboEnumSet"))
+(for-each jch-mark-package-private! '("java.util.RegularEnumSet" "java.util.JumboEnumSet"))
+(for-each jch-mark-private! '("java.util.EnumMap$KeySet" "java.util.EnumMap$Values" "java.util.EnumMap$EntrySet"))
+(jch-register-supers! "java.util.Collections$ReverseComparator" '("java.util.Comparator" "java.io.Serializable"))
+(jch-register-supers! "java.util.Collections$ReverseComparator2" '("java.util.Comparator" "java.io.Serializable"))
+(jch-register-supers! "java.util.Comparators$NaturalOrderComparator" '("java.lang.Enum" "java.util.Comparator"))
+(jch-register-supers! "clojure.lang.RT$DefaultComparator" '("java.util.Comparator" "java.io.Serializable"))
+(for-each jch-mark-abstract!
+          '("java.util.AbstractMap" "java.util.AbstractCollection" "java.util.AbstractSet"
+            "java.util.TreeMap$NavigableSubMap" "java.util.TreeMap$PrivateEntryIterator"))
+(for-each jch-mark-final!
+          '("java.util.TreeMap$AscendingSubMap" "java.util.TreeMap$DescendingSubMap"
+            "java.util.TreeMap$KeySet" "java.util.Comparators$NaturalOrderComparator"
+            "java.util.TreeMap$Entry"))
+(for-each jch-mark-package-private!
+          '("java.util.TreeMap$NavigableSubMap" "java.util.TreeMap$AscendingSubMap"
+            "java.util.TreeMap$DescendingSubMap" "java.util.TreeMap$KeySet"
+            "java.util.TreeMap$Values" "java.util.TreeMap$EntrySet"
+            "java.util.Comparators$NaturalOrderComparator" "java.util.TreeMap$Entry"
+            "clojure.lang.RT$DefaultComparator"))
+(for-each jch-mark-private!
+          '("java.util.Collections$ReverseComparator" "java.util.Collections$ReverseComparator2"))
 
 ;; ---- the rows typed.clojure's annotation corpus names ------------------------
 ;; typed.ann.clojure.base's override-classes resolves every class it annotates
@@ -874,13 +1343,22 @@
 (jch-register-supers! "java.lang.NoSuchMethodError" '("java.lang.IncompatibleClassChangeError"))
 (jch-register-supers! "java.lang.UnknownError" '("java.lang.VirtualMachineError"))
 (jch-register-supers! "java.lang.ClassLoader" '())
-(jch-register-supers! "java.lang.Enum" '("java.lang.Comparable"))
+;; every enum's superclass (java/enums.ss registers each enum under it)
+(jch-register-supers! "java.lang.Enum" '("java.lang.constant.Constable" "java.lang.Comparable" "java.io.Serializable"))
+(jch-mark-abstract! "java.lang.Enum")
+(jch-register-supers! "java.lang.constant.Constable" '())
+(jch-mark-interface! "java.lang.constant.Constable")
 (jch-register-supers! "java.lang.Package" '())
 (jch-register-supers! "java.lang.Process" '())
+;; the handle shim's class had the same gap the redirect's did below — a tag row
+;; and no graph row — so it was not a known class, and the statics process.ss
+;; now registers had nothing to hang an (instance? ProcessHandle …) off
+(jch-register-supers! "java.lang.ProcessHandle" '())
 (jch-register-supers! "java.lang.ProcessBuilder" '())
 ;; the redirect shim's class had a tag row but no graph row, so it was not a
 ;; known class: no token, no nested-static modifier bit
 (jch-register-supers! "java.lang.ProcessBuilder$Redirect" '())
+(jch-register-supers! "java.lang.ProcessBuilder$Redirect$Type" '("java.lang.Enum"))
 (jch-register-supers! "java.lang.Runtime" '())
 (jch-register-supers! "java.lang.RuntimePermission" '())
 (jch-register-supers! "java.lang.SecurityManager" '())
@@ -925,14 +1403,33 @@
 ;; value nothing to construct or call.
 (jch-register-supers! "java.util.concurrent.Executor" '())
 (jch-mark-interface! "java.util.concurrent.Executor")
+;; AutoCloseable since JDK 19 (close() waits for the tasks).
 (jch-register-supers! "java.util.concurrent.ExecutorService"
-                      '("java.util.concurrent.Executor"))
+                      '("java.util.concurrent.Executor" "java.lang.AutoCloseable"))
 (jch-mark-interface! "java.util.concurrent.ExecutorService")
 (jch-register-supers! "java.util.concurrent.AbstractExecutorService"
                       '("java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
 (jch-register-supers! "java.util.concurrent.ThreadPoolExecutor"
                       '("java.util.concurrent.AbstractExecutorService"
                         "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
+(jch-register-supers! "java.util.concurrent.Executors$DefaultThreadFactory"
+                      '("java.util.concurrent.ThreadFactory"))
+;; ThreadPoolExecutor's four nested rejection policies (concurrency.ss)
+(for-each (lambda (c) (jch-register-supers! c '("java.util.concurrent.RejectedExecutionHandler")))
+          '("java.util.concurrent.ThreadPoolExecutor$AbortPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$DiscardOldestPolicy"))
+;; ForkJoinPool (concurrency.ss): an AbstractExecutorService, NOT a
+;; ThreadPoolExecutor. ForkJoinWorkerThread is registered so that it resolves as
+;; a class (promesa imports it and hints with it), though a pool's workers are
+;; java.lang.Threads here.
+(jch-register-supers! "java.util.concurrent.ForkJoinPool"
+                      '("java.util.concurrent.AbstractExecutorService"
+                        "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
+(jch-register-supers! "java.util.concurrent.ForkJoinWorkerThread" '("java.lang.Thread"))
+(jch-register-supers! "java.util.concurrent.ForkJoinPool$DefaultForkJoinWorkerThreadFactory"
+                      '("java.util.concurrent.ForkJoinPool$ForkJoinWorkerThreadFactory"))
 (jch-register-supers! "java.util.concurrent.Future" '())
 (jch-mark-interface! "java.util.concurrent.Future")
 (jch-register-supers! "java.util.concurrent.RunnableFuture"
@@ -943,6 +1440,46 @@
 (jch-register-supers! "java.util.concurrent.FutureTask"
                       '("java.util.concurrent.RunnableFuture"
                         "java.util.concurrent.Future" "java.lang.Runnable"))
+;; The scheduled half (concurrency.ss, jolt-hgjo): the two scheduled factories
+;; and the ScheduledThreadPoolExecutor ctor answer a pool that is a
+;; ThreadPoolExecutor AND a ScheduledExecutorService, and what its schedule
+;; methods hand back is the JVM's own nested ScheduledFutureTask — a FutureTask
+;; that is also a Delayed (so Comparable) ScheduledFuture.
+(jch-register-supers! "java.util.concurrent.ScheduledExecutorService"
+                      '("java.util.concurrent.ExecutorService"))
+(jch-mark-interface! "java.util.concurrent.ScheduledExecutorService")
+(jch-register-supers! "java.util.concurrent.ScheduledThreadPoolExecutor"
+                      '("java.util.concurrent.ThreadPoolExecutor"
+                        "java.util.concurrent.ScheduledExecutorService"))
+(jch-register-supers! "java.util.concurrent.Delayed" '("java.lang.Comparable"))
+(jch-mark-interface! "java.util.concurrent.Delayed")
+(jch-register-supers! "java.util.concurrent.ScheduledFuture"
+                      '("java.util.concurrent.Delayed" "java.util.concurrent.Future"))
+(jch-mark-interface! "java.util.concurrent.ScheduledFuture")
+(jch-register-supers! "java.util.concurrent.RunnableScheduledFuture"
+                      '("java.util.concurrent.RunnableFuture" "java.util.concurrent.ScheduledFuture"))
+(jch-mark-interface! "java.util.concurrent.RunnableScheduledFuture")
+(jch-register-supers! "java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask"
+                      '("java.util.concurrent.FutureTask"
+                        "java.util.concurrent.RunnableScheduledFuture"))
+;; newVirtualThreadPerTaskExecutor's class: package-private, an ExecutorService
+;; (so AutoCloseable) but neither a ThreadPoolExecutor nor an AbstractExecutorService.
+(jch-register-supers! "java.util.concurrent.ThreadPerTaskExecutor"
+                      '("java.util.concurrent.ExecutorService"))
+;; CompletableFuture (concurrency.ss): a Future and a CompletionStage, and the
+;; enum its state() answers. delayedExecutor's Executor is a nested class.
+(jch-register-supers! "java.util.concurrent.CompletionStage" '())
+(jch-mark-interface! "java.util.concurrent.CompletionStage")
+(jch-register-supers! "java.util.concurrent.CompletableFuture"
+                      '("java.util.concurrent.Future" "java.util.concurrent.CompletionStage"))
+(jch-register-supers! "java.util.concurrent.CompletableFuture$DelayedExecutor"
+                      '("java.util.concurrent.Executor"))
+(jch-register-supers! "java.util.concurrent.Future$State" '("java.lang.Enum"))
+;; ManagementFactory/getThreadMXBean (concurrency.ss): the JDK's own class for it.
+(jch-register-supers! "java.lang.management.ManagementFactory" '())
+(jch-register-supers! "java.lang.management.ThreadMXBean" '())
+(jch-mark-interface! "java.lang.management.ThreadMXBean")
+(jch-register-supers! "com.sun.management.internal.HotSpotThreadImpl" '("java.lang.management.ThreadMXBean"))
 ;; locks, latches and the four atomics. Every one of these had a shim with
 ;; methods and NO class row, so (class x) answered the :object placeholder and
 ;; (instance? java.util.concurrent.locks.Lock a-reentrant-lock) was false.
@@ -951,6 +1488,15 @@
 (jch-register-supers! "java.util.concurrent.locks.ReentrantLock"
                       '("java.util.concurrent.locks.Lock" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.CountDownLatch" '())
+(jch-register-supers! "java.util.Timer" '())
+;; sun.misc.Signal (concurrency.ss). SignalHandler is outside java.*, so the
+;; generated interface table does not have it.
+(jch-register-supers! "sun.misc.Signal" '())
+(jch-register-supers! "sun.misc.SignalHandler" '())
+(jch-mark-interface! "sun.misc.SignalHandler")
+(jch-register-supers! "sun.misc.Signal$SunMiscHandler" '("sun.misc.SignalHandler"))
+(jch-register-supers! "java.util.TimerTask" '("java.lang.Runnable"))
+(jch-mark-abstract! "java.util.TimerTask")
 ;; AtomicInteger and AtomicLong extend Number on the JVM; AtomicBoolean and
 ;; AtomicReference extend Object. (instance? Number an-atomic) has to tell them
 ;; apart, which is why the four carry four tags.
@@ -1007,10 +1553,34 @@
 (jch-register-supers! "java.util.Random"
                       '("java.util.random.RandomGenerator" "java.io.Serializable"))
 (jch-register-supers! "java.security.SecureRandom" '("java.util.Random"))
+(jch-register-supers! "java.util.SplittableRandom" '("java.util.random.RandomGenerator"))
 (jch-register-supers! "java.util.Enumeration" '())
 (jch-mark-interface! "java.util.Enumeration")
 (jch-register-supers! "java.util.StringTokenizer" '("java.util.Enumeration"))
+(jch-register-supers! "java.util.StringJoiner" '())
+(jch-register-supers! "java.util.Collections$3" '("java.util.Enumeration"))
 (jch-register-supers! "java.util.Optional" '())
+;; java.util.stream: each pipeline head is its stream interface, and every
+;; stream a BaseStream, which is AutoCloseable.
+(for-each (lambda (n) (jch-register-supers! n '()) (jch-mark-interface! n))
+          '("java.util.stream.Collector"))
+(jch-register-supers! "java.util.stream.BaseStream" '("java.lang.AutoCloseable"))
+(jch-mark-interface! "java.util.stream.BaseStream")
+(for-each (lambda (n)
+            (jch-register-supers! n '("java.util.stream.BaseStream"))
+            (jch-mark-interface! n))
+          '("java.util.stream.Stream" "java.util.stream.IntStream"
+            "java.util.stream.LongStream" "java.util.stream.DoubleStream"))
+(jch-register-supers! "java.util.stream.ReferencePipeline$Head" '("java.util.stream.Stream"))
+(jch-register-supers! "java.util.stream.IntPipeline$Head" '("java.util.stream.IntStream"))
+(jch-register-supers! "java.util.stream.LongPipeline$Head" '("java.util.stream.LongStream"))
+(jch-register-supers! "java.util.stream.DoublePipeline$Head" '("java.util.stream.DoubleStream"))
+(jch-register-supers! "java.util.stream.Collectors$CollectorImpl" '("java.util.stream.Collector"))
+(jch-register-supers! "java.util.ImmutableCollections$ListN" '("java.util.List" "java.util.RandomAccess"))
+(jch-register-supers! "java.util.IntSummaryStatistics" '("java.util.function.IntConsumer"))
+(jch-register-supers! "java.util.LongSummaryStatistics" '("java.util.function.LongConsumer" "java.util.function.IntConsumer"))
+(jch-register-supers! "java.util.DoubleSummaryStatistics" '("java.util.function.DoubleConsumer"))
+(jch-register-supers! "java.util.stream.SpinedBuffer" '("java.util.function.Consumer"))
 (jch-register-supers! "java.util.Base64" '())
 (jch-register-supers! "java.util.Base64$Encoder" '())
 (jch-register-supers! "java.util.Base64$Decoder" '())
@@ -1019,28 +1589,75 @@
 (jch-register-supers! "java.text.NumberFormat" '("java.text.Format"))
 (jch-register-supers! "java.text.DecimalFormat" '("java.text.NumberFormat"))
 (jch-register-supers! "java.text.Normalizer" '())
-;; Normalizer.Form is an enum, so it carries java.lang.Enum's supers the way the
-;; other modeled enums here do.
-(jch-register-supers! "java.text.Normalizer$Form" '("java.lang.Enum"))
+;; The JDK enums the shims model. Each is declared through java/enums.ss, which
+;; gives it the enum surface; the rows are here because the class graph is read
+;; at boot before the shims load (the auto-import table, class tokens).
+(for-each (lambda (c) (jch-register-supers! c '("java.lang.Enum")))
+          '("java.text.Normalizer$Form" "java.util.concurrent.TimeUnit" "java.math.RoundingMode"
+            "java.nio.file.FileVisitResult" "java.nio.file.FileVisitOption"
+            "java.nio.file.attribute.PosixFilePermission" "java.nio.file.attribute.AclEntryType"
+            "java.nio.file.attribute.AclEntryPermission" "java.nio.file.attribute.AclEntryFlag"))
 (jch-register-supers! "java.util.GregorianCalendar" '())
 (jch-register-supers! "java.util.Locale" '())
 (jch-register-supers! "java.util.TimeZone" '())
 ;; #inst / (Date.) classes. java.sql.Date and java.sql.Timestamp are Date
-;; subclasses (jolt's one #inst value reports Date only — see inst-time.ss, which
-;; answers instance? Timestamp #f — so these rows exist for the sql-date shim and
-;; for isa?/supers of the class tokens, not for the #inst value's dispatch tags).
+;; subclasses: the sql-date shim and the jts child of the #inst record report
+;; them, and their dispatch tags walk up to java.util.Date from here.
 (jch-register-supers! "java.util.Date" '("java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.sql.Date" '("java.util.Date"))
 (jch-register-supers! "java.sql.Timestamp" '("java.util.Date"))
-(jch-register-supers! "java.nio.ByteBuffer" '("java.lang.Comparable"))
+(jch-register-supers! "java.nio.ByteBuffer" '("java.nio.Buffer" "java.lang.Comparable"))
 ;; java.nio.file (nio-file.ss). The JVM's concrete classes here are private
 ;; implementation details (sun.nio.fs.UnixPath, sun.nio.fs.MacOSXFileSystem), so
 ;; the shims report the public interface a caller can actually name, the way the
 ;; java.io shims report java.io.Reader rather than a subclass.
 (jch-register-supers! "java.nio.file.Path" '("java.lang.Comparable" "java.lang.Iterable" "java.nio.file.Watchable"))
 (jch-register-supers! "java.nio.file.Watchable" '())
+(jch-register-supers! "java.nio.file.DirectoryStream" '("java.io.Closeable" "java.lang.Iterable"))
 (jch-register-supers! "java.nio.file.FileSystem" '())
 (jch-register-supers! "java.nio.file.PathMatcher" '())
+;; the option interfaces, and the option enums that implement them (declared
+;; through java/enums.ss)
+(jch-register-supers! "java.nio.file.OpenOption" '())
+(jch-register-supers! "java.nio.file.CopyOption" '())
+(for-each jch-mark-interface! '("java.nio.file.OpenOption" "java.nio.file.CopyOption"))
+(jch-register-supers! "java.nio.file.StandardOpenOption" '("java.lang.Enum" "java.nio.file.OpenOption"))
+(jch-register-supers! "java.nio.file.StandardCopyOption" '("java.lang.Enum" "java.nio.file.CopyOption"))
+(jch-register-supers! "java.nio.file.LinkOption" '("java.lang.Enum" "java.nio.file.OpenOption" "java.nio.file.CopyOption"))
+;; the attribute interfaces nio-file.ss's snapshots and principals implement
+(jch-register-supers! "java.nio.file.attribute.PosixFileAttributes" '("java.nio.file.attribute.BasicFileAttributes"))
+(jch-register-supers! "java.nio.file.attribute.UserPrincipal" '("java.security.Principal"))
+(jch-register-supers! "java.nio.file.attribute.GroupPrincipal" '("java.nio.file.attribute.UserPrincipal"))
+(jch-register-supers! "sun.nio.fs.UnixFileAttributes$UnixAsBasicFileAttributes" '("java.nio.file.attribute.BasicFileAttributes"))
+(jch-register-supers! "sun.nio.fs.UnixFileAttributes" '("java.nio.file.attribute.PosixFileAttributes"))
+(jch-register-supers! "sun.nio.fs.UnixUserPrincipals$User" '("java.nio.file.attribute.UserPrincipal"))
+(jch-register-supers! "sun.nio.fs.UnixUserPrincipals$Group"
+                      '("sun.nio.fs.UnixUserPrincipals$User" "java.nio.file.attribute.GroupPrincipal"))
+;; the dos:, acl: and user: views (nio-file.ss), each platform's classes
+(jch-register-supers! "java.nio.file.attribute.AttributeView" '())
+(jch-register-supers! "java.nio.file.attribute.FileAttributeView" '("java.nio.file.attribute.AttributeView"))
+(jch-register-supers! "java.nio.file.attribute.BasicFileAttributeView" '("java.nio.file.attribute.FileAttributeView"))
+(jch-register-supers! "java.nio.file.attribute.FileOwnerAttributeView" '("java.nio.file.attribute.FileAttributeView"))
+(jch-register-supers! "java.nio.file.attribute.DosFileAttributeView" '("java.nio.file.attribute.BasicFileAttributeView"))
+(jch-register-supers! "java.nio.file.attribute.AclFileAttributeView" '("java.nio.file.attribute.FileOwnerAttributeView"))
+(jch-register-supers! "java.nio.file.attribute.UserDefinedFileAttributeView" '("java.nio.file.attribute.FileAttributeView"))
+(jch-register-supers! "java.nio.file.attribute.DosFileAttributes" '("java.nio.file.attribute.BasicFileAttributes"))
+(jch-register-supers! "java.nio.file.attribute.UserPrincipalLookupService" '())
+(for-each (lambda (c) (jch-register-supers! c '("java.nio.file.attribute.DosFileAttributeView")))
+          '("sun.nio.fs.LinuxDosFileAttributeView" "sun.nio.fs.WindowsFileAttributeViews$Dos"))
+(for-each (lambda (c) (jch-register-supers! c '("java.nio.file.attribute.DosFileAttributes")))
+          '("sun.nio.fs.LinuxDosFileAttributeView$1" "sun.nio.fs.WindowsFileAttributes"))
+(for-each (lambda (c) (jch-register-supers! c '("java.nio.file.attribute.UserDefinedFileAttributeView")))
+          '("sun.nio.fs.LinuxUserDefinedFileAttributeView" "sun.nio.fs.BsdUserDefinedFileAttributeView"
+            "sun.nio.fs.WindowsUserDefinedFileAttributeView"))
+(jch-register-supers! "sun.nio.fs.WindowsAclFileAttributeView" '("java.nio.file.attribute.AclFileAttributeView"))
+(jch-register-supers! "sun.nio.fs.WindowsUserPrincipals$User" '("java.nio.file.attribute.UserPrincipal"))
+(jch-register-supers! "sun.nio.fs.WindowsUserPrincipals$Group"
+                      '("sun.nio.fs.WindowsUserPrincipals$User" "java.nio.file.attribute.GroupPrincipal"))
+(for-each (lambda (c) (jch-register-supers! c '("java.nio.file.attribute.UserPrincipalLookupService")))
+          '("sun.nio.fs.UnixFileSystem$LookupService$1" "sun.nio.fs.WindowsFileSystem$LookupService$1"))
+(jch-register-supers! "java.nio.file.attribute.AclEntry" '())
+(jch-register-supers! "java.nio.file.attribute.AclEntry$Builder" '())
 
 ;; ---- jhost value tag -> FQN (single value-discriminator registry) --------------
 ;; A value-layer shim value (make-jhost tag …) reports its JVM class by this map;
@@ -1051,13 +1668,39 @@
 (define jhost-tag->fqn (make-hashtable string-hash string=?))
 (for-each (lambda (p) (hashtable-set! jhost-tag->fqn (car p) (cdr p)))
   '(("user-thread" . "java.lang.Thread")
+    ("vthread-builder" . "java.lang.ThreadBuilders$VirtualThreadBuilder")
+    ("vthread-factory" . "java.lang.ThreadBuilders$VirtualThreadFactory")
     ("abq" . "java.util.concurrent.ArrayBlockingQueue")
+    ("lbq" . "java.util.concurrent.LinkedBlockingQueue")
+    ("sync-queue" . "java.util.concurrent.SynchronousQueue")
+    ("default-thread-factory" . "java.util.concurrent.Executors$DefaultThreadFactory")
+    ("tpe-abort-policy" . "java.util.concurrent.ThreadPoolExecutor$AbortPolicy")
+    ("tpe-caller-runs-policy" . "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy")
+    ("tpe-discard-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy")
+    ("tpe-discard-oldest-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardOldestPolicy")
+    ("forkjoin-pool" . "java.util.concurrent.ForkJoinPool")
+    ("fj-default-factory" . "java.util.concurrent.ForkJoinPool$DefaultForkJoinWorkerThreadFactory")
     ("future-task" . "java.util.concurrent.FutureTask")
     ;; Executors' pools are ThreadPoolExecutors on the JVM too, and what their
     ;; submit returns is a FutureTask — the same class the "future-task" tag
     ;; models, which is why two tags share one FQN here (as the writer tags do).
     ("executor-service" . "java.util.concurrent.ThreadPoolExecutor")
+    ;; getQueue's views of a pool's work queue, one per class it can be
+    ;; (concurrency.ss executor-queue-view-tags)
+    ("executor-queue-view" . "java.util.concurrent.LinkedBlockingQueue")
+    ("executor-queue-view-sync" . "java.util.concurrent.SynchronousQueue")
+    ("executor-queue-view-abq" . "java.util.concurrent.ArrayBlockingQueue")
+    ("executor-queue-view-delayed" . "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue")
+    ("vthread-executor" . "java.util.concurrent.ThreadPerTaskExecutor")
     ("j-future" . "java.util.concurrent.FutureTask")
+    ("scheduled-executor" . "java.util.concurrent.ScheduledThreadPoolExecutor")
+    ("scheduled-future" . "java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask")
+    ("completable-future" . "java.util.concurrent.CompletableFuture")
+    ("thread-group" . "java.lang.ThreadGroup")
+    ("thread-mx-bean" . "com.sun.management.internal.HotSpotThreadImpl")
+    ("thread-state" . "java.lang.Thread$State")
+    ("cf-delayed-executor" . "java.util.concurrent.CompletableFuture$DelayedExecutor")
+    ("future-state" . "java.util.concurrent.Future$State")
     ("instant" . "java.time.Instant")
     ("local-date" . "java.time.LocalDate")
     ("local-time" . "java.time.LocalTime")
@@ -1090,15 +1733,55 @@
     ("nio-filesystem" . "java.nio.file.FileSystem")
     ("nio-path-matcher" . "java.nio.file.PathMatcher")
     ("byte-buffer" . "java.nio.ByteBuffer")
-    ("char-buffer" . "java.nio.CharBuffer")
+    ;; java.nio's buffers and ByteOrder (byte-buffer.ss)
+    ("nio-char-buffer" . "java.nio.CharBuffer")
+    ("short-buffer" . "java.nio.ShortBuffer")
+    ("int-buffer" . "java.nio.IntBuffer")
+    ("long-buffer" . "java.nio.LongBuffer")
+    ("float-buffer" . "java.nio.FloatBuffer")
+    ("double-buffer" . "java.nio.DoubleBuffer")
+    ("byte-order" . "java.nio.ByteOrder")
     ("coder-result" . "java.nio.charset.CoderResult")
     ("coding-error-action" . "java.nio.charset.CodingErrorAction")
     ("arraylist" . "java.util.ArrayList")
+    ("arrays-aslist" . "java.util.Arrays$ArrayList")
     ("linkedlist" . "java.util.LinkedList")
     ("arraydeque" . "java.util.ArrayDeque")
     ("hashmap" . "java.util.HashMap")
+    ("chm" . "java.util.concurrent.ConcurrentHashMap")
+    ("jx-weak-hashmap" . "java.util.WeakHashMap")
+    ("jx-identity-hashmap" . "java.util.IdentityHashMap")
+    ("linkedhashmap" . "java.util.LinkedHashMap")
     ("properties" . "java.util.Properties")
     ("hashset" . "java.util.HashSet")
+    ("linkedhashset" . "java.util.LinkedHashSet")
+    ("hashset-iterator" . "java.util.HashMap$KeyIterator")
+    ;; tree-map.ss: a TreeMap, its views, a TreeSet, and the Comparator objects
+    ("treemap" . "java.util.TreeMap")
+    ("treemap-asc-sub" . "java.util.TreeMap$AscendingSubMap")
+    ("treemap-desc-sub" . "java.util.TreeMap$DescendingSubMap")
+    ("treemap-keyset" . "java.util.TreeMap$KeySet")
+    ("treemap-values" . "java.util.TreeMap$Values")
+    ("treemap-entryset" . "java.util.TreeMap$EntrySet")
+    ("treeset" . "java.util.TreeSet")
+    ("treemap-entry" . "java.util.TreeMap$Entry")
+    ("immutable-entry" . "java.util.AbstractMap$SimpleImmutableEntry")
+    ;; a sub-map's entrySet() and values(), and the iterators: one tag per JDK class
+    ("treemap-asc-entryset" . "java.util.TreeMap$AscendingSubMap$AscendingEntrySetView")
+    ("treemap-desc-entryset" . "java.util.TreeMap$DescendingSubMap$DescendingEntrySetView")
+    ("treemap-submap-values" . "java.util.AbstractMap$2")
+    ("treemap-entry-iterator" . "java.util.TreeMap$EntryIterator")
+    ("treemap-key-iterator" . "java.util.TreeMap$KeyIterator")
+    ("treemap-value-iterator" . "java.util.TreeMap$ValueIterator")
+    ("treemap-submap-entry-iterator" . "java.util.TreeMap$NavigableSubMap$SubMapEntryIterator")
+    ("treemap-submap-key-iterator" . "java.util.TreeMap$NavigableSubMap$SubMapKeyIterator")
+    ("treemap-desc-submap-entry-iterator" . "java.util.TreeMap$NavigableSubMap$DescendingSubMapEntryIterator")
+    ("treemap-desc-submap-key-iterator" . "java.util.TreeMap$NavigableSubMap$DescendingSubMapKeyIterator")
+    ("treemap-submap-value-iterator" . "java.util.AbstractMap$2$1")
+    ("reverse-comparator" . "java.util.Collections$ReverseComparator")
+    ("reverse-comparator2" . "java.util.Collections$ReverseComparator2")
+    ("natural-comparator" . "java.util.Comparators$NaturalOrderComparator")
+    ("rt-default-comparator" . "clojure.lang.RT$DefaultComparator")
     ;; io writer/reader shims: *out* is a PrintWriter like the JVM REPL's
     ("port-writer" . "java.io.PrintWriter")
     ("print-writer" . "java.io.PrintWriter")
@@ -1107,7 +1790,6 @@
     ;; so every PrintStream reported (class x) => :object and answered false to
     ;; (instance? java.io.OutputStream x).
     ("print-stream" . "java.io.PrintStream")
-    ("file-writer" . "java.io.FileWriter")
     ("writer" . "java.io.StringWriter")
     ("string-reader" . "java.io.StringReader")
     ("pushback-reader" . "java.io.PushbackReader")
@@ -1118,9 +1800,18 @@
     ("line-numbering-pushback-reader" . "clojure.lang.LineNumberingPushbackReader")
     ("char-writer" . "java.io.OutputStreamWriter")
     ("char-reader" . "java.io.InputStreamReader")
+    ("console" . "java.io.Console")
     ;; the delegating wrapper over a Reader jolt did not build (io-streams.ss)
     ("reader-adapter" . "java.io.BufferedReader")
     ("time-unit" . "java.util.concurrent.TimeUnit")
+    ;; Files/getLastModifiedTime and fs/last-modified-time (nio-file.ss)
+    ("file-time" . "java.nio.file.attribute.FileTime")
+    ;; readAttributes' snapshots and the owners they name (nio-file.ss)
+    ("basic-attrs" . "sun.nio.fs.UnixFileAttributes$UnixAsBasicFileAttributes")
+    ("posix-attrs" . "sun.nio.fs.UnixFileAttributes")
+    ("file-key" . "sun.nio.fs.UnixFileKey")
+    ("user-principal" . "sun.nio.fs.UnixUserPrincipals$User")
+    ("group-principal" . "sun.nio.fs.UnixUserPrincipals$Group")
     ("normalizer-form" . "java.text.Normalizer$Form")
     ;; subprocess shims (process.ss), backing vendored babashka.process
     ("process-builder" . "java.lang.ProcessBuilder")
@@ -1151,11 +1842,6 @@
     ;; answered false to (instance? ThreadLocal x).
     ("threadlocal" . "java.lang.ThreadLocal")
     ("inheritable-threadlocal" . "java.lang.InheritableThreadLocal")
-    ;; Thread/currentThread hands back a "thread" handle (io.ss) while (Thread. f)
-    ;; makes a "user-thread" (concurrency.ss). Two tags, ONE class — like the two
-    ;; writer tags and the two field tags above. Only user-thread had a row, so the
-    ;; handle every caller actually gets from currentThread reported :object.
-    ("thread" . "java.lang.Thread")
     ;; the four atomics (host-static-classes.ss), one tag each so instance? can
     ;; tell the Number-extending pair from the other two
     ("atomic-integer" . "java.util.concurrent.atomic.AtomicInteger")
@@ -1164,10 +1850,28 @@
     ("atomic-reference" . "java.util.concurrent.atomic.AtomicReference")
     ("reentrant-lock" . "java.util.concurrent.locks.ReentrantLock")
     ("count-down-latch" . "java.util.concurrent.CountDownLatch")
+    ("timer" . "java.util.Timer")
+    ("signal" . "sun.misc.Signal")
+    ("signal-native-handler" . "sun.misc.Signal$SunMiscHandler")
     ("random" . "java.util.Random")
+    ("splittable-random" . "java.util.SplittableRandom")
     ("securerandom" . "java.security.SecureRandom")
     ("optional" . "java.util.Optional")
+    ;; java.util.stream (streams.ss): the JDK's pipeline head classes
+    ("stream" . "java.util.stream.ReferencePipeline$Head")
+    ("int-stream" . "java.util.stream.IntPipeline$Head")
+    ("long-stream" . "java.util.stream.LongPipeline$Head")
+    ("double-stream" . "java.util.stream.DoublePipeline$Head")
+    ("stream-collector" . "java.util.stream.Collectors$CollectorImpl")
+    ("immutable-list" . "java.util.ImmutableCollections$ListN")
+    ("int-summary-stats" . "java.util.IntSummaryStatistics")
+    ("long-summary-stats" . "java.util.LongSummaryStatistics")
+    ("double-summary-stats" . "java.util.DoubleSummaryStatistics")
+    ("stream-sink" . "java.util.stream.SpinedBuffer")
     ("string-tokenizer" . "java.util.StringTokenizer")
+    ("string-joiner" . "java.util.StringJoiner")
+    ;; Collections/enumeration's anonymous class, as the JDK names it
+    ("seq-enumeration" . "java.util.Collections$3")
     ("b64-encoder" . "java.util.Base64$Encoder")
     ("b64-decoder" . "java.util.Base64$Decoder")
     ("jolt-runtime" . "java.lang.Runtime")
@@ -1176,7 +1880,7 @@
     ;; so it reports the class a caller actually receives.
     ("numberformat" . "java.text.DecimalFormat")))
 ;; FQN for a jhost tag, or #f if the tag names no modeled class (e.g. "class",
-;; "in-stream", "jolt-comparator") — callers fall through on #f.
+;; "in-stream") — callers fall through on #f.
 (define (jhost-fqn tag) (hashtable-ref jhost-tag->fqn tag #f))
 
 ;; The reverse: every tag that models class NAME, or '() for a class no shim
@@ -1202,13 +1906,13 @@
       (string=? t "line-numbering-pushback-reader")))
 
 ;; The jhost text sinks: values that take text through their own .write method —
-;; a StringWriter, a FileWriter, the process port-writers, a PrintWriter, a
+;; a StringWriter, the process port-writers, a PrintWriter, a
 ;; PrintStream. spit, io/copy and with-open's close all ask this, and for the same
 ;; reason as above: the set grew a fifth tag when System/out became a PrintStream,
 ;; and three hand-copied literal lists is how one of them silently stops accepting
 ;; a value the other two do ((io/copy in System/out) -> "unsupported output type").
 (define (text-sink-tag? t)
-  (or (string=? t "writer") (string=? t "file-writer")
+  (or (string=? t "writer")
       (string=? t "port-writer") (string=? t "print-writer")
       (string=? t "print-stream")))
 ;; the protocol-dispatch / instance? tag list for a jhost value's tag, or #f.

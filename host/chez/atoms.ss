@@ -14,14 +14,27 @@
 ;; watches is an alist of (key . watch-fn); validator is a jolt fn or jolt-nil.
 ;; The peripheral ops + the notify/validate behaviour live natively here, and
 ;; post-prelude.ss re-asserts them over the overlay's def-var!.
-;; `lock` is a per-atom mutex guarding the read-modify-write critical sections,
-;; so swap!/reset!/compare-and-set! are atomic under real OS threads
-;; (futures/go blocks share the heap). The user fn in swap! runs OUTSIDE the lock
-;; (a CAS retry loop, like the JVM) so it never deadlocks on re-entrant access and
-;; a watch/validator can deref the same atom.
+;; Every state transition is a compare-and-swap on the val field
+;; (sa-record-cas!), the JVM's AtomicReference shape: swap! computes outside
+;; any lock and commits by CAS, retrying when another thread moved the value,
+;; and reset!/compare-and-set!/the -vals! pair are the same CAS. The watches
+;; field moves by CAS too. Nothing here takes a mutex: the per-atom mutex that
+;; used to guard these was a malloc'd pthread mutex and a guardian per atom
+;; (101 ns to make one, 64 ns to reset! through it against 7 to deref) and,
+;; on a program that wraps every node of a tree in an atom, the collector's
+;; largest population of foreign objects. `lock` stays in the layout — the
+;; record is image surface (jolt-atom-v3) — and holds #f; an atom restored from
+;; an older image carries its dead mutex there, which nothing reads.
+;;
+;; The release fence before a CAS orders the new value's contents ahead of the
+;; pointer that publishes it, so a reader that sees the pointer sees the
+;; object; a reader's own loads are dependent and need nothing (the lock
+;; version never fenced a deref either).
 (define-record-type jolt-atom
   (fields (mutable val) (mutable watches) (mutable validator) lock)
   (nongenerative jolt-atom-v3))
+(define jolt-atom-val-slot 0)
+(define jolt-atom-watches-slot 1)
 
 ;; a rejected reference value is IllegalStateException, like ARef.validate.
 (define (jolt-iref-state-throw)
@@ -34,7 +47,7 @@
   (let loop ((o opts) (validator jolt-nil) (m #f))
     (cond
       ((or (null? o) (null? (cdr o)))
-       (let ((a (make-jolt-atom v '() validator (make-mutex))))
+       (let ((a (make-jolt-atom v '() validator #f)))
          (jolt-atom-validate a v)
          (when (and m (not (jolt-nil? m)))
            (unless (jolt-map? m)
@@ -50,28 +63,49 @@
        (loop (cddr o) validator (cadr o)))
       (else (loop (cddr o) validator m)))))
 
-;; The five mutators reach into the atom record directly, so a non-atom receiver
-;; would raise a raw host error with no class for a catch to select — one naming
-;; jolt's own record type ("is not of type #<record type jolt-atom-v3>"), which
-;; classes as :object and therefore matches EVERY catch clause. Name the class the
-;; JVM names instead (nil is its NullPointerException). Every entry point that can
-;; take a receiver from user code opens with this, BEFORE it validates or reads a
-;; field: compare-and-set! validates the new value first, so the check has to come
-;; ahead of that or the raw error is back.
-(define (jolt-need-atom a)
-  (if (jolt-atom? a) a (jolt-cast-throw a "clojure.lang.IAtom")))
+;; --- the interface seam: a user type that IS the reference -------------------
+;; On the JVM every reference fn is one interface call — swap! is (.swap a f),
+;; add-watch is (.addWatch r k f), reset-meta! is (.resetMeta r m) — so a
+;; deftype/defrecord/reify implementing clojure.lang.IAtom / IAtom2 / IRef works
+;; with all of them (duratom's durable atom is exactly that). The built-in
+;; reference stays each fn's first test, so its path is unchanged; anything else
+;; lands here, which hands back the type's impl of METHOD at NARGS (counting
+;; `this`) or raises the JVM's failed cast to IFACE — nil is the NPE.
+;;
+;; The record and reify predicates and lookups live in records-coll.ss and
+;; java/records-interop.ss, loaded after this file: resolved at call time.
+(define (jolt-ref-iface? a iface)
+  (cond ((jrec? a) (jrec-type-isa? a iface))
+        ((jreify? a) (or (reify-declares-class? (jreify-protos a) iface)
+                         (reify-class-isa? a iface)))
+        (else #f)))
+(define (jolt-ref-iface-method a iface method nargs)
+  (if (jolt-ref-iface? a iface)
+      (or (iface-method a method nargs)
+          (if (jrec? a)
+              (jrec-abstract-method-error a method)
+              (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
+                            (string-append "Method " (jolt-class-name a) "/" method "() is abstract")))))
+      (jolt-cast-throw a iface)))
+;; (.compareAndSet a o n) is a boolean method: an impl answering anything else is
+;; the JVM's failed cast of its return value.
+(define (jolt-iface-boolean r)
+  (if (boolean? r) r (jolt-cast-throw r "java.lang.Boolean")))
 
 ;; validate a candidate value: a non-nil validator that returns falsey rejects.
 (define (jolt-atom-validate a v)
   (let ((vf (jolt-atom-validator a)))
-    (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke vf v)))
+    (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke1 vf v)))
       (jolt-iref-state-throw))))
 
 ;; notify each watch (k ref old new), in insertion order (alist is reverse-built,
 ;; so walk it reversed to match add order).
 (define (jolt-atom-notify a old new)
-  (for-each (lambda (kv) (jolt-invoke (cdr kv) (car kv) a old new))
-            (reverse (jolt-atom-watches a))))
+  (let ((ws (jolt-atom-watches a)))
+    ;; nearly every atom has none, and this runs on every swap!/reset!
+    (unless (null? ws)
+      (for-each (lambda (kv) (jolt-invoke4 (cdr kv) (car kv) a old new))
+                (reverse ws)))))
 
 ;; deref reads an atom; it also unwraps a `reduced` (Clojure @(reduced x) => x,
 ;; which the overlay's `unreduced` relies on). The reduced record is in seq.ss.
@@ -83,64 +117,110 @@
     (else (jolt-cast-throw x "java.util.concurrent.Future"))))
 
 ;; CAS the val from `old` to `nv` by identity (eq?), atomically. Returns #t on
-;; success. The compute step (f) runs outside this, so we re-check under the lock.
+;; success. The compute step (f) runs outside this; a loser recomputes.
 (define (jolt-atom-cas! a old nv)
-  (jolt-with-mutex (jolt-atom-lock a)
-    (if (eq? (jolt-atom-val a) old)
-        (begin (jolt-atom-val-set! a nv) #t)
-        #f)))
+  (when jolt-mt? (memory-order-release))
+  (sa-record-cas! a jolt-atom-val-slot old nv))
+;; Unconditional exchange (AtomicReference.getAndSet): the old value.
+(define (jolt-atom-exchange! a v)
+  (let retry ()
+    (let ((o (jolt-atom-val a)))
+      (if (jolt-atom-cas! a o v) o (retry)))))
 
 ;; (swap! a f arg*): JVM-style CAS loop — read, compute f OUTSIDE the lock, then
 ;; atomically compare-and-set; retry if another thread changed it. Validate the
 ;; new value before storing, notify watches after.
-(define (jolt-swap! a f . args)
-  (jolt-need-atom a)
-  (let retry ()
-    (let* ((old (jolt-atom-val a))
-           (nv (apply jolt-invoke f old args)))
-      (jolt-atom-validate a nv)
-      (if (jolt-atom-cas! a old nv)
-          (begin (jolt-atom-notify a old nv) nv)
-          (retry)))))
+;; Validate, CAS and notify — the half of swap! that does not depend on how the
+;; new value was computed. #f means the CAS lost and the caller must retry; the
+;; caller returns the new value itself, so a #f new value is not ambiguous here.
+(define (jolt-swap-commit! a old nv)
+  (jolt-atom-validate a nv)
+  (and (jolt-atom-cas! a old nv)
+       (begin (jolt-atom-notify a old nv) #t)))
+
+;; `(swap! a f)`, `(swap! a f x)` and `(swap! a f x y)` are almost every swap! a
+;; program writes — (swap! n inc), (swap! m assoc k v), (swap! v conj x) — and a
+;; single `. args` signature charged each of them a rest-arg list plus an `apply`
+;; to call f. The fixed clauses allocate nothing and call f directly. The retry
+;; loop is spelled out per clause rather than shared through a thunk: a thunk
+;; would trade the rest-arg list for a closure and give the fixed arities back
+;; what they came for. The variadic clause is the original body.
+(define jolt-swap!
+  (case-lambda
+    ((a f)
+     (if (jolt-atom? a)
+         (let retry ()
+           (let* ((old (jolt-atom-val a)) (nv (jolt-invoke1 f old)))
+             (if (jolt-swap-commit! a old nv) nv (retry))))
+         (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom" "swap" 2) a f)))
+    ((a f x)
+     (if (jolt-atom? a)
+         (let retry ()
+           (let* ((old (jolt-atom-val a)) (nv (jolt-invoke2 f old x)))
+             (if (jolt-swap-commit! a old nv) nv (retry))))
+         (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom" "swap" 3) a f x)))
+    ((a f x y)
+     (if (jolt-atom? a)
+         (let retry ()
+           (let* ((old (jolt-atom-val a)) (nv (jolt-invoke3 f old x y)))
+             (if (jolt-swap-commit! a old nv) nv (retry))))
+         (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom" "swap" 4) a f x y)))
+    ((a f . args)
+     (if (jolt-atom? a)
+         (let retry ()
+           (let* ((old (jolt-atom-val a)) (nv (apply jolt-invoke f old args)))
+             (if (jolt-swap-commit! a old nv) nv (retry))))
+         ;; only reached with three or more args past f: the JVM's
+         ;; (.swap a f x y args), the rest as a seq
+         (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom" "swap" 5)
+                      a f (car args) (cadr args) (list->cseq (cddr args)))))))
 
 (define (jolt-reset! a v)
-  (jolt-need-atom a)
-  (jolt-atom-validate a v)
-  (let ((old (jolt-with-mutex (jolt-atom-lock a)
-               (let ((o (jolt-atom-val a))) (jolt-atom-val-set! a v) o))))
-    (jolt-atom-notify a old v)
-    v))
+  (if (jolt-atom? a)
+      (begin
+        (jolt-atom-validate a v)
+        (let ((old (jolt-atom-exchange! a v)))
+          (jolt-atom-notify a old v)
+          v))
+      (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom" "reset" 2) a v)))
 
-;; compare-and-set! uses the same identity comparison as the swap! CAS helper,
-;; but keeps this hot public path inline rather than adding another procedure
-;; call around the mutex transition.
+;; compare-and-set! is the CAS helper with the JVM's identity comparison.
 (define (jolt-compare-and-set! a oldv newv)
-  (jolt-need-atom a)
-  (jolt-atom-validate a newv)
-  (let ((swapped (jolt-with-mutex (jolt-atom-lock a)
-                   (if (eq? (jolt-atom-val a) oldv)
-                       (begin (jolt-atom-val-set! a newv) #t)
-                       #f))))
-    (when swapped (jolt-atom-notify a oldv newv))
-    swapped))
+  (if (jolt-atom? a)
+      (begin
+        (jolt-atom-validate a newv)
+        (let ((swapped (jolt-atom-cas! a oldv newv)))
+          (when swapped (jolt-atom-notify a oldv newv))
+          swapped))
+      (jolt-iface-boolean
+       (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom" "compareAndSet" 3) a oldv newv))))
 
+;; the -vals! pair are IAtom2 methods, so that is the interface a non-atom
+;; must implement (and the one the JVM's cast names)
 (define (jolt-swap-vals! a f . args)
-  (jolt-need-atom a)
-  (let retry ()
-    (let* ((old (jolt-atom-val a))
-           (nv (apply jolt-invoke f old args)))
-      (jolt-atom-validate a nv)
-      (if (jolt-atom-cas! a old nv)
-          (begin (jolt-atom-notify a old nv) (jolt-vector old nv))
-          (retry)))))
+  (if (jolt-atom? a)
+      (let retry ()
+        (let* ((old (jolt-atom-val a))
+               (nv (apply jolt-invoke f old args)))
+          (jolt-atom-validate a nv)
+          (if (jolt-atom-cas! a old nv)
+              (begin (jolt-atom-notify a old nv) (jolt-vector old nv))
+              (retry))))
+      (let ((n (length args)))
+        (if (fx<? n 3)
+            (apply jolt-invoke
+                   (jolt-ref-iface-method a "clojure.lang.IAtom2" "swapVals" (fx+ n 2)) a f args)
+            (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom2" "swapVals" 5)
+                         a f (car args) (cadr args) (list->cseq (cddr args)))))))
 
 (define (jolt-reset-vals! a v)
-  (jolt-need-atom a)
-  (jolt-atom-validate a v)
-  (let ((old (jolt-with-mutex (jolt-atom-lock a)
-               (let ((o (jolt-atom-val a))) (jolt-atom-val-set! a v) o))))
-    (jolt-atom-notify a old v)
-    (jolt-vector old v)))
+  (if (jolt-atom? a)
+      (begin
+        (jolt-atom-validate a v)
+        (let ((old (jolt-atom-exchange! a v)))
+          (jolt-atom-notify a old v)
+          (jolt-vector old v)))
+      (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IAtom2" "resetVals" 2) a v)))
 
 ;; --- watches / validators: the IRef seam --------------------------------------
 ;; On the JVM these are the ARef contract shared by atom/var/agent/ref. The atom
@@ -188,11 +268,11 @@
       (jolt-with-mutex iref-tbl-mu (hashtable-ref iref-validator-tbl r jolt-nil))
       jolt-nil))
 (define (iref-notify r old new)
-  (for-each (lambda (kv) (jolt-invoke (cdr kv) (car kv) r old new))
+  (for-each (lambda (kv) (jolt-invoke4 (cdr kv) (car kv) r old new))
             (reverse (iref-watches-of r))))
 (define (iref-validate r v)
   (let ((vf (iref-validator-of r)))
-    (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke vf v)))
+    (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke1 vf v)))
       (jolt-iref-state-throw))))
 
 ;; add-watch interns (key . fn) (replacing any existing key, keeping order);
@@ -213,11 +293,19 @@
 ;; new value from the old, so there is nothing to lose.
 (define (jolt-watch-add alist key f)
   (cons (cons key f) (remp (lambda (kv) (jolt=2 (car kv) key)) alist)))
+;; The watch alist moves by CAS like the value: two threads adding at once
+;; both land (a loser recomputes from the winner's list), which the mutex
+;; guaranteed and a plain set! would not.
+(define (jolt-atom-watches-update! a f)
+  (let retry ()
+    (let* ((ws (jolt-atom-watches a)) (nws (f ws)))
+      ;; NWS is a fresh alist that a swap! on another thread walks
+      (memory-order-release)
+      (unless (sa-record-cas! a jolt-atom-watches-slot ws nws) (retry)))))
 (define (jolt-add-watch a key f)
   (cond
     ((jolt-atom? a)
-     (jolt-with-mutex (jolt-atom-lock a)
-       (jolt-atom-watches-set! a (jolt-watch-add (jolt-atom-watches a) key f)))
+     (jolt-atom-watches-update! a (lambda (ws) (jolt-watch-add ws key f)))
      a)
     ((iref? a)
      (jolt-with-mutex iref-tbl-mu
@@ -225,39 +313,37 @@
        (hashtable-set! iref-watch-tbl a
          (jolt-watch-add (hashtable-ref iref-watch-tbl a '()) key f)))
      a)
-    (else (throw-jvm (quote ClassCastException) "add-watch: not a watchable reference"))))
+    (else (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IRef" "addWatch" 3) a key f))))
 (define (jolt-remove-watch a key)
   (cond
     ((jolt-atom? a)
-     (jolt-with-mutex (jolt-atom-lock a)
-       (jolt-atom-watches-set! a
-         (remp (lambda (kv) (jolt=2 (car kv) key)) (jolt-atom-watches a))))
+     (jolt-atom-watches-update! a (lambda (ws) (remp (lambda (kv) (jolt=2 (car kv) key)) ws)))
      a)
     ((iref? a)
      (jolt-with-mutex iref-tbl-mu
        (hashtable-set! iref-watch-tbl a
          (remp (lambda (kv) (jolt=2 (car kv) key)) (hashtable-ref iref-watch-tbl a '()))))
      a)
-    (else (throw-jvm (quote ClassCastException) "remove-watch: not a watchable reference"))))
+    (else (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IRef" "removeWatch" 2) a key))))
 (define (jolt-set-validator! a f)
   (let ((vf (if (jolt-nil? f) jolt-nil f)))
     (cond
       ((jolt-atom? a)
-       (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke vf (jolt-atom-val a))))
+       (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke1 vf (jolt-atom-val a))))
          (jolt-iref-state-throw))
        (jolt-atom-validator-set! a vf))
       ((iref? a)
-       (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke vf (jolt-deref a))))
+       (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke1 vf (jolt-deref a))))
          (jolt-iref-state-throw))
        (jolt-with-mutex iref-tbl-mu
          (iref-tbl-bump!)
          (hashtable-set! iref-validator-tbl a vf)))
-      (else (throw-jvm (quote ClassCastException) "set-validator!: not a reference")))
+      (else (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IRef" "setValidator" 2) a f)))
     jolt-nil))
 (define (jolt-get-validator a)
   (cond ((jolt-atom? a) (jolt-atom-validator a))
         ((iref? a) (iref-validator-of a))
-        (else jolt-nil)))
+        (else (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IRef" "getValidator" 1) a))))
 
 ;; The rest of the ARef surface, which only the java interop layer reaches:
 ;; records-dispatch.ss's rd-iref-method answers .getWatches and .notifyWatches

@@ -49,26 +49,27 @@
 (def op-registry
   ;; arithmetic
   {"+"   {:call "jolt-n+"    :value "jolt-add"   :dbl "fl+"  :lng "jolt-l+"    :bd "jbd-add"
-          :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
+          :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
    "-"   {:call "jolt-n-"    :value "jolt-sub"   :dbl "fl-"  :lng "jolt-l-"    :bd "jbd-sub"
           :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
    "*"   {:call "jolt-n*"    :value "jolt-mul"   :dbl "fl*"  :lng "jolt-l*"    :bd "jbd-mul"
-          :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
+          :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
    "/"   {:call "jolt-n-div" :value "jolt-div"   :dbl "fl/"                   :bd "jbd-div"
           :dbl-contagion? true :num-result? true :num-args? true :foldable? true}
    ;; comparisons: vacuously true at arity 1 and don't inspect the arg, but
    ;; Scheme's < demands a number even there — cmp1-ops special-cases that.
-   "<"   {:call "jolt-n<"   :value "jolt-lt" :bool? true
+   "<"   {:cmp1? true :arity #(>= % 1) :call "jolt-n<"   :value "jolt-lt" :bool? true
           :dbl "fl<?"  :lng "jolt-l<"  :bd "jbd-lt?" :pure? true :foldable? true}
-   ">"   {:call "jolt-n>"   :value "jolt-gt" :bool? true
+   ">"   {:cmp1? true :arity #(>= % 1) :call "jolt-n>"   :value "jolt-gt" :bool? true
           :dbl "fl>?"  :lng "jolt-l>"  :bd "jbd-gt?" :pure? true :foldable? true}
-   "<="  {:call "jolt-n<="  :value "jolt-le" :bool? true
+   "<="  {:cmp1? true :arity #(>= % 1) :call "jolt-n<="  :value "jolt-le" :bool? true
           :dbl "fl<=?" :lng "jolt-l<=" :bd "jbd-le?" :pure? true :foldable? true}
-   ">="  {:call "jolt-n>="  :value "jolt-ge" :bool? true
+   ">="  {:cmp1? true :arity #(>= % 1) :call "jolt-n>="  :value "jolt-ge" :bool? true
           :dbl "fl>=?" :lng "jolt-l>=" :bd "jbd-ge?" :pure? true :foldable? true}
    "="   {:call "jolt=" :bool? true :arity #(>= % 2)
           :fixed {2 "jolt=2"} :dbl "fl=?" :lng "jolt-l=" :pure? true :foldable? true}
-   "=="  {:dbl "fl=?" :lng "jolt-l="}  ; numeric-only, not a native op
+   "=="  {:cmp1? true :call "jolt-num-equiv" :bool? true :fixed {2 "jolt-num-equiv2"}
+          :dbl "fl=?" :lng "jolt-l="}
    "not=" {:pure? true}                ; not a native op; pure classifier only
    "inc" {:call "jolt-n-inc" :value "jolt-inc" :arity #(= % 1)
           :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
@@ -77,10 +78,10 @@
    "not" {:call "jolt-not" :value "jolt-not-fn" :arity #(= % 1) :bool? true :pure? true}
    "min" {:call "jolt-n-min" :value "jolt-min"
           :dbl "flmin" :lng "jolt-l-min" :bd "jbd-min"
-          :num-result? true :num-args? true :pure? true}
+          :arg1-identity? true :num-result? true :num-args? true :pure? true}
    "max" {:call "jolt-n-max" :value "jolt-max"
           :dbl "flmax" :lng "jolt-l-max" :bd "jbd-max"
-          :num-result? true :num-args? true :pure? true}
+          :arg1-identity? true :num-result? true :num-args? true :pure? true}
    "abs" {:num-result? true :num-args? true :pure? true}  ; overlay fn, not a native op
    ;; no :bd — there is no jbd-mod. The bigdec kind is only assigned to quot/rem
    ;; (passes.numeric bd-result-kind), so a "jbd-mod" here never reached emission;
@@ -101,17 +102,19 @@
    ;; was var-deref + jolt-invoke + the variadic rest-list fold — 29 ns against
    ;; 3.6 for + on the same operands, and the hinted-Clojure idiom libraries
    ;; write (unchecked-inc on a loop counter, unchecked-add on an accumulator) is
-   ;; exactly what paid it. :fixed names the 2-arg entry; :lng keeps the proven-
-   ;; long path on the same WRAPPING helpers (never the raising fx ops); :dbl is
-   ;; the same flonum op as +/-/*: unchecked-* wrap only longs and are ordinary
-   ;; arithmetic on a flonum operand, so a proven-double pair unboxes too.
-   "unchecked-add"      {:call "jolt-unchecked-add" :fixed {2 "jolt-uncadd2"}
+   ;; exactly what paid it. :lng keeps the proven-long path on the same WRAPPING
+   ;; helpers (never the raising fx ops); :dbl is the same flonum op as +/-/*:
+   ;; unchecked-* wrap only longs and are ordinary arithmetic on a flonum operand,
+   ;; so a proven-double pair unboxes too. add/subtract/multiply take exactly two
+   ;; args, as on the JVM, where each has a single [x y] arity; (+ a b c) under
+   ;; *unchecked-math* becomes nested pairs (jolt.analyzer.interop).
+   "unchecked-add"      {:call "jolt-uncadd2" :arity #(= % 2)
                          :lng "jolt-uncadd2" :dbl "fl+"
                          :dbl-contagion? true :num-result? true :num-args? true}
-   "unchecked-subtract" {:call "jolt-unchecked-sub" :fixed {2 "jolt-uncsub2"}
+   "unchecked-subtract" {:call "jolt-uncsub2" :arity #(= % 2)
                          :lng "jolt-uncsub2" :dbl "fl-"
                          :dbl-contagion? true :num-result? true :num-args? true}
-   "unchecked-multiply" {:call "jolt-unchecked-mul" :fixed {2 "jolt-uncmul2"}
+   "unchecked-multiply" {:call "jolt-uncmul2" :arity #(= % 2)
                          :lng "jolt-uncmul2" :dbl "fl*"
                          :dbl-contagion? true :num-result? true :num-args? true}
    "unchecked-inc"      {:call "jolt-uncinc" :arity #(= % 1)
@@ -120,6 +123,40 @@
                          :dbl-contagion? true :num-result? true :num-args? true}
    "unchecked-negate"   {:call "jolt-uncneg" :arity #(= % 1)
                          :dbl-contagion? true :num-result? true :num-args? true}
+   ;; The -int family wraps to 32 bits. Fixed arity only, as on the JVM: any
+   ;; other arity isn't lowered and raises through the var. The result is always
+   ;; an int-range integer, so no :dbl and no contagion.
+   "unchecked-add-int"       {:call "jolt-uncaddi2" :arity #(= % 2) :lng "jolt-uncaddi2"
+                              :num-result? true}
+   "unchecked-subtract-int"  {:call "jolt-uncsubi2" :arity #(= % 2) :lng "jolt-uncsubi2"
+                              :num-result? true}
+   "unchecked-multiply-int"  {:call "jolt-uncmuli2" :arity #(= % 2) :lng "jolt-uncmuli2"
+                              :num-result? true}
+   "unchecked-divide-int"    {:call "jolt-uncdivi2" :arity #(= % 2) :lng "jolt-uncdivi2"
+                              :num-result? true}
+   "unchecked-remainder-int" {:call "jolt-uncremi2" :arity #(= % 2) :lng "jolt-uncremi2"
+                              :num-result? true}
+   "unchecked-inc-int"       {:call "jolt-uncinci" :arity #(= % 1) :num-result? true}
+   "unchecked-dec-int"       {:call "jolt-uncdeci" :arity #(= % 1) :num-result? true}
+   "unchecked-negate-int"    {:call "jolt-uncnegi" :arity #(= % 1) :num-result? true}
+   ;; Their *unchecked-math* twins: private names the analyzer rewrites an -int
+   ;; call to in such a file (jolt.analyzer.interop/unchecked-arith). The ops
+   ;; above cast each operand with RT.intCast's range check, as the JVM compiler
+   ;; does by default; these wrap each operand to 32 bits instead, as its
+   ;; uncheckedIntCast does under *unchecked-math*.
+   "__unchecked-add-int"       {:call "jolt-uncaddi2w" :arity #(= % 2) :lng "jolt-uncaddi2w"
+                                :num-result? true}
+   "__unchecked-subtract-int"  {:call "jolt-uncsubi2w" :arity #(= % 2) :lng "jolt-uncsubi2w"
+                                :num-result? true}
+   "__unchecked-multiply-int"  {:call "jolt-uncmuli2w" :arity #(= % 2) :lng "jolt-uncmuli2w"
+                                :num-result? true}
+   "__unchecked-divide-int"    {:call "jolt-uncdivi2w" :arity #(= % 2) :lng "jolt-uncdivi2w"
+                                :num-result? true}
+   "__unchecked-remainder-int" {:call "jolt-uncremi2w" :arity #(= % 2) :lng "jolt-uncremi2w"
+                                :num-result? true}
+   "__unchecked-inc-int"       {:call "jolt-uncinciw" :arity #(= % 1) :num-result? true}
+   "__unchecked-dec-int"       {:call "jolt-uncdeciw" :arity #(= % 1) :num-result? true}
+   "__unchecked-negate-int"    {:call "jolt-uncnegiw" :arity #(= % 1) :num-result? true}
    ;; collections
    "vector"      {:call "jolt-vector"}
    "hash-map"    {:call "jolt-hash-map-fn"}
@@ -133,6 +170,14 @@
    ;; on every entry. Cheaper than get too — straight to the slot, no type
    ;; cascade. (records.ss jrec-field / clojure.core/__deftype-field.)
    "__deftype-field" {:call "jrec-field" :arity #(= % 2) :pure? true}
+   ;; The same reads with the field's place in the type, [index field-count], as
+   ;; the deftype macro now writes them; the back end open-codes them as the slot
+   ;; accessor inside a def (backend_scheme.clj emit-deftype-slot-read), and this
+   ;; is the call everywhere else. An immutable field's read is pure; a mutable
+   ;; field's live read and the write are not.
+   "__deftype-slot" {:call "jrec-slot-read" :arity #(= % 4) :pure? true}
+   "__deftype-mutable-slot" {:call "jrec-slot-read" :arity #(= % 4)}
+   "__deftype-slot-set!" {:call "jrec-slot-write!" :arity #(= % 5)}
    "nth"         {:call "jolt-nth"     :arity #(or (= % 2) (= % 3))}
    "count"       {:call "jolt-count"   :arity #(= % 1) :num-result? true}
    "assoc"       {:call "jolt-assoc"   :arity #(and (>= % 3) (odd? %))
@@ -143,9 +188,39 @@
    ;; else to clojure.core/find-other, so it is only the 2-arity call form; a
    ;; value-position `find` still resolves to the overlay var.
    "find"        {:call "jolt-find2"  :arity #(= % 2) :inline-only? true}
+   ;; The two halves of every `lazy-seq` form (00-syntax.clj): the node over the
+   ;; thunk, and the body's answer as a seq. Not public names -- the macro's
+   ;; expansion is their only caller -- so nothing rebinds them, and through their
+   ;; vars they cost a deref and a generic invoke each, on every element of every
+   ;; lazy-seq walk (lazy-bridge.ss).
+   "make-lazy-seq" {:call "jolt-make-lazy-seq/once" :arity #(= % 1)}
+   "coll->cells"   {:call "jolt-coll->cells" :arity #(= % 1)}
+   ;; Asked of every element by the lazy-seq fns that keep a chunked source
+   ;; chunked (keep, keep-indexed, ...); through the var it cost a deref and a
+   ;; generic invoke each time. The overlay's placeholder (21-coll.clj) still binds
+   ;; the var until post-prelude.ss re-asserts it.
+   "chunked-seq?"  {:call "na-chunked-seq?" :arity #(= % 1) :bool? true :pure? true}
+   ;; doseq's chunk walk (00-syntax.clj, natives-transduce.ss): its expansion is
+   ;; their only caller, so nothing rebinds them, and through their vars each
+   ;; step would pay a deref and a generic invoke
+   "__chunk-vec"   {:call "doseq-chunk-vec" :arity #(= % 1)}
+   "__chunk-start" {:call "doseq-chunk-start" :arity #(= % 1) :num-result? true}
+   "__chunk-end"   {:call "doseq-chunk-end" :arity #(= % 1) :num-result? true}
+   "__chunk-after" {:call "doseq-chunk-after" :arity #(= % 1)}
+   "__chunk-nth"   {:call "doseq-chunk-nth" :arity #(= % 2)}
    "empty?"      {:call "jolt-empty?"   :arity #(= % 1) :bool? true}
    "peek"        {:call "jolt-peek"    :arity #(= % 1)}
    "pop"         {:call "jolt-pop"     :arity #(= % 1)}
+   ;; deref is deliberately NOT here. A lowered op bypasses its var for good, and
+   ;; clojure.core/deref is a var libraries rebind: glimmer.ratom replaces it so
+   ;; @ tracks a reactive cell that is no atom, and delegates to the captured
+   ;; original for everything else — which is what the JVM's plain var call
+   ;; lets it do. Lowered, every @ in a built app called jolt-deref past the
+   ;; rebind and died with "cannot be cast to java.util.concurrent.Future". The
+   ;; atom-first case-lambda in atoms.ss is where @ on an atom is cheap; a built
+   ;; app still direct-calls it as an unlinked seed var (host-contract.ss
+   ;; seed-callable?, root hoisted at load), so what a site pays here is the
+   ;; var-cell deref + invoke of `jolt run` only.
    ;; Java arrays: the hot 1-dim forms lower to the native array-aware ops
    ;; (aget->jolt-nth, alength->jolt-count) and a write helper (aset->jolt-aset3),
    ;; skipping the clojure.core overlay's var-deref + reduce/seq alloc. Multi-dim
@@ -188,6 +263,11 @@
    "identity" {:call "jolt-identity" :value "jolt-identity-fn" :arity #(= % 1)}
    "nil?"     {:call "jolt-nil?"   :value "jolt-nil?-fn"   :arity #(= % 1) :bool? true :pure? true}
    "some?"    {:call "jolt-some?"  :value "jolt-some?-fn"  :arity #(= % 1) :bool? true :pure? true}
+   ;; double? is flonum? (host/chez/predicates.ss). Native, like nil?/some?, because
+   ;; the numeric pass narrows a local it tests to :double and runs unsafe fl ops
+   ;; on it in the guarded branch (jolt.passes.fold/truthy-type-tests): the test
+   ;; must be the host predicate, not whatever the var holds.
+   "double?"  {:call "jolt-double?" :arity #(= % 1) :bool? true :pure? true}
    ;; the reference inlines identical? (:inline -> Util/identical); a var call
    ;; here cost ~100ns per use in cell-less seed code (true?/false?/boolean?).
    "identical?" {:call "jolt-identical?" :value "jolt-identical?-fn" :arity #(= % 2) :bool? true :pure? true}
@@ -248,13 +328,13 @@
   (into {} (keep (fn [[op spec]] (when (:bd spec) [op (:bd spec)]))) op-registry))
 
 ;; jolt's comparison ops are vacuously true at arity 1 and DON'T inspect the arg
-;; (< > <= >=: a :bool? :dbl op with no fixed :arity — that excludes =, and the
-;; predicates, which lack :dbl); Scheme's < demands a number even at arity 1.
+;; (< > <= >= ==, marked :cmp1?; = is not one of them); Scheme's < demands a
+;; number even at arity 1. They are marked rather than told apart by a missing
+;; :arity: each now has one, so (<) reaches the var and its ArityException names
+;; clojure.core/< as the reference's does.
 (def cmp1-ops
-  (into #{} (keep (fn [[_ spec]]
-                    (when (and (:bool? spec) (:dbl spec) (not (:arity spec)))
-                      (:call spec)))
-                  op-registry)))
+  (into #{} (keep (fn [[_ spec]] (when (:cmp1? spec) (:call spec))))
+        op-registry))
 
 ;; Every bare Scheme identifier the registry drives the back end to emit — each
 ;; :call/:dbl/:lng/:value/:bd name plus each :fixed helper. The back end unions
@@ -274,8 +354,14 @@
 
 ;; types/dbl-arith-ops: arithmetic ops that yield a flonum under double contagion.
 (def dbl-arith-ops (keys-with :dbl-contagion?))
-;; lattice/num-ret-fns: ops whose result is provably a number.
+;; lattice/num-ret-fns: ops whose result is provably a number — at arity 2 and up
+;; for the arg1-identity ops below.
 (def num-result-ops (keys-with :num-result?))
+;; Ops whose 1-arg call answers its argument unchanged, number or not, as the
+;; JVM's do: (+ nil) and (* nil) are nil, (min "s") is "s". So at arity 1 the
+;; result has the argument's type (not :num), and a non-number argument is no
+;; error for the checker. Found by the return-type gate (test/chez/rettype-test.ss).
+(def arg1-identity-ops (keys-with :arg1-identity?))
 ;; check/num-ops: ops that require every argument to be a number.
 (def num-arg-ops (keys-with :num-args?))
 ;; inline/pure-fns: pure AND total ops (a fold may duplicate or discard them).

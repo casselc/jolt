@@ -29,6 +29,88 @@
 (check "{:a 1 :b 2}" "{:a 1, :b 2}")
 (check "(conj [1 2] 3)" "[1 2 3]")
 (check "(assoc {:a 1} :b 2)" "{:a 1, :b 2}")
+;; The compiler proof names the shared pmap dispatch arm. A custom driver can
+;; retain an earlier version and return its own Reduced value.
+(let* ((prove (var-deref "jolt.passes.facts" "reducer-confinement-at"))
+       (unit ((var-deref "jolt.backend-scheme" "current-unit")))
+       (source "(fn [m] (reduce-kv (fn [a k v] (assoc a k v)) {} m))")
+       (ir (jolt-ce-analyze (make-analyze-ctx "user") (jolt-ce-read source)))
+       (path (jolt-vector (keyword #f "arities") 0 (keyword #f "body")))
+       (proof (prove unit ir path (keyword #f "opaque-accumulator-frames")))
+       (guard-spec (jolt-get proof (keyword #f "guard")))
+       (custom (jolt-compile-eval
+                 "(reify clojure.lang.IKVReduce
+                    (kvreduce [_ f seed]
+                      (let [old (f seed :a 1)] (reduced [seed old (f old :b 2)]))))" "user"))
+       (run (jolt-compile-eval source "user"))
+       (result (jolt-invoke run custom)))
+  (unless (and (jolt-nil? (prove unit ir path))
+               (equal? "pmap?" (jolt-get guard-spec (keyword #f "predicate")))
+               (pmap? (jolt-invoke run (jolt-compile-eval "{:a 1}" "user")))
+               (not (pmap? custom))
+               (jolt-reduced? result)
+               (string=? "[{} {:a 1} {:a 1, :b 2}]" (jolt-pr-readable (jolt-reduced-val result))))
+    (printf "  FAIL   reduce-kv native guard and custom traversal\n")
+    (set! failures (+ failures 1))))
+
+;; The native host can see the previous map through an opaque callable, even
+;; though Gambit's public jolt.debug frames are empty.
+(let* ((a (keyword #f "a"))
+       (b (keyword #f "b"))
+       (source "(fn [f m] (reduce-kv (fn [acc k v] (assoc acc k (f k))) {} m))")
+       (input (jolt-compile-eval "(array-map :a 1 :b 2)" "user")))
+  (define (previous-map cont)
+    (let frames ((fr cont))
+      (if (not fr)
+          jolt-nil
+          (let slots ((i (##continuation-fs fr)))
+            (if (= i 0)
+                (frames (##continuation-next fr))
+                (let ((x (and (##continuation-slot-live? fr i) (##continuation-ref fr i))))
+                  (if (and (pmap? x) (= 1 (pmap-cnt x)) (eqv? 1 (jolt-get x a)))
+                      x
+                      (slots (- i 1)))))))))
+  (define (step k) (if (eq? a k) 1 (##continuation-capture previous-map)))
+  (for-each
+    (lambda (optimize?)
+      (set-optimize! optimize?)
+      (set-direct-link-flag! optimize?)
+      (let* ((ctx (make-analyze-ctx "user"))
+             (ir (jolt-ce-run-passes (jolt-ce-analyze ctx (jolt-ce-read source)) ctx))
+             (unit ((var-deref "jolt.backend-scheme" "current-unit")))
+             (path (jolt-vector (keyword #f "arities") 0 (keyword #f "body")))
+             (proof ((var-deref "jolt.passes.facts" "reducer-confinement-at") unit ir path))
+             (run (jolt-compile-eval source "user"))
+             (result (jolt-invoke run step input)))
+        (unless (and (jolt-nil? proof) (string=? "{:a 1}" (jolt-pr-readable (jolt-get result b))))
+          (printf "  FAIL   Gambit native frames, optimize=~a\n" optimize?)
+          (set! failures (+ failures 1)))))
+    '(#f #t))
+  (set-optimize! #f)
+  (set-direct-link-flag! #f))
+
+(check "(let [source (apply array-map (interleave [:a :b :c :d :e :f :g :h :i] (range 9)))
+              p (reduce-kv (fn [a k v] (assoc a k v)) {} source)
+              t (persistent! (reduce-kv assoc! (transient {}) source))]
+          [(= p t) (= clojure.lang.PersistentArrayMap (class p))
+           (= clojure.lang.PersistentHashMap (class t)) (= (keys p) (keys t))])"
+       "[true true true false]")
+(check "(let [s (with-meta (set (range 128)) {:tag :left})
+               r (reduce disj s [13 35 57])
+               d (clojure.set/difference s r)]
+          [(= d (jolt.host/try-set-difference s r disj))
+           (= #{13 35 57} d) (count d) (meta d)])"
+       "[true true 3 {:tag :left}]")
+(check "(let [s (set (range 128)) bigger (conj s :extra) seen (atom [])
+               keep (fn [acc key] (swap! seen conj key) acc)]
+          (with-redefs [disj keep]
+            (let [same (clojure.set/difference s s)
+                  same-trace @seen
+                  _ (reset! seen [])
+                  larger (clojure.set/difference s bigger)]
+              [(identical? s same) (identical? s larger)
+               (= (vec s) same-trace @seen)])))"
+       "[true true true]")
 ;; lazy seqs + HOFs through the prelude
 (check "(map inc [1 2 3])" "(2 3 4)")
 (check "(->> (range 100) (filter odd?) (map #(* % %)) (reduce +))" "166650")
@@ -53,7 +135,7 @@
 (check "(defrecord Pt [x y])" "#'user/map->Pt")
 (check "(:x (->Pt 3 4))" "3")
 (check "(pr-str (->Pt 1 2))" "\"#user.Pt{:x 1, :y 2}\"")
-(check "(defprotocol Shape (perim [s]))" "#'user/perim")
+(check "(defprotocol Shape (perim [s]))" "Shape")
 (check "(defrecord Sq [w] Shape (perim [s] (* 4 (:w s))))" "nil")
 (check "(perim (->Sq 5))" "20")
 ;; multimethods
@@ -81,8 +163,10 @@
                       " (first [_] (first v)) (next [_] (next (seq v))) (more [_] (rest (seq v)))"
                       " (count [_] (count v)) (equiv [_ o] (= (seq v) o)) (empty [_] nil)"
                       " (cons [_ o] (cons o (seq v))))"
-                      " [(pr-str (->Psq [1 2 3])) (str (->Psq [1 2 3]))])")
-       "[\"(1 2 3)\" \"(1 2 3)\"]")
+                      " [(pr-str (->Psq [1 2 3])) (clojure.string/replace (str (->Psq [1 2 3])) #\"@[0-9a-f]+\" \"@H\")])")
+       ;; str is toString, which a deftype implementing ISeq does not override:
+       ;; Object's Class@hash, as on the JVM
+       "[\"(1 2 3)\" \"user.Psq@H\"]")
 ;; the runtime target must never emit chez unsafe spellings
 (check "(count \"gambit\")" "6")
 
@@ -111,6 +195,161 @@
        "\"class clojure.lang.ArityException\"")
 (check "(str (class 1))" "\"class java.lang.Long\"")
 
+;; ---- jolt-cw2p: the names the boot had lost since 2026-09-02 ------------------
+;; Every row here died on an unbound global or an unbound var while the gate sat
+;; outside ci. gambitunbound / gambitvars pin the names statically; these pin
+;; the paths.
+
+;; Gambit's case-lambda miscompiles the two-clause (fixed n / variadic n) fn —
+;; the emitter merges it on this target (backend_scheme.clj emit-fn), in the
+;; seed (bit-and) and in eval'd code (f2), under jolt-apply's boxed rest too.
+(check "(bit-and 12 10)" "8")
+(check "(bit-or 1 2 4)" "7")
+(check "(do (defn f2 ([x y] [x y]) ([x y & more] [x y more])) [(f2 1 2) (f2 1 2 3) (apply f2 1 2 [3 4]) (apply f2 1 [2])])"
+       "[[1 2] [1 2 (3)] [1 2 (3 4)] [1 2]]")
+;; the same pair declared variadic-first: the emitter orders the fixed clause
+;; ahead of the variadic one before the merge reads them by position
+(check "(do (defn f3 ([x y & more] [x y more]) ([x y] [x y])) [(f3 1 2) (f3 1 2 3) (apply f3 1 [2]) (apply f3 1 2 [3 4])])"
+       "[[1 2] [1 2 (3)] [1 2] [1 2 (3 4)]]")
+;; for-all / real->flonum (prelude-shims), the chunk builder (natives-transduce.ss)
+(check "(seq (chunk-first (seq (vec (range 40)))))"
+       "(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)")
+(check "(* 2 1.5)" "3.0")
+;; the hash caches (hasheq.ss mirrors) and Object.hashCode parity (natives-misc.ss)
+(check "(hash [1 2 3])" "736442005")
+(check "(hash (map inc [1 2]))" "-1504369821")
+(check "[(.hashCode :a) (.hashCode (quote a/b)) (.hashCode \"ab\")]" "[1013910569 -1640525104 3105]")
+(check "(defrecord Q [a])" "#'user/map->Q")
+(check "(= (hash (->Q 1)) (hash (->Q 1)))" "true")
+;; rt-core: indexOf/lastIndexOf on the kernel's own search, object monitors, the
+;; ns-cells index ns.ss reads, proc-name-of for (class a-fn)
+(check "[(.indexOf \"hello\" \"l\") (.indexOf \"hello\" \"l\" 3) (.lastIndexOf \"hello\" \"l\") (.indexOf \"hello\" \\l)]" "[2 3 3 2]")
+;; a code no string holds answers -1, as on the JVM (integer->char refuses it)
+(check "(let [s \"abc\"] [(.indexOf s (int 0xD800)) (.indexOf s 0x110000) (.indexOf s -1) (.lastIndexOf s (int 0xDFFF)) (.indexOf s (int 98))])" "[-1 -1 -1 -1 1]")
+(check "(locking :x 1)" "1")
+(check "(count (ns-publics (quote clojure.set)))" "12")
+(check "(str (find-var (quote clojure.core/print-method)))" "\"#'clojure.core/print-method\"")
+;; java/class-model.ss (shared with Chez): the class model core's predicates and isa? read
+(check "[(isa? Long Number) (seqable? 1) (ifn? :a) (class? String) (instance? String \"a\")]"
+       "[true false true true true]")
+(check "(count (supers Long))" "4")
+(check "(do (defmulti m1 (fn [x] (class x))) (defmethod m1 Number [x] :num) (m1 1))" ":num")
+;; the prelude's own (import '(clojure.lang … Sequential …)) binds under
+;; clojure.core now that the boot brackets the prelude in that namespace
+(check "(instance? Sequential (eduction (map inc) [1 2]))" "true")
+(check "(seq (eduction (map inc) [1 2]))" "(2 3)")
+;; host-new builds the typed throwable every core throw site constructs
+(check "(try (zero? \"a\") (catch ClassCastException e (ex-message e)))"
+       "\"class java.lang.String cannot be cast to class java.lang.Number\"")
+;; with-open's close seam, the printer's *out* default, the eval'd-code twins of
+;; the spliced predicates (a catch clause reads jolt-truthy? as a function)
+(check "(with-open [r (reify java.io.Closeable (close [_] nil))] 1)" "1")
+(check "(with-out-str (print \"hi\"))" "\"hi\"")
+(check "(try (throw (ex-info \"x\" {})) (catch Exception e :caught))" ":caught")
+;; A DIVERGENCE this target documents rather than hides: a \\p{…} class is a
+;; PatternSyntaxException (no Unicode categories here; Chez matches).
+(check "(try (re-pattern \"\\\\p{L}\") (catch Exception e (str (class e))))"
+       "\"class java.util.regex.PatternSyntaxException\"")
+
+;; ---- the seed's own statics and constructors (host-statics.ss) ---------------
+;; Every Class/member the seed emits resolves (make gambitstatics); these rows
+;; run the paths behind them. parse-long is Long/parseLong with the throw
+;; caught, munge/demunge are the Compiler statics compile-eval.ss registers,
+;; pprint and cl-format build into a StringBuilder (java/string-builder.ss,
+;; shared with Chez), and (Object.) is the fresh-identity sentinel.
+(check "[(parse-long \"42\") (parse-long \"x\") (parse-long \"-7\")]" "[42 nil -7]")
+(check "(try (Long/parseLong \"zz\") (catch NumberFormatException e (ex-message e)))"
+       "\"For input string: \\\"zz\\\"\"")
+(check "[(munge \"a-b?\") (clojure.lang.Compiler/demunge \"a_b_QMARK_\")]" "[\"a_b_QMARK_\" \"a-b?\"]")
+(check "[(Math/floor 2.5) (Math/abs -3) (String/join \",\" [\"a\" \"b\"]) (Character/isWhitespace \\space) (clojure.lang.Util/equiv 1 1)]"
+       "[2.0 3 \"a,b\" true true]")
+;; java.lang.Math and clojure.math are math.ss, shared with Chez; number
+;; printing is number-print.ss, also shared (a subnormal prints its two nearest
+;; digits, as Double.toString does).
+(check "[(clojure.math/sqrt 16) (clojure.math/next-up 1.0) (clojure.math/ulp 1.0) (str (clojure.math/copy-sign 1.0 -0.0)) (clojure.math/IEEE-remainder 11.0 3.0) (clojure.math/get-exponent 1024.5)]"
+       "[4.0 1.0000000000000002 2.220446049250313E-16 \"-1.0\" -1.0 10]")
+(check "[(try (clojure.math/add-exact 9223372036854775807 1) (catch ArithmeticException e (ex-message e))) (Math/multiplyExact 6 7) (str (Math/min -0.0 0.0)) (Math/signum -2.5)]"
+       "[\"long overflow\" 42 \"-0.0\" -1.0]")
+(check "[(Double/doubleToLongBits 1.5) (str (Double/longBitsToDouble 1)) (Float/floatToIntBits 0.1) (str 9.9E-324)]"
+       "[4609434218613702656 \"4.9E-324\" 1036831949 \"9.9E-324\"]")
+(check "[(= (class (Object.)) Object) (identical? (Object.) (Object.)) (System/getProperty \"line.separator\")]"
+       "[true false \"\\n\"]")
+(check "(let [sb (StringBuilder.)] (.append sb \"a\") (.append sb 1) (.append sb \\c) (str sb))" "\"a1c\"")
+(check "(let [sb (StringBuilder. \"abc\")] [(.length sb) (.charAt sb 1) (str (.reverse sb)) (count sb) (instance? CharSequence sb)])"
+       "[3 \\b \"cba\" 3 true]")
+(check "(with-out-str (clojure.pprint/pprint {:a [1 2] :b \"x\"}))" "\"{:a [1 2], :b \\\"x\\\"}\\n\"")
+(check "(clojure.pprint/cl-format nil \"~5d|~a|~{~a~^,~}\" 42 :x [1 2 3])" "\"   42|:x|1,2,3\"")
+;; code-dispatch's table: pprint-if is a top-level formatter with a numeric
+;; param (~1I), compiled while the seed prelude loads; an instance? miss there
+;; once hit an unbound host fn and the def was dropped
+(check "(binding [clojure.pprint/*print-right-margin* 24] (with-out-str (clojure.pprint/with-pprint-dispatch clojure.pprint/code-dispatch (clojure.pprint/pprint '(defn f [x] (if (pos? x) (inc x) (dec x)))))))" "\"(defn \\n  f\\n  [x]\\n  (if\\n    (pos? x)\\n    (inc x)\\n    (dec x)))\\n\"")
+(check "(clojure.pprint/cl-format nil \"~,2f\" 3.14159)" "\"3.14\"")
+(check "(with-out-str (clojure.pprint/print-table [{:a 1 :b 2}]))"
+       "\"\\n| :a | :b |\\n|----+----|\\n|  1 |  2 |\\n\"")
+;; java/class-model.ss (shared with Chez): the Class object's own methods and
+;; the JVM's three spellings of a class
+(check "[(.getName (class 1)) (.getSimpleName String) (.isInterface Sequential) (str (.getSuperclass Long))]"
+       "[\"java.lang.Long\" \"String\" true \"class java.lang.Number\"]")
+(check "[(str (class [])) (str Sequential) (pr-str Long)]"
+       "[\"class clojure.lang.PersistentVector\" \"interface clojure.lang.Sequential\" \"java.lang.Long\"]")
+;; java/byte-buffer.ss (shared with Chez): ByteBuffer over a bytevector — the
+;; widths, byte order, the exact-arithmetic float codecs, views, the JDK's
+;; exceptions and value semantics, and compact's in-place block move
+(check "(let [b (java.nio.ByteBuffer/allocate 16)] (.putInt b 258) (.putDouble b 1.5) (.flip b) [(.getInt b) (.getDouble b) (.remaining b)])"
+       "[258 1.5 0]")
+(check "(let [b (.order (java.nio.ByteBuffer/allocate 4) java.nio.ByteOrder/LITTLE_ENDIAN)] (.putInt b 1) (.rewind b) [(.get b) (.get b 1) (str (.order b))])"
+       "[1 0 \"LITTLE_ENDIAN\"]")
+(check "(let [b (java.nio.ByteBuffer/allocate 4)] (.putFloat b 0.1) [(.getFloat b 0) (.getInt b 0)])"
+       "[0.1 1036831949]")
+(check "[(str (java.nio.ByteBuffer/allocate 2)) (.getName (class (java.nio.ByteBuffer/allocateDirect 1))) (instance? java.nio.Buffer (java.nio.ByteBuffer/allocate 1))]"
+       "[\"java.nio.HeapByteBuffer[pos=0 lim=2 cap=2]\" \"java.nio.DirectByteBuffer\" true]")
+(check "(let [b (java.nio.ByteBuffer/allocate 8) i (.asIntBuffer b)] (.put i 1 7) [(.getInt b 4) (str (.asCharBuffer (doto (java.nio.ByteBuffer/allocate 4) (.putChar \\h) (.putChar \\i) .flip)))])"
+       "[7 \"hi\"]")
+(check "[(try (.getInt (java.nio.ByteBuffer/allocate 2)) (catch java.nio.BufferUnderflowException e :underflow)) (try (.put (.asReadOnlyBuffer (java.nio.ByteBuffer/allocate 1)) (byte 1)) (catch java.nio.ReadOnlyBufferException e :read-only))]"
+       "[:underflow :read-only]")
+(check "[(= (java.nio.ByteBuffer/allocate 2) (java.nio.ByteBuffer/allocate 2)) (.hashCode (doto (java.nio.ByteBuffer/allocate 2) (.put (byte 1)) .flip)) (compare (doto (java.nio.ByteBuffer/allocate 1) (.put 0 (byte 5))) (java.nio.ByteBuffer/allocate 1))]"
+       "[true 32 5]")
+(check "(let [b (java.nio.ByteBuffer/allocate 4)] (.putInt b 16909060) (.flip b) (.get b) (.compact b) [(.position b) (.get b 0) (.get b 2)])"
+       "[3 2 4]")
+;; a StringCharBuffer needs no array, so CharBuffer/wrap of a string is here too
+(check "(let [s (java.nio.CharBuffer/wrap \"hi\") v (.asCharBuffer (doto (java.nio.ByteBuffer/allocate 4) (.putChar \\h) (.putChar \\i) .flip))] [(= s v) (.hashCode s) (str (.subSequence s 1 2)) (.getName (class s)) (.isReadOnly s)])"
+       "[true 4320 \"i\" \"java.nio.StringCharBuffer\" true]")
+
+;; java/tree-map.ss + java/jutil-colls.ss (shared with Chez): a TreeMap over
+;; clojure.core's sorted map, its live views, TreeSet, the Comparator statics,
+;; and the java.util.Map seam (=, pr, str, reduce-kv). Values from the Chez build.
+(check "(let [m (java.util.TreeMap. {:c 3 :a 1 :b 2})] [(vec (keys m)) (str m) (pr-str m) (.firstKey m) (.floorKey m :bb) (vec (keys (.headMap m :b true)))])"
+       "[[:a :b :c] \"{:a=1, :b=2, :c=3}\" \"{:a 1, :b 2, :c 3}\" :a :b [:a :b]]")
+(check "(let [m (java.util.TreeMap. >) d (.descendingMap m)] (.put m 1 :a) (.put d 3 :c) [(vec (keys m)) (vec (keys d)) (count m) (get m 3) (try (.put (.headMap m 2) 0 :x) (catch IllegalArgumentException e :iae))])"
+       "[[3 1] [1 3] 2 :c :iae]")
+(check "(let [s (java.util.TreeSet. (java.util.Comparator/reverseOrder))] (.addAll s [1 3 2]) [(vec s) (.first s) (vec (.headSet s 2)) (= s #{1 2 3}) (str s)])"
+       "[[3 2 1] 3 [3] true \"[3, 2, 1]\"]")
+(check "[(try (.put (java.util.TreeMap.) nil 1) (catch NullPointerException e :npe)) (try (let [m (java.util.TreeMap.)] (.put m :a 1) (.put m \"b\" 2)) (catch ClassCastException e :cce)) (= (java.util.TreeMap. {:a 1}) {:a 1}) (reduce-kv (fn [a k v] (conj a k v)) [] (java.util.TreeMap. {2 :b 1 :a}))]"
+       "[:npe :cce true [1 :a 2 :b]]")
+
+(check "(let [m (java.util.TreeMap. {:a 1 :b 2})] (doseq [e (.entrySet m)] (.setValue e (* 10 (val e)))) [(str m) (str (first m)) (into {} m) (try (.setValue (.firstEntry m) 0) (catch UnsupportedOperationException e :uoe))])"
+       "[\"{:a=10, :b=20}\" \":a=10\" {:a 10, :b 20} :uoe]")
+
+;; ---- library value seams: __register-compare! / __register-class! ------------
+;; jolt-lang/time registers its java.time values through these at load; both
+;; were unbound here, so its install-seams! died on the first one. A tagged
+;; table stands in for a library value: it orders through the compare arm,
+;; answers (class x) through the class arm, and dispatches a protocol extended
+;; to a class its tags-fn reports.
+(check "[(jolt.host/profile-instrument! true) (jolt.host/profile-instrument! false) (jolt.host/profile-instrumenting?) (jolt.host/profile-sites) (count (jolt.host/profile-stats))]" "[false true false [] 7]")
+(check "[(jolt.host/sample-start! 1000000 8) (jolt.host/sampling?) (jolt.host/sample-stop!) (jolt.host/sample-read)]" "[false false nil [0 []]]")
+(check "(do (defn spt? [x] (= :spt (jolt.host/ref-get x :tag))) (defn spt [n] (doto (jolt.host/tagged-table :spt) (jolt.host/ref-put! :tag :spt) (jolt.host/ref-put! :n n))) :ok)" ":ok")
+(check "(clojure.core/__register-compare! (fn [a b] (or (spt? a) (spt? b))) (fn [a b] (compare (jolt.host/ref-get a :n) (jolt.host/ref-get b :n))))" "nil")
+(check "[(compare (spt 1) (spt 2)) (compare (spt 2) (spt 2)) (mapv #(jolt.host/ref-get % :n) (sort [(spt 3) (spt 1) (spt 2)]))]"
+       "[-1 0 [1 2 3]]")
+(check "(clojure.core/__register-class! spt? (fn [_] \"my.Spt\") (fn [_] [\"my.Spt\" \"my.Shape\"]))" "nil")
+(check "(do (defprotocol SptName (spt-name [x])) (extend-protocol SptName my.Shape (spt-name [x] :shape)) [(str (class (spt 1))) (spt-name (spt 1))])"
+       "[\"class my.Spt\" :shape]")
+;; the ctor/statics halves of the same library surface (jolt/time/*.clj call
+;; __register-class-statics! at the top level)
+(check "[(clojure.core/__register-class-statics! \"my.SptUtil\" {\"twice\" (fn [x] (* 2 x)) \"ZERO\" 0}) (clojure.core/__register-class-ctor! \"my.SptBox\" (fn [x] [:box x]))]" "[nil nil]")
+(check "[(my.SptUtil/twice 21) my.SptUtil/ZERO (my.SptBox. 1)]" "[42 0 [:box 1]]")
+
 ;; a ^double-hinted fn compiles WITHOUT #3% in the emitted text (the R9
 ;; target-prims table at :gambit maps the unsafe prefix to "")
 (let ((scm (jolt-analyze-emit-form
@@ -122,6 +361,112 @@
       (begin (printf "  FAIL   ^double emission contains #3%\n")
              (set! failures (+ failures 1)))
       (printf "  ok     ^double emission carries no #3% (target-prims :gambit)\n")))
+
+;; a cast on a proven double takes the inline window + flonum->fixnum (the
+;; back end's :fl-arg branch); the emitted fl>=?/fl<=? and flonum->fixnum
+;; are prelude-shims names on this host. Edges: the window keeps the cast's
+;; results, out of it the runtime cast still answers.
+(check "(let [f (fn [^double d] (long d)) i (fn [^double d] (int d)) c (fn [^double d] (char d)) u (fn [^double d] (unchecked-int d)) m (fn [t] (try (t) (catch IllegalArgumentException e (ex-message e))))] [(f 2.9) (f -2.9) (f 1.152921504606847E18) (f ##NaN) (i 2147483647.0) (m (fn [] (i 2147483647.9))) (int (c 55295.0)) (int (c 55296.0)) (u 4294967296.5)])"
+       "[2 -2 1152921504606846976 0 2147483647 \"Value out of range for int: 2.1474836479E9\" 55295 55296 2147483647]")
+
+;; outside the window a primitive double takes the cast's -prim entry and a boxed
+;; one the helper: RT's two overloads differ on NaN and on a fractional edge.
+(check "(let [b (fn [^double d] (byte d)) c (fn [^double d] (char d)) m (fn [t] (try (t) (catch IllegalArgumentException e (ex-message e))))] [(m (fn [] (b ##NaN))) (m (fn [] (b 127.9))) (m (fn [] (c ##NaN))) (byte (identity ##NaN)) (byte (identity 127.9)) (m (fn [] (byte (identity ##Inf)))) (m (fn [] (byte (float ##NaN))))])"
+       "[\"Value out of range for byte: NaN\" \"Value out of range for byte: 127.9\" \"Value out of range for char: NaN\" 0 127 \"Value out of range for long: Infinity\" \"Value out of range for byte: NaN\"]")
+
+;; a def that shadows a clojure.core name compiles, and warns on stderr the way
+;; the JVM does. The warning goes through *err*, whose default is a port-writer
+;; jhost with no host methods on this target: dispatching write on it threw, so
+;; every such def failed to compile here (ns.ss ns-err-println).
+(let* ((ep (open-output-string))
+       (v (parameterize ((current-error-port ep))
+            (guard (e (#t "THREW"))
+              (jolt-pr-readable (jolt-compile-eval "(defn vals [] 1)" "user")))))
+       (err (get-output-string ep))
+       (want "WARNING: vals already refers to: #'clojure.core/vals in namespace: user, being replaced by: #'user/vals\n"))
+  (if (and (string=? v "#'user/vals") (string=? err want))
+      (printf "  ok     (defn vals [] 1) => ~a, warned on stderr\n" v)
+      (begin (printf "  FAIL   (defn vals [] 1): got ~s with stderr ~s\n" v err)
+             (set! failures (+ failures 1)))))
+(check "(vals)" "1")
+
+;; jolt.ffi/pointer-fn has no gambit lowering (no ffi tier here): the binding
+;; defines, scalar or by-value, and calling it raises an exception jolt can
+;; catch, naming the form and the target. Not a Chez capture: on Chez the same
+;; call through a NULL pointer raises NullPointerException instead.
+(check "(def pf (jolt.ffi/__cfn-pointer [:int64] :int64))" "#'user/pf")
+(check "(def pb (jolt.ffi/__cfn-pointer [[:by-value [:struct [[:a :int]]]]] :int64))" "#'user/pb")
+(check "(try (pf 1 2) (catch Throwable t (ex-message t)))"
+       "\"jolt.ffi/pointer-fn: ffi is unsupported on the gambit target\"")
+(check "(try (pb 1 2) (catch UnsupportedOperationException t (ex-message t)))"
+       "\"jolt.ffi/pointer-fn: ffi is unsupported on the gambit target\"")
+
+;; A by-value jolt.ffi callback has no gambit lowering (no ffi tier here, and no
+;; define-ftype): making one raises an exception jolt can catch, naming the form
+;; and the target, for a struct argument and a struct result alike. Not a Chez
+;; capture: on Chez the same forms build a callback.
+(check "(try (jolt.ffi/__ccallable (fn [p] 0) [[:by-value [:struct [[:a :int]]]]] :int) (catch UnsupportedOperationException t (ex-message t)))"
+       "\"jolt.ffi/foreign-callable: ffi is unsupported on the gambit target\"")
+(check "(try (jolt.ffi/__ccallable (fn [d] nil) [:int] [:by-value [:struct [[:a :int]]]]) (catch Throwable t (ex-message t)))"
+       "\"jolt.ffi/foreign-callable: ffi is unsupported on the gambit target\"")
+
+;; A host call on a receiver whose class the compiler knows casts its argument
+;; at the call site with the checkcast's wording; one through an untyped local
+;; reaches the method, which refuses with Class.cast's (records-interop.ss).
+(check "(try (let [e (Exception. \"o\")] (.addSuppressed e \"s\")) (catch ClassCastException c (ex-message c)))"
+       "\"class java.lang.String cannot be cast to class java.lang.Throwable (java.lang.String and java.lang.Throwable are in module java.base of loader 'bootstrap')\"")
+(check "(try ((fn [e x] (.addSuppressed e x)) (Exception. \"o\") \"s\") (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.String to java.lang.Throwable\"")
+(check "(try (.compareTo \"a\" 1) (catch ClassCastException c (ex-message c)))"
+       "\"class java.lang.Long cannot be cast to class java.lang.String (java.lang.Long and java.lang.String are in module java.base of loader 'bootstrap')\"")
+
+;; instance? on jolt's own collections answers from the class graph, which a
+;; resolved call's argument cast relies on ((String/join "," [...]) casts the
+;; vector to Iterable)
+(check "[(mapv #(instance? % [1]) [java.util.List clojure.lang.IPersistentVector java.util.Collection Iterable java.util.RandomAccess]) (mapv #(instance? Iterable %) [(list 1) {:a 1} #{1} (seq [1]) (range 3)])]"
+       "[[true true true true true] [true true true true true]]")
+
+;; The JDK signature table's methods (records-interop.ss) dispatch here too:
+;; String.compareTo and the strip family, a number's compareTo, the boxed
+;; numbers' and Character's valueOf, String/valueOf, and java.util.UUID's
+;; statics and compareTo, each answering what the Chez build answers.
+(check "((fn [x y] (.compareTo x y)) \"a\" \"c\")"
+       "-2")
+(check "(try ((fn [x y] (.compareTo x y)) \"a\" 1) (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.Long to java.lang.String\"")
+(check "[((fn [x y] (.compareTo x y)) 1 2) ((fn [x y] (.compareTo x y)) 2.5 1.5) ((fn [x y] (.compareTo x y)) 1/2 1) (.compareTo 3 3)]"
+       "[-1 1 -1 0]")
+(check "(try ((fn [x y] (.compareTo x y)) 1 \"a\") (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.String to java.lang.Long\"")
+(check "(try (let [x (Long/valueOf 1)] (.compareTo x \"a\")) (catch ClassCastException c (ex-message c)))"
+       "\"class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')\"")
+(check "[(Long/valueOf \"12\") (Long/valueOf 7) (Long/decode \"0x10\") (Double/valueOf \"1.5\") (Double/valueOf 2.0) (Character/valueOf \\a) (String/valueOf 12)]"
+       "[12 7 16 1.5 2.0 \\a \"12\"]")
+;; a static call no overload fits takes the Reflector's member: a Double fits
+;; neither Long.valueOf(long) nor (String)
+(check "(try (Long/valueOf (Double/valueOf \"1\")) (catch IllegalArgumentException e (ex-message e)))"
+       "\"No matching method valueOf found taking 1 args\"")
+;; compareTo of nil is the method's NullPointerException, resolved or not
+(check "(try (.compareTo (java.util.UUID/fromString \"1-1-1-1-1\") nil) (catch NullPointerException e (ex-message e)))"
+       "\"Cannot read field \\\"mostSigBits\\\" because \\\"val\\\" is null\"")
+(check "[(try ((fn [x y] (.compareTo x y)) 1 nil) (catch NullPointerException e (ex-message e))) (try ((fn [x y] (.compareTo x y)) \"a\" nil) (catch NullPointerException e (ex-message e)))]"
+       "[\"Cannot read field \\\"value\\\" because \\\"anotherLong\\\" is null\" \"Cannot read field \\\"value\\\" because \\\"anotherString\\\" is null\"]")
+;; a constructor handed a nil cause has set it: initCause refuses after
+(check "(try (.initCause (Exception. \"o\" nil) (Exception. \"b\")) (catch IllegalStateException e (ex-message e)))"
+       "\"Can't overwrite cause with java.lang.Exception: b\"")
+;; a throwable's toString is Throwable's, ExceptionInfo's with its data
+(check "[(str (Exception. \"b\")) (.toString (Exception. \"b\")) (str (ex-info \"x\" {:a 1})) (str (RuntimeException.))]"
+       "[\"java.lang.Exception: b\" \"java.lang.Exception: b\" \"clojure.lang.ExceptionInfo: x {:a 1}\" \"java.lang.RuntimeException\"]")
+(check "(str (java.util.UUID/fromString \"1-1-1-1-1\"))"
+       "\"00000001-0001-0001-0001-000000000001\"")
+(check "(class (java.util.UUID/randomUUID))"
+       "java.util.UUID")
+(check "(.compareTo (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000001\") (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000002\"))"
+       "-1")
+(check "(try ((fn [x y] (.compareTo x y)) (java.util.UUID/randomUUID) \"a\") (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.String to java.util.UUID\"")
+(check "[(.strip \" a \") (.stripLeading \" a \") (.stripTrailing \" a \") (.intern \"a\")]"
+       "[\"a\" \"a \" \" a\" \"a\"]")
 
 (printf "eval-test: ~a failure(s)\n" failures)
 (if (= failures 0)
