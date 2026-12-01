@@ -44,6 +44,10 @@
    :why "var-deref'd from host/chez/compile-eval.ss as the check's raise hook"}
   {:path "jolt-core/jolt/passes/inline.clj" :name "specialize-sites"
    :why "var-deref'd from host/chez/specialize.ss by the runtime specializer's recompile"}
+  {:path "jolt-core/jolt/aspects.clj" :name "provider-namespaces"
+   :why "var-deref'd from host/chez/build.ss: the provider namespaces a build loads as roots"}
+  {:path "jolt-core/jolt/passes/effects.clj" :name "publish-build-report!"
+   :why "var-deref'd from host/chez/build.ss: writes effects.edn once the artifact exists"}
   ;; Named by excluded vendor/ code jolt-metrics doesn't read; to come off once
   ;; it resolves them.
   {:path "stdlib/clojure/sci/io_stubs.clj" :name "print-simple"

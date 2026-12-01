@@ -616,6 +616,55 @@
       (conj {:rule :jolt.rule/phase-subjects-stable
              :from from :to to :added added}))))
 
+(defn- closure-difference
+  "What BEFORE's closure has under K that AFTER's lacks."
+  [before after k]
+  (remove (get after k #{}) (get before k #{})))
+
+(defn- difference-finding [rule subject label xs sorted?]
+  (when (seq xs)
+    {:rule rule :subject subject
+     label (if sorted? (vec (sort-by pr-str xs)) (vec xs))}))
+
+;; What weaving or optimizing lost of the source's behavior. Only a transition
+;; that starts at :plain is held to it.
+(defn- lost-findings [subject ac bc]
+  [(difference-finding :jolt.rule/plain-effect-preserved subject :missing
+                       (closure-difference ac bc :effects) false)
+   (difference-finding :jolt.rule/plain-unknown-witness-preserved subject :missing
+                       (closure-difference ac bc :unknown-witnesses) true)
+   (difference-finding :jolt.rule/plain-unresolved-call-preserved subject :missing
+                       (closure-difference ac bc :unresolved) true)])
+
+;; What the optimizer added. A concrete effect counts only when the earlier
+;; summary was not already unknown (top).
+(defn- added-findings [subject ac bc]
+  (let [known? (not (get ac :unknown?))]
+    [(difference-finding :jolt.rule/optimization-adds-no-effect subject :added
+                         (when known? (closure-difference bc ac :effects)) false)
+     (difference-finding :jolt.rule/optimization-adds-no-unknown-witness subject :added
+                         (closure-difference bc ac :unknown-witnesses) true)
+     (difference-finding :jolt.rule/optimization-adds-no-unresolved-call subject :added
+                         (closure-difference bc ac :unresolved) true)
+     (when (and known? (get bc :unknown?))
+       {:rule :jolt.rule/optimization-adds-no-unknown :subject subject})]))
+
+(defn- aspect-site-finding [subject ac bc]
+  (when (not= (get ac :aspect-sites) (get bc :aspect-sites))
+    {:rule :jolt.rule/aspect-sites-preserved
+     :subject subject
+     :before (get ac :aspect-sites)
+     :after (get bc :aspect-sites)}))
+
+(defn- subject-findings [from to subject ac bc]
+  (let [optimized? (= to :optimized)]
+    (remove nil?
+            (concat
+              (when (= from :plain) (lost-findings subject ac bc))
+              (when optimized? (added-findings subject ac bc))
+              (when (and optimized? (= from :woven))
+                [(aspect-site-finding subject ac bc)])))))
+
 (defn verify-transition!
   "Verify semantic preservation between phase reports. Plain effects must remain
   possible after weaving. Optimization may refine a may-analysis by removing
@@ -629,65 +678,9 @@
         findings
         (reduce
           (fn [out subject]
-            (let [ac (get-in a [subject :closure])
-                  bc (get-in b [subject :closure])
-                  missing (if (= from :plain)
-                            (remove (get bc :effects) (get ac :effects))
-                            [])
-                  added (if (and (= to :optimized) (not (get ac :unknown?)))
-                          (remove (get ac :effects) (get bc :effects))
-                          [])
-                  missing-witnesses
-                  (if (= from :plain)
-                    (remove (get bc :unknown-witnesses #{})
-                            (get ac :unknown-witnesses #{}))
-                    [])
-                  added-witnesses
-                  (if (= to :optimized)
-                    (remove (get ac :unknown-witnesses #{})
-                            (get bc :unknown-witnesses #{}))
-                    [])
-                  missing-unresolved
-                  (if (= from :plain)
-                    (remove (get bc :unresolved #{}) (get ac :unresolved #{}))
-                    [])
-                  added-unresolved
-                  (if (= to :optimized)
-                    (remove (get ac :unresolved #{}) (get bc :unresolved #{}))
-                    [])
-                  sites-changed (and (= from :woven) (= to :optimized)
-                                     (not= (get ac :aspect-sites)
-                                           (get bc :aspect-sites)))
-                  new-unknown (and (= to :optimized)
-                                   (not (get ac :unknown?))
-                                   (get bc :unknown?))]
-              (cond-> out
-                (seq missing) (conj {:rule :jolt.rule/plain-effect-preserved
-                                     :subject subject :missing (vec missing)})
-                (seq added) (conj {:rule :jolt.rule/optimization-adds-no-effect
-                                   :subject subject :added (vec added)})
-                (seq missing-witnesses)
-                (conj {:rule :jolt.rule/plain-unknown-witness-preserved
-                       :subject subject
-                       :missing (vec (sort-by pr-str missing-witnesses))})
-                (seq added-witnesses)
-                (conj {:rule :jolt.rule/optimization-adds-no-unknown-witness
-                       :subject subject
-                       :added (vec (sort-by pr-str added-witnesses))})
-                (seq missing-unresolved)
-                (conj {:rule :jolt.rule/plain-unresolved-call-preserved
-                       :subject subject
-                       :missing (vec (sort-by pr-str missing-unresolved))})
-                (seq added-unresolved)
-                (conj {:rule :jolt.rule/optimization-adds-no-unresolved-call
-                       :subject subject
-                       :added (vec (sort-by pr-str added-unresolved))})
-                sites-changed (conj {:rule :jolt.rule/aspect-sites-preserved
-                                     :subject subject
-                                     :before (get ac :aspect-sites)
-                                     :after (get bc :aspect-sites)})
-                new-unknown (conj {:rule :jolt.rule/optimization-adds-no-unknown
-                                   :subject subject}))))
+            (into out (subject-findings from to subject
+                                        (get-in a [subject :closure])
+                                        (get-in b [subject :closure]))))
           (subject-coverage-findings from to a b)
           subjects)]
     (swap! (:effect-findings unit) into findings)

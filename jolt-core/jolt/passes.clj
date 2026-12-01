@@ -145,13 +145,6 @@
                                     (:name identity-node)))))
      identity-node)))
 
-(defn verify-effect-phases!
-  "Finalize raw, woven, and optimized summaries and hard-fail a compiler phase
-  transition that loses source behavior, introduces optimization-only behavior,
-  or drops selected aspect-site evidence."
-  [unit]
-  (effects/verify-phases! unit))
-
 ;; Dev IR validation. When JOLT_IR_VALIDATE is set, run-passes checks the node
 ;; entering and the node leaving the pass pipeline against the jolt.ir schema and
 ;; prints any problem (unknown :op, missing required key) — a fast way to catch a

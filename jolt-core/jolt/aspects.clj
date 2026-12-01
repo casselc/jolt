@@ -228,11 +228,6 @@
               {:providers provider-vars}))
       consumers)))
 
-(defn- selection-provider-symbols [selection]
-  ;; Retained as a narrow compatibility helper for callers/tests that only need
-  ;; the selected build roots. Resolution itself uses the richer descriptors.
-  (mapv :provider-var (selection-consumers selection)))
-
 (defn- provider-source [provider-ns]
   (let [base (str/replace provider-ns "." "/")]
     (or (when-let [u (resource-url (str base ".clj"))] (slurp u))
@@ -240,6 +235,64 @@
         ;; Resolution below is authoritative. Keep a stable sentinel for a
         ;; provider supplied by a preloaded/host namespace without source.
         "::source-unavailable::")))
+
+(defn- validate-manifest-library [resource manifest]
+  (when-not (and (map? (:library manifest))
+                 (symbol? (get-in manifest [:library :id]))
+                 (string? (get-in manifest [:library :version])))
+    (fail "manifest :library needs symbolic :id and string :version"
+          {:resource resource :library (:library manifest)}))
+  (reject-unknown-keys "manifest :library" (:library manifest) #{:id :version}
+                       {:resource resource}))
+
+(defn- call-match-shape? [m]
+  (and (symbol? (:ns m))
+       (qualified-symbol? (:call m))
+       (or (not (contains? m :marker))
+           (keyword? (:marker m)))))
+
+;; A v1 :match is exactly one of a resolved call or a qualified function entry.
+(defn- valid-match? [m]
+  (let [call? (contains? m :call)
+        entry? (contains? m :entry)]
+    (and (int? (:arity m)) (not (neg? (:arity m)))
+         (if call?
+           (and (not entry?) (call-match-shape? m))
+           (and entry? (qualified-symbol? (:entry m)))))))
+
+(defn- validate-aspect-match [resource aspect]
+  (let [m (:match aspect)]
+    (when-not (and (map? m) (valid-match? m))
+      (fail (str "v1 :match needs either symbolic :ns plus qualified :call, "
+                 "or qualified :entry, and a non-negative integer :arity")
+            {:resource resource :aspect (:id aspect) :match m}))
+    (reject-unknown-keys "aspect :match" m
+                         (if (contains? m :call)
+                           #{:ns :call :arity :marker}
+                           #{:entry :arity})
+                         {:resource resource :aspect (:id aspect)})))
+
+(defn- validate-aspect-expect [resource aspect]
+  (let [expected (get-in aspect [:expect :matches])]
+    (when-not (map? (:expect aspect))
+      (fail "aspect :expect must be a map" {:resource resource :aspect (:id aspect)}))
+    (reject-unknown-keys "aspect :expect" (:expect aspect) #{:matches}
+                         {:resource resource :aspect (:id aspect)})
+    (when-not (and (int? expected) (pos? expected))
+      (fail "v1 :expect needs a positive integer :matches"
+            {:resource resource :aspect (:id aspect) :expect (:expect aspect)}))))
+
+(defn- validate-manifest-aspect [resource aspect]
+  (when-not (map? aspect)
+    (fail "each manifest aspect must be a map" {:resource resource :aspect aspect}))
+  (reject-unknown-keys "aspect" aspect #{:id :match :advice-role :expect}
+                       {:resource resource :aspect (:id aspect)})
+  (when-not (keyword? (:id aspect))
+    (fail "aspect :id must be a keyword" {:resource resource :aspect aspect}))
+  (when-not (keyword? (:advice-role aspect))
+    (fail "aspect :advice-role must be a keyword" {:resource resource :aspect aspect}))
+  (validate-aspect-match resource aspect)
+  (validate-aspect-expect resource aspect))
 
 (defn- validate-manifest [resource manifest]
   (when-not (map? manifest)
@@ -250,50 +303,11 @@
     (fail "unsupported manifest schema" {:resource resource
                                           :expected schema-version
                                           :actual (:schema manifest)}))
-  (when-not (and (map? (:library manifest))
-                 (symbol? (get-in manifest [:library :id]))
-                 (string? (get-in manifest [:library :version])))
-    (fail "manifest :library needs symbolic :id and string :version"
-          {:resource resource :library (:library manifest)}))
-  (reject-unknown-keys "manifest :library" (:library manifest) #{:id :version}
-                       {:resource resource})
+  (validate-manifest-library resource manifest)
   (when-not (and (vector? (:aspects manifest)) (seq (:aspects manifest)))
     (fail "manifest :aspects must be a non-empty vector" {:resource resource}))
   (doseq [aspect (:aspects manifest)]
-    (let [m (:match aspect)
-          call? (and (map? m) (contains? m :call))
-          entry? (and (map? m) (contains? m :entry))
-          expected (get-in aspect [:expect :matches])]
-      (when-not (map? aspect)
-        (fail "each manifest aspect must be a map" {:resource resource :aspect aspect}))
-      (reject-unknown-keys "aspect" aspect #{:id :match :advice-role :expect}
-                           {:resource resource :aspect (:id aspect)})
-      (when-not (keyword? (:id aspect))
-        (fail "aspect :id must be a keyword" {:resource resource :aspect aspect}))
-      (when-not (keyword? (:advice-role aspect))
-        (fail "aspect :advice-role must be a keyword" {:resource resource :aspect aspect}))
-      (when-not (and (map? m)
-                     (int? (:arity m)) (not (neg? (:arity m)))
-                     (or (and call? (not entry?) (symbol? (:ns m))
-                              (qualified-symbol? (:call m))
-                              (or (not (contains? m :marker))
-                                  (keyword? (:marker m))))
-                         (and entry? (not call?)
-                              (qualified-symbol? (:entry m)))))
-        (fail (str "v1 :match needs either symbolic :ns plus qualified :call, "
-                   "or qualified :entry, and a non-negative integer :arity")
-              {:resource resource :aspect (:id aspect) :match m}))
-      (reject-unknown-keys "aspect :match" m
-                           (if call? #{:ns :call :arity :marker}
-                                     #{:entry :arity})
-                           {:resource resource :aspect (:id aspect)})
-      (when-not (map? (:expect aspect))
-        (fail "aspect :expect must be a map" {:resource resource :aspect (:id aspect)}))
-      (reject-unknown-keys "aspect :expect" (:expect aspect) #{:matches}
-                           {:resource resource :aspect (:id aspect)})
-      (when-not (and (int? expected) (pos? expected))
-        (fail "v1 :expect needs a positive integer :matches"
-              {:resource resource :aspect (:id aspect) :expect (:expect aspect)}))))
+    (validate-manifest-aspect resource aspect))
   manifest)
 
 ;; ---------------------------------------------------------------------------
@@ -403,6 +417,144 @@
     {:advice (:fn role-value) :contract (:contract role-value)}
     {:advice role-value :contract :proceed-v1}))
 
+(defn- reject-unknown-consumer-roles! [resource manifest-roles selected-consumers]
+  (doseq [{:keys [provider-var roles]} selected-consumers
+          :when (not= :all roles)]
+    (let [unknown (vec (remove manifest-roles roles))]
+      (when (seq unknown)
+        (fail "selection consumer names roles absent from the manifest"
+              {:provider provider-var :resource resource
+               :roles unknown})))))
+
+(defn- resolve-provider [library {:keys [provider-var roles selection-ordinal]}]
+  (let [provider-value
+        (if-let [v (requiring-resolve provider-var)]
+          (validate-provider provider-var @v)
+          (fail "provider var not found" {:provider provider-var}))
+        provider-ns (namespace provider-var)
+        supported-version (get (:libraries provider-value) (:id library))]
+    (when-not (= (:version library) supported-version)
+      (fail "provider is incompatible with the manifest library revision"
+            {:provider provider-var :library (:id library)
+             :manifest-version (:version library)
+             :provider-version supported-version}))
+    {:provider-var provider-var
+     :provider-ns provider-ns
+     :provider-bytes (provider-source provider-ns)
+     :selection-ordinal selection-ordinal
+     :selected-roles roles
+     :roles (:roles provider-value)}))
+
+(defn- selects-role? [role {:keys [selected-roles]}]
+  (or (= :all selected-roles)
+      (some #(= role %) selected-roles)))
+
+(defn- resolved-consumer [resource aspect ordinal provider]
+  (let [{:keys [provider-var roles selected-roles selection-ordinal]} provider
+        role (:advice-role aspect)
+        role-value (get roles role)]
+    (when-not role-value
+      (fail "provider does not implement selected advice role"
+            {:provider provider-var :resource resource
+             :aspect (:id aspect) :role role}))
+    (merge {:ordinal ordinal
+            :selection-ordinal selection-ordinal
+            :provider provider-var
+            :roles selected-roles}
+           (normalize-role role-value))))
+
+;; A manifest aspect with its ordered consumer chain, or nil when no selected
+;; provider takes its role.
+(defn- resolved-aspect [resource library providers aspect]
+  (let [role (:advice-role aspect)
+        applicable (filterv #(selects-role? role %) providers)]
+    (when (seq applicable)
+      {:id (:id aspect)
+       :resource resource
+       :library library
+       :match (:match aspect)
+       :advice-role role
+       :expect (:expect aspect)
+       :consumers (mapv #(resolved-consumer resource aspect %1 %2)
+                        (range 1 (inc (count applicable)))
+                        applicable)})))
+
+(defn- resolve-selection [{:keys [selection preset]}]
+  (let [{:keys [resource]} selection]
+    (reject-unknown-keys "aspect selection" selection
+                         #{:resource :provider :providers :consumers}
+                         {:selection selection})
+    (let [manifest-text (resource-text resource)
+          manifest (validate-manifest resource (edn/read-string manifest-text))
+          library (:library manifest)
+          selected-consumers (selection-consumers selection)
+          _ (reject-unknown-consumer-roles!
+              resource (set (map :advice-role (:aspects manifest))) selected-consumers)
+          providers (mapv #(resolve-provider library %) selected-consumers)]
+      {:resource resource
+       :preset preset
+       :manifest-bytes manifest-text
+       :providers providers
+       :library library
+       :aspects (vec (keep #(resolved-aspect resource library providers %)
+                           (:aspects manifest)))})))
+
+(defn- reject-unallowed-control! [aspects allow-control-aspects?]
+  (let [control-consumers
+        (vec (for [aspect aspects
+                   consumer (:consumers aspect)
+                   :when (= :control-v1 (:contract consumer))]
+               {:aspect (:id aspect) :provider (:provider consumer)}))]
+    (when (and (seq control-consumers) (not= true allow-control-aspects?))
+      (fail "control advice requires :jolt/build :allow-control-aspects true"
+            {:consumers control-consumers}))))
+
+(defn- config-identity [resolved aspects allow-control-aspects?]
+  (stable-identity
+    (canonical/canonical-str
+      {:weaver weaver-version
+       :allow-control-aspects (boolean allow-control-aspects?)
+       :selections
+       (mapv (fn [{:keys [resource preset manifest-bytes providers]}]
+               {:resource resource
+                :preset preset
+                :manifest-bytes manifest-bytes
+                :providers
+                (mapv #(select-keys % [:provider-var :provider-bytes
+                                      :selection-ordinal :selected-roles])
+                      providers)})
+             resolved)
+       :aspects aspects})))
+
+;; Both the mapping-var namespace and every runtime advice namespace are
+;; explicit build roots. They need not be required by app source.
+(defn- provider-roots [resolved aspects]
+  (vec (distinct
+         (concat
+           (mapcat (fn [selection] (map :provider-ns (:providers selection)))
+                   resolved)
+           (map (comp namespace :advice) (mapcat :consumers aspects))))))
+
+(defn- resolved-config [selections report-path allow-control-aspects?]
+  (let [resolved (mapv resolve-selection (mapcat expand-selection selections))
+        aspects (vec (mapcat :aspects resolved))
+        ids (map :id aspects)]
+    (when-not (= (count ids) (count (distinct ids)))
+      (fail "selected aspect ids must be unique" {:ids (vec ids)}))
+    (reject-unallowed-control! aspects allow-control-aspects?)
+    {:schema schema-version
+     :weaver weaver-version
+     :identity (config-identity resolved aspects allow-control-aspects?)
+     :control-enabled? (boolean allow-control-aspects?)
+     :presets (->> resolved
+                   (keep :preset)
+                   (map #(select-keys % [:id :resource]))
+                   distinct
+                   vec)
+     :providers (provider-roots resolved aspects)
+     :aspects (vec (sort-by (comp str :id) aspects))
+     :report report-path}))
+
 (defn resolve-build-config
   "Resolve and validate deps.edn :jolt/build :aspects selections.
 
@@ -417,141 +569,13 @@
   ([selections report-path]
    (resolve-build-config selections report-path false))
   ([selections report-path allow-control-aspects?]
-  (when-not (contains? #{nil false true} allow-control-aspects?)
-    (fail ":jolt/build :allow-control-aspects must be boolean"
-          {:allow-control-aspects allow-control-aspects?}))
-  (when (seq selections)
-    (when-not (vector? selections)
-      (fail ":jolt/build :aspects must be a vector" {:aspects selections}))
-    (let [expanded-selections (vec (mapcat expand-selection selections))
-          resolved
-          (mapv
-            (fn [{:keys [selection preset]}]
-              (let [{:keys [resource]} selection]
-              (reject-unknown-keys "aspect selection" selection
-                                   #{:resource :provider :providers :consumers}
-                                   {:selection selection})
-              (let [manifest-text (resource-text resource)
-                    manifest (validate-manifest resource (edn/read-string manifest-text))
-                    library (:library manifest)
-                    manifest-roles (set (map :advice-role (:aspects manifest)))
-                    selected-consumers (selection-consumers selection)
-                    _ (doseq [{:keys [provider-var roles]} selected-consumers
-                              :when (not= :all roles)]
-                        (let [unknown (vec (remove manifest-roles roles))]
-                          (when (seq unknown)
-                            (fail "selection consumer names roles absent from the manifest"
-                                  {:provider provider-var :resource resource
-                                   :roles unknown}))))
-                    providers
-                    (mapv
-                      (fn [{:keys [provider-var roles selection-ordinal]}]
-                        (let [provider-value
-                              (if-let [v (requiring-resolve provider-var)]
-                                (validate-provider provider-var @v)
-                                (fail "provider var not found" {:provider provider-var}))
-                              provider-ns (namespace provider-var)
-                              supported-version
-                              (get (:libraries provider-value) (:id library))]
-                          (when-not (= (:version library) supported-version)
-                            (fail "provider is incompatible with the manifest library revision"
-                                  {:provider provider-var :library (:id library)
-                                   :manifest-version (:version library)
-                                   :provider-version supported-version}))
-                          {:provider-var provider-var
-                           :provider-ns provider-ns
-                           :provider-bytes (provider-source provider-ns)
-                           :selection-ordinal selection-ordinal
-                           :selected-roles roles
-                           :roles (:roles provider-value)}))
-                      selected-consumers)]
-                {:resource resource
-                 :preset preset
-                 :manifest-bytes manifest-text
-                 :providers providers
-                 :library (:library manifest)
-                 :aspects
-                 (->> (:aspects manifest)
-                      (keep
-                        (fn [aspect]
-                          (let [role (:advice-role aspect)
-                                applicable
-                                (filterv
-                                  (fn [{:keys [selected-roles]}]
-                                    (or (= :all selected-roles)
-                                        (some #(= role %) selected-roles)))
-                                  providers)]
-                            (when (seq applicable)
-                              {:id (:id aspect)
-                               :resource resource
-                               :library (:library manifest)
-                               :match (:match aspect)
-                               :advice-role role
-                               :expect (:expect aspect)
-                               :consumers
-                               (mapv
-                                 (fn [ordinal {:keys [provider-var roles selected-roles
-                                                      selection-ordinal]}]
-                                   (let [role-value (get roles role)]
-                                     (when-not role-value
-                                       (fail "provider does not implement selected advice role"
-                                             {:provider provider-var :resource resource
-                                              :aspect (:id aspect) :role role}))
-                                     (merge {:ordinal ordinal
-                                             :selection-ordinal selection-ordinal
-                                             :provider provider-var
-                                             :roles selected-roles}
-                                            (normalize-role role-value))))
-                                 (range 1 (inc (count applicable)))
-                                 applicable)}))))
-                      vec)})))
-            expanded-selections)
-          aspects (vec (mapcat :aspects resolved))
-          ids (map :id aspects)]
-      (when-not (= (count ids) (count (distinct ids)))
-        (fail "selected aspect ids must be unique" {:ids (vec ids)}))
-      (let [control-consumers
-            (vec (for [aspect aspects
-                       consumer (:consumers aspect)
-                       :when (= :control-v1 (:contract consumer))]
-                   {:aspect (:id aspect) :provider (:provider consumer)}))]
-        (when (and (seq control-consumers) (not= true allow-control-aspects?))
-          (fail "control advice requires :jolt/build :allow-control-aspects true"
-                {:consumers control-consumers})))
-      (let [material {:weaver weaver-version
-                      :allow-control-aspects (boolean allow-control-aspects?)
-                      :selections
-                      (mapv (fn [{:keys [resource preset manifest-bytes providers]}]
-                              {:resource resource
-                               :preset preset
-                               :manifest-bytes manifest-bytes
-                               :providers
-                               (mapv #(select-keys % [:provider-var :provider-bytes
-                                                     :selection-ordinal :selected-roles])
-                                     providers)})
-                            resolved)
-                      :aspects aspects}
-            identity (stable-identity (canonical/canonical-str material))]
-        {:schema schema-version
-         :weaver weaver-version
-         :identity identity
-         :control-enabled? (boolean allow-control-aspects?)
-         :presets (->> resolved
-                       (keep :preset)
-                       (map #(select-keys % [:id :resource]))
-                       distinct
-                       vec)
-         ;; Both the mapping-var namespace and every runtime advice namespace
-         ;; are explicit build roots. They need not be required by app source.
-         :providers (vec (distinct
-                           (concat
-                             (mapcat (fn [selection]
-                                       (map :provider-ns (:providers selection)))
-                                     resolved)
-                             (map (comp namespace :advice)
-                                  (mapcat :consumers aspects)))))
-         :aspects (vec (sort-by (comp str :id) aspects))
-         :report report-path})))))
+   (when-not (contains? #{nil false true} allow-control-aspects?)
+     (fail ":jolt/build :allow-control-aspects must be boolean"
+           {:allow-control-aspects allow-control-aspects?}))
+   (when (seq selections)
+     (when-not (vector? selections)
+       (fail ":jolt/build :aspects must be a vector" {:aspects selections}))
+     (resolved-config selections report-path allow-control-aspects?))))
 
 (defn- aspect-consumers [aspect]
   (or (seq (:consumers aspect))
@@ -863,9 +887,14 @@
   (let [by-name (into {} (map vector old-names new-names))]
     (mapv (fn [[name hint]] [(get by-name name name) hint]) hints)))
 
-(defn- entry-consumer-invoke
-  [unit aspect consumer consumers arity pos original-names names site]
-  (let [contract (contracts/contract-spec (:contract consumer))
+;; ENTRY is what every consumer of one woven function entry shares: the unit,
+;; the aspect, the original arity with its parameter names, the def's position
+;; and the join-point site. CONSUMERS is the chain still to wrap, outermost
+;; first, and NAMES the locals holding the arguments at this level.
+(defn- entry-consumer-invoke [entry consumers names]
+  (let [{:keys [unit aspect arity pos original-names site]} entry
+        consumer (first consumers)
+        contract (contracts/contract-spec (:contract consumer))
         [advice-ns advice-name] (split-fqn (:advice consumer))
         evaluated-args (ir/vector-node (mapv ir/local names))
         replace-args? (:replacement-args? contract)
@@ -873,9 +902,8 @@
                             (mapv (fn [_] (fresh-local unit)) names))
         operation-inputs (or replacement-names names)
         operation-body
-        (if-let [next-consumer (first consumers)]
-          (entry-consumer-invoke unit aspect next-consumer (next consumers)
-                                 arity pos original-names operation-inputs site)
+        (if (next consumers)
+          (entry-consumer-invoke entry (next consumers) operation-inputs)
           ;; The local loop is the original function's recur target. Moving the
           ;; body directly into proceed's zero-arity thunk would retarget recur
           ;; to that thunk and change advice lifecycle semantics.
@@ -902,10 +930,10 @@
       pos (assoc :pos pos))))
 
 (defn- entry-advice-body [unit aspect arity pos site]
-  (let [names (:params arity)
-        consumers (aspect-consumers aspect)]
-    (entry-consumer-invoke unit aspect (first consumers) (next consumers)
-                           arity pos names names site)))
+  (let [names (:params arity)]
+    (entry-consumer-invoke {:unit unit :aspect aspect :arity arity :pos pos
+                            :original-names names :site site}
+                           (aspect-consumers aspect) names)))
 
 (defn- weave-entry-def [unit aspects node]
   (if (and (= :def (:op node)) (= :fn (get-in node [:init :op])))
@@ -1114,9 +1142,3 @@
     ;; Jolt's spit writes through a sibling temporary and renames on success.
     (spit (:report config) (str (canonical/canonical-str report) "\n"))
     report))
-
-(defn finish-build!
-  "Compatibility entry point: validate and immediately publish the report."
-  [unit config]
-  (when-let [report (prepare-build-report! unit config)]
-    (publish-build-report! config report)))
