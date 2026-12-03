@@ -4,7 +4,8 @@
 ;; parallel gates never collide on a port.
 (ns socket-test
   (:require [clojure.java.io :as io]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [jolt.fibers :as fib]))
 
 (require 'jolt.socket)
 
@@ -98,28 +99,33 @@
                 [n (mapv #(bit-and % 0xff) (take n buf))] [2 [0 255]]))))
 
 ;; a write larger than the socket buffers, from an offset into the array: every
-;; byte arrives, in order, and only the [off, off+len) range. The peer reads on
-;; another thread, since the send blocks until it does.
+;; byte arrives, in order, and only the [off, off+len) range. The writer fiber
+;; has to give up its carrier before the peer reads. Collect while the writer
+;; is waiting so the next send must take a fresh loan.
 (with-pair
   (fn [server client conn]
+    (.setSendBufferSize client 32768)
+    (.setSoTimeout conn 5000)
     (let [n    (* 4 1024 1024)
           data (byte-array n)
           _    (dotimes [i n] (aset data i (unchecked-byte (mod i 251))))
           off  3
           len  (- n 10)
-          got  (future
-                 (let [in  (.getInputStream conn)
-                       out (java.io.ByteArrayOutputStream.)
-                       buf (byte-array 65536)]
-                   (loop []
-                     (let [r (.read in buf)]
-                       (when (pos? r)
-                         (.write out buf 0 r)
-                         (recur))))
-                   (.toByteArray out)))]
-      (.write (.getOutputStream client) data off len)
-      (.shutdownOutput client)
-      (let [b @got]
+          fd   (jolt.host/ref-get client :fd)
+          writer (fib/spawn #(do (.write (.getOutputStream client) data off len)
+                                 (.shutdownOutput client)
+                                 :done))
+          deadline (+ (jolt.io-poller/clock-ms) 5000)]
+      (check-eq "a large offset write parks its fiber"
+                (loop []
+                  (cond
+                    (pos? (get-in (jolt.io-poller/debug-state) [:fds fd :write :waiters] 0)) true
+                    (< (jolt.io-poller/clock-ms) deadline) (do (Thread/sleep 1) (recur))
+                    :else false))
+                true)
+      (System/gc)
+      (let [b (.readAllBytes (.getInputStream conn))]
+        (check-eq "large write from an offset: resumes" (fib/join writer 5000 :hung) :done)
         (check-eq "large write from an offset: length" (alength b) len)
         (check-eq "large write from an offset: bytes"
                   (java.util.Arrays/equals b (java.util.Arrays/copyOfRange data off (+ off len)))
@@ -467,15 +473,15 @@
       client (java.net.Socket. "127.0.0.1" (.getLocalPort server))
       conn   (.accept server)
       out    (.getOutputStream client)
-      msg    (.getBytes "x" "UTF-8")]
+      msg    (byte-array 8192)]
   (.close conn)
   (Thread/sleep 100)
   ;; the first write may itself draw the RST (timing differs by platform), so
   ;; both live inside the try: what's asserted is that SOME write throws.
   (check-eq "broken pipe throws"
-            (try (.write out msg 0 1)
+            (try (.write out msg 0 (alength msg))
                  (Thread/sleep 100)
-                 (.write out msg 0 1)
+                 (.write out msg 0 (alength msg))
                  "no-throw"
                  (catch java.io.IOException e "threw"))
             "threw")
@@ -661,7 +667,6 @@
 ;; The same on a fiber, where the woken read used to retry recv on the fd number
 ;; close had freed: B, opened right after, is handed that number, and A's read
 ;; took B's bytes. A's fd stays reserved until its read has left.
-(require '[jolt.fibers :as fib])
 (let [server (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress))
       port   (.getLocalPort server)
       a      (java.net.Socket. "127.0.0.1" port)

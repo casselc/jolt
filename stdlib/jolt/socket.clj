@@ -1076,15 +1076,36 @@
           (throw (java.net.SocketException. "Broken pipe")))
         (recur (+ off s))))))
 
+(defn- send-array-fully! [owner fd bytes start len]
+  (let [end (+ start len)]
+    (loop [off start]
+      (when (< off end)
+        ;; io-call may wait and retry after EAGAIN. Borrow afresh inside each
+        ;; attempt so the array is unpinned before any readiness wait.
+        (let [s (io-call owner
+                        #(ffi/with-byte-array-pointer bytes off (- end off)
+                           (fn [p n] (native/c-send-borrowed fd p n native/msg-nosignal)))
+                        fd :write)]
+          (when-not (pos? s)
+            (throw (java.net.SocketException. "Broken pipe")))
+          (recur (+ off s)))))))
+
+;; On Linux a small copy is cheaper than checking and pinning the range.
+(def ^:private stream-send-loan-min-bytes (* 2 1024))
+
 (defn- write-bytes! [self bytes off len]
   (check-from-index-size! bytes off len)
   (when (pos? len)
     (ensure-open! self)
-    (let [fd (jolt.host/ref-get self :fd) buf (ffi/alloc len)]
-      (try
-        (ffi/write-array buf :byte bytes 0 off len)
-        (send-fully! (jolt.host/ref-get self :socket) fd buf len)
-        (finally (ffi/free buf))))))
+    (let [fd (jolt.host/ref-get self :fd)
+          owner (jolt.host/ref-get self :socket)]
+      (if (and (>= len stream-send-loan-min-bytes) (= native/os :linux))
+        (send-array-fully! owner fd bytes off len)
+        (let [buf (ffi/alloc len)]
+          (try
+            (ffi/write-array buf :byte bytes 0 off len)
+            (send-fully! owner fd buf len)
+            (finally (ffi/free buf))))))))
 
 (def ^:private socket-output-stream-methods
   {"write"

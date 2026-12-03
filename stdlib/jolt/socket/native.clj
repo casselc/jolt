@@ -270,6 +270,10 @@
       {:blocking true :capture-native-error true})
     (ffi/defcfn c-send  "send" [:int :pointer :size_t :int] :ssize_t
       {:blocking true :capture-native-error true})
+    ;; Used with borrowed pointers on the shim's nonblocking sockets. Any
+    ;; readiness wait must happen after the borrow has been released.
+    (ffi/defcfn c-send-borrowed "send" [:int :pointer :size_t :int] :ssize_t
+      {:capture-native-error true})
     ;; :blocking because a close with SO_LINGER set can wait for the peer
     (ffi/defcfn c-close "close" [:int] :int {:blocking true :capture-native-error true})
     ;; Linux accepts close-on-exec in one call, so a process spawned on another

@@ -53,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Large Linux `Socket` stream writes can borrow their source byte array.**
+  Each nonblocking send borrows only the requested range. A partial send
+  advances the range, and the array is released before a readiness wait.
+
 - **`FileChannel.force` on a fiber parks instead of holding its carrier.** The
   `fsync` runs on a helper thread while the fiber waits, so the fibers queued on
   the same carrier keep running. Made in place, an `fsync` of a few hundred
