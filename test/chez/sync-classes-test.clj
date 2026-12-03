@@ -4,8 +4,9 @@
 ;;   chez --script host/chez/cli.ss test/chez/sync-classes-test.clj
 (ns sync-classes-test
   (:require [jolt.fibers :as f])
-  (:import [java.util.concurrent Semaphore CyclicBarrier TimeUnit]
-           [java.util.concurrent.locks ReentrantReadWriteLock]
+  (:import [java.util Date]
+           [java.util.concurrent Semaphore CyclicBarrier TimeUnit]
+           [java.util.concurrent.locks Condition ReentrantLock ReentrantReadWriteLock]
            [java.util.concurrent.atomic AtomicLongArray AtomicIntegerArray AtomicLong]))
 
 (def fails (atom 0))
@@ -161,6 +162,125 @@
                              (finally (.unlock (.writeLock l))))))]
   (ok "rwlock: the throw reaches join" (= "boom" (try (f/join fib) nil (catch Exception e (ex-message e)))))
   (ok "rwlock: and the lock was released" (.tryLock (.writeLock l))))
+
+;; --- ReentrantLock Condition ----------------------------------------------------
+;; A condition releases the lock completely while waiting, parks fibers rather
+;; than their carriers, and restores the original reentrant depth before return.
+(let [l (ReentrantLock.)
+      ^Condition c (.newCondition l)
+      ready (promise)
+      value (atom nil)
+      result (promise)
+      waiter (f/spawn
+               #(do (.lock l) (.lock l)
+                    (try
+                      (deliver ready true)
+                      (while (nil? @value) (.await c))
+                      (deliver result [@value (.getHoldCount l)])
+                      (finally (.unlock l) (.unlock l)))))]
+  @ready
+  (.lock l)
+  (reset! value :ready)
+  (.signal c)
+  (.unlock l)
+  (f/join waiter)
+  (ok "condition: implements the Condition interface" (instance? Condition c))
+  (ok "condition: a fiber wakes with its reentrant depth restored"
+      (= [:ready 2] @result))
+  (ok "condition: the lock is free after the waiter exits" (not (.isLocked l))))
+
+;; More waiters than the ordinary carrier count proves await parks the fiber and
+;; signalAll makes each waiter compete for the lock before returning.
+(let [l (ReentrantLock.) c (.newCondition l)
+      waiting (atom 0) go? (atom false) done (atom 0)
+      waiters (mapv (fn [_]
+                      (f/spawn #(do (.lock l)
+                                    (try
+                                      (swap! waiting inc)
+                                      (while (not @go?) (.await c))
+                                      (swap! done inc)
+                                      (finally (.unlock l))))))
+                    (range 40))]
+  (loop [k 0]
+    (when (and (< k 4000) (< @waiting 40))
+      (Thread/sleep 1)
+      (recur (inc k))))
+  (.lock l)
+  (reset! go? true)
+  (.signalAll c)
+  (.unlock l)
+  (run! f/join waiters)
+  (ok "condition: signalAll releases every parked fiber" (= 40 @done)))
+
+;; The timed forms return their JVM-shaped results and retain the lock.
+(let [l (ReentrantLock.) c (.newCondition l)]
+  (.lock l) (.lock l)
+  (try
+    (ok "condition: await(timeout) reports timeout"
+        (false? (.await c 1 TimeUnit/MILLISECONDS)))
+    (ok "condition: awaitNanos reports an expired deadline" (<= (.awaitNanos c 0) 0))
+    (ok "condition: awaitUntil reports an expired date" (false? (.awaitUntil c (Date. 0))))
+    (ok "condition: timed waits restore the reentrant depth" (= 2 (.getHoldCount l)))
+    (finally (.unlock l) (.unlock l))))
+
+;; Await and signal both require ownership of the associated lock.
+(let [l (ReentrantLock.) c (.newCondition l)]
+  (ok "condition: signal without the lock is refused"
+      (= :imse (try (.signal c) :bad (catch IllegalMonitorStateException _ :imse))))
+  (ok "condition: await without the lock is refused"
+      (= :imse (try (.await c 0 TimeUnit/MILLISECONDS) :bad
+                    (catch IllegalMonitorStateException _ :imse)))))
+
+;; An interruptible await reacquires before throwing; the uninterruptible form
+;; waits for a signal and preserves the thread's interrupt status.
+(let [l (ReentrantLock.) c (.newCondition l) ready (promise) result (promise)
+      t (Thread. #(do (.lock l)
+                      (try
+                        (deliver ready true)
+                        (try (.await c)
+                             (deliver result :bad)
+                             (catch InterruptedException _
+                               (deliver result [:interrupted (.getHoldCount l)])))
+                        (finally (.unlock l)))))]
+  (.start t) @ready (.interrupt t) (.join t)
+  (ok "condition: interrupt reacquires before throwing"
+      (= [:interrupted 1] @result)))
+
+(let [l (ReentrantLock.) c (.newCondition l) ready (promise) result (promise)
+      t (Thread. #(do (.lock l)
+                      (try
+                        (deliver ready true)
+                        (.awaitUninterruptibly c)
+                        (deliver result (.isInterrupted (Thread/currentThread)))
+                        (finally (.unlock l)))))]
+  (.start t) @ready (.interrupt t)
+  ;; Taking the lock proves the waiter has released it; signal is the only event
+  ;; that should end awaitUninterruptibly.
+  (.lock l) (.signal c) (.unlock l)
+  (.join t)
+  (ok "condition: awaitUninterruptibly preserves interrupt status" (= true @result)))
+
+;; Jolt's fiber cancellation is a nonlocal escape rather than Thread.interrupt.
+;; Condition still has to reacquire before the escape reaches user code, and
+;; the enclosing finally must be able to release the restored hold normally.
+(let [l (ReentrantLock.) c (.newCondition l) ready (promise) result (promise)
+      waiter (f/spawn #(do (.lock l)
+                           (try
+                             (deliver ready true)
+                             (try (.await c)
+                                  (deliver result :bad)
+                                  (catch Exception e
+                                    (deliver result [(ex-message e) (.getHoldCount l)])))
+                             (finally (.unlock l)))))]
+  @ready
+  ;; Taking the lock proves the waiter is enqueued and has released it.
+  (.lock l) (.unlock l)
+  (f/interrupt! waiter (ex-info "cut condition wait" {}))
+  (f/join waiter)
+  (ok "condition: fiber interruption reacquires before escaping"
+      (= ["cut condition wait" 1] @result))
+  (ok "condition: fiber interruption leaves the lock free" (.tryLock l))
+  (.unlock l))
 
 ;; --- atomic arrays -----------------------------------------------------------------
 (doseq [[kind run] [[:threads run-threads] [:fibers run-fibers]]]

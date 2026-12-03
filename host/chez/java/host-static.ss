@@ -624,6 +624,7 @@
     ("splittable-random" "nextLong" 0 1 2)
     ("reader-adapter" "mark" 1)
     ("reader-adapter" "read" 0 1 3)
+    ("condition" "await" 0 2)
     ("reentrant-lock" "tryLock" 0 2)
     ("ref-queue" "poll" 0)
     ("ref-queue" "remove" 0 1)

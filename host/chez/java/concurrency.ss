@@ -5630,6 +5630,130 @@
 ;; the holder needs in order to reach its release.
 (define (make-reentrant-lock) (make-jhost "reentrant-lock" (vector (make-monitor))))
 (define (rlock-monitor self) (vector-ref (jhost-state self) 0))
+
+;; java.util.concurrent.locks.Condition. A condition is a wait set belonging to
+;; one ReentrantLock monitor, not a lock of its own. Its state is
+;; #(monitor wait-cv waiters); waiters are boxes whose true value means signal
+;; has transferred that waiter from the condition queue to the lock's entry
+;; queue. Both the queue and the notification bit are guarded by the monitor's
+;; bk, which makes "release the lock and begin waiting" atomic with signal.
+(define condition-i-monitor 0)
+(define condition-i-cv 1)
+(define condition-i-waiters 2)
+(define (make-rlock-condition m)
+  (make-jhost "condition" (vector m (jolt-make-cv) '())))
+(define (rcondition-monitor self) (vector-ref (jhost-state self) condition-i-monitor))
+(define (rcondition-cv self) (vector-ref (jhost-state self) condition-i-cv))
+(define (rcondition-waiters self) (vector-ref (jhost-state self) condition-i-waiters))
+(define (rcondition-waiters-set! self ws)
+  (vector-set! (jhost-state self) condition-i-waiters ws))
+
+;; Enter C's wait set and release M completely. This is monitor-wait-enter!'s
+;; Condition counterpart: the exclusion lock and condition queue share M's bk,
+;; so a signal cannot land between enqueue and release. Returns the reentrant
+;; depth to restore, masked until the caller has recorded it.
+(define (rcondition-wait-enter! c me w)
+  (let* ((m (rcondition-monitor c))
+         (r (jolt-with-mutex (vector-ref m monitor-i-bk)
+              (unless (monitor-owner? m me)
+                (jolt-throw (jolt-host-throwable "java.lang.IllegalMonitorStateException"
+                                                 "current thread is not owner")))
+              (jolt-locks-enter!)
+              (let ((saved (vector-ref m monitor-i-count))
+                    (fs (vector-ref m monitor-i-fibers)))
+                (rcondition-waiters-set!
+                  c (append (rcondition-waiters c) (list w)))
+                ;; Count before owner, for the same claim race documented by
+                ;; monitor-wait-enter!.
+                (vector-set! m monitor-i-count 0)
+                (monitor-release-word! m)
+                (vector-set! m monitor-i-fibers '())
+                (monitor-wake-entry! m)
+                (cons saved fs)))))
+    (for-each sa-fiber-resume (cdr r))
+    (car r)))
+
+;; Mark one/all condition waiters signalled. Call with the monitor bk held.
+(define (rcondition-mark-signalled! c all?)
+  (let ((ws (rcondition-waiters c)))
+    (cond
+      ((null? ws) #f)
+      (all? (for-each (lambda (w) (set-box! w #t)) ws)
+            (rcondition-waiters-set! c '())
+            #t)
+      (else (set-box! (car ws) #t)
+            (rcondition-waiters-set! c (cdr ws))
+            #t))))
+
+;; Reacquire the lock at its saved depth before await returns or throws. An
+;; interrupted waiter that had already consumed a signal passes it to the next
+;; waiter, matching AQS ConditionObject and monitor-wait-exit!.
+(define (rcondition-wait-exit! c saved w threw?)
+  (let ((m (rcondition-monitor c)))
+    (monitor-enter-masked! m)
+    (jolt-with-mutex (vector-ref m monitor-i-bk)
+      (vector-set! m monitor-i-count saved)
+      (let ((ws (rcondition-waiters c)))
+        (cond
+          ((memq w ws) (rcondition-waiters-set! c (remq w ws)))
+          ((and threw? (unbox w))
+           (when (rcondition-mark-signalled! c #f)
+             (jolt-cv-wake! (rcondition-cv c))))
+          (else (void)))))))
+
+;; Wait until signalled or DEADLINE (mono-millis, #f for unbounded). Await is
+;; interruptible; awaitUninterruptibly uses the same path without registering
+;; its interrupt box, leaving an interrupt flag set until the signal arrives.
+;; Answers #t when signalled and #f on timeout, always with the lock reacquired.
+(define (rcondition-await* c deadline interruptible?)
+  (let* ((m (rcondition-monitor c))
+         (me (monitor-self))
+         (w (box #f))
+         (saved #f))
+    (define (retake! threw?)
+      (rcondition-wait-exit! c saved w threw?)
+      (set! saved #f)
+      (jolt-locks-exit!))
+    (define (decide timed-out?)
+      (cond
+        ((unbox w) #t)
+        (timed-out?
+         ;; The deadline is information rather than a wake. Leave the queue
+         ;; while holding the same bk signal uses, so timeout and signal have a
+         ;; single winner.
+         (rcondition-waiters-set! c (remq w (rcondition-waiters c)))
+         #f)
+        (else jolt-cv-again)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (set! saved (rcondition-wait-enter! c me w))
+        (jolt-locks-exit!)
+        (let ((signalled
+               (guard (e (#t (retake! #t) (raise e)))
+                 (if interruptible?
+                     (jolt-cv-wait-interruptibly "Condition.await"
+                       (vector-ref m monitor-i-bk) (rcondition-cv c) deadline decide)
+                     (jolt-cv-wait
+                       (vector-ref m monitor-i-bk) (rcondition-cv c) deadline decide)))))
+          (retake! #f)
+          signalled))
+      (lambda ()
+        (when (and saved (not (jolt-park-unwinding?)))
+          (retake! #t))))))
+
+(define (rcondition-signal! c all?)
+  (let* ((m (rcondition-monitor c)) (me (monitor-self)))
+    (jolt-with-mutex (vector-ref m monitor-i-bk)
+      (unless (monitor-owner? m me)
+        (jolt-throw (jolt-host-throwable "java.lang.IllegalMonitorStateException"
+                                         "current thread is not owner")))
+      (when (rcondition-mark-signalled! c all?)
+        ;; A wake is deliberately a broadcast: only the waiter whose box was
+        ;; marked may leave, and every other waiter rechecks under bk.
+        (jolt-cv-wake! (rcondition-cv c)))))
+  jolt-nil)
+
 (for-each (lambda (nm) (register-class-ctor! nm (lambda _ (make-reentrant-lock))))
           '("ReentrantLock" "java.util.concurrent.locks.ReentrantLock"))
 (define (rlock-interrupted-check! me)
@@ -5696,7 +5820,35 @@
         (cons "getHoldCount" (lambda (self) (monitor-self-count (rlock-monitor self))))
         (cons "isHeldByCurrentThread"
               (lambda (self) (monitor-held-by-self? (rlock-monitor self))))
+        (cons "newCondition"
+              (lambda (self) (make-rlock-condition (rlock-monitor self))))
         (cons "toString" (lambda (self) (rlock-tostring self)))))
+
+(register-host-methods! "condition"
+  (list
+    (cons "await"
+      (lambda (self . args)
+        (let ((deadline (and (pair? args) (mono-deadline (tu->ms (car args) (cadr args))))))
+          (if (null? args)
+              (begin (rcondition-await* self #f #t) jolt-nil)
+              (rcondition-await* self deadline #t)))))
+    (cons "awaitNanos"
+      (lambda (self nanos)
+        (let ((deadline (mono-deadline (/ (jnum->exact nanos) 1000000))))
+          (rcondition-await* self deadline #t)
+          ;; Condition permits a negative answer when the deadline has passed.
+          (->num (exact (floor (* 1000000 (mono-ms-until deadline))))))))
+    (cons "awaitUntil"
+      (lambda (self date)
+        ;; Convert the wall-clock target once to the monotonic clock used by all
+        ;; runtime waits. A wall-clock adjustment during the wait has the same
+        ;; practical granularity limit as a platform condition wait.
+        (rcondition-await* self
+          (mono-deadline (- (ms-of date) (now-millis))) #t)))
+    (cons "awaitUninterruptibly"
+      (lambda (self) (rcondition-await* self #f #f) jolt-nil))
+    (cons "signal" (lambda (self) (rcondition-signal! self #f)))
+    (cons "signalAll" (lambda (self) (rcondition-signal! self #t)))))
 
 ;; ReentrantLock.toString: Object's, then [Unlocked] or [Locked by thread NAME].
 ;; The owner word is a fiber or a thread's interrupt box, not a Thread, so the

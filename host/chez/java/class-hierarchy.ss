@@ -1485,6 +1485,8 @@
 ;; (instance? java.util.concurrent.locks.Lock a-reentrant-lock) was false.
 (jch-register-supers! "java.util.concurrent.locks.Lock" '())
 (jch-mark-interface! "java.util.concurrent.locks.Lock")
+(jch-register-supers! "java.util.concurrent.locks.Condition" '())
+(jch-mark-interface! "java.util.concurrent.locks.Condition")
 (jch-register-supers! "java.util.concurrent.locks.ReentrantLock"
                       '("java.util.concurrent.locks.Lock" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.CountDownLatch" '())
@@ -1849,6 +1851,7 @@
     ("atomic-boolean" . "java.util.concurrent.atomic.AtomicBoolean")
     ("atomic-reference" . "java.util.concurrent.atomic.AtomicReference")
     ("reentrant-lock" . "java.util.concurrent.locks.ReentrantLock")
+    ("condition" . "java.util.concurrent.locks.Condition")
     ("count-down-latch" . "java.util.concurrent.CountDownLatch")
     ("timer" . "java.util.Timer")
     ("signal" . "sun.misc.Signal")

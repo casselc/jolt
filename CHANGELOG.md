@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`ReentrantLock.newCondition()` works on threads and fibers.** Condition
+  waits release the lock and restore its reentrant hold count on return or
+  interruption. Each condition has a separate wait set and supports timed
+  waits, `signal`, and `signalAll`.
+
 - **`Channels.newInputStream` adapts any `ReadableByteChannel`.** Reified and
   library-defined channels now get the standard `InputStream` read, EOF,
   range-checking and close-propagation behavior. Jolt socket channels keep
