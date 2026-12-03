@@ -77,6 +77,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reuses the listener's nameless local address and port when it can; wildcard
   listeners still ask the accepted descriptor which local address the client
   reached.
+
+- **Byte-array prefix reads with `jolt.ffi/read-into!` can copy directly into
+  the destination.** Chez uses an overlap-safe move when available. Interior
+  slices keep the staged copy.
+
 - **A cold load compiles only the fns it calls.** Loading a namespace from
   source compiled every top-level `defn` as it loaded, and most of them are
   never called in that run. Now a fn def is compiled on its first call

@@ -52,6 +52,14 @@
     (check-eq "chunked read-into! reassembles the whole block"
               (seq dst) (seq all-bytes)))
 
+  (let [dst (byte-array (range 64))]
+    (ffi/with-byte-array-pointer dst 8 48
+      (fn [p n]
+        (check-eq "read-into! copies an overlapping slice to the prefix"
+                  (ffi/read-into! p :byte dst 0 0 n) 48)))
+    (check-eq "overlapping read-into! leaves the suffix alone"
+              (vec dst) (vec (concat (range 8 56) (range 48 64)))))
+
   ;; --- bounds ---------------------------------------------------------------
   (check-eq "read-into! past the end throws"
             (try (ffi/read-into! buf :byte (byte-array 8) 0 4 8) :no-throw

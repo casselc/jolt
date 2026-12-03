@@ -1118,17 +1118,20 @@
 ;; which is exactly why neither of these may ever be made __collect_safe.
 ;;
 ;; Resolution is lazy and probe-only: the boot already loaded the process-global
-;; handle, so memcpy resolves without another sa-load-shared-object -- and must
+;; handle, so the moves resolve without another sa-load-shared-object -- and must
 ;; not take one, since re-loading that handle re-promotes it above every
 ;; :jolt/native loaded so far (the libboringssl hijack, see java/ffi.ss).
 (define sa-fbytes-probed? #f)
 (define sa-fbytes-in #f)     ; memcpy(bytevector, foreign, n)
+(define sa-fbytes-move-in #f) ; memmove(bytevector, foreign, n)
 (define sa-fbytes-out #f)    ; memcpy(foreign, bytevector, n)
 (define sa-fbytes-zero #f)   ; memset(foreign, 0, n)
 (define (sa-fbytes-init!)
   (unless sa-fbytes-probed?
     (set! sa-fbytes-probed? #t)                ; probe once, even if it throws
     (guard (e (#t #f))
+      (when (foreign-entry? "memmove")
+        (set! sa-fbytes-move-in (foreign-procedure "memmove" (u8* void* size_t) void*)))
       (when (foreign-entry? "memcpy")
         (set! sa-fbytes-in (foreign-procedure "memcpy" (u8* void* size_t) void*))
         (set! sa-fbytes-out (foreign-procedure "memcpy" (void* u8* size_t) void*)))
@@ -1148,6 +1151,12 @@
         (when (fx< i n)
           (bytevector-u8-set! bv i (foreign-ref 'unsigned-8 addr i))
           (loop (fx+ i 1))))))
+
+;; A caller with a possibly overlapping source needs memmove. Return false
+;; when it is unavailable so that caller can stage through a separate array.
+(define (sa-foreign-bytes-move-into-prefix! addr bv n)
+  (sa-fbytes-init!)
+  (and sa-fbytes-move-in (begin (sa-fbytes-move-in bv addr n) #t)))
 
 ;; (sa-foreign-bytes-set! addr bv n) -> void
 ;; Copy BV[0,N) to the N octets at foreign address ADDR. Contract: a

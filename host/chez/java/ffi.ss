@@ -1031,10 +1031,16 @@
 (define (ffi-read-into! ptr arr off n)
   (let* ((n (ffi-byte-index n)) (off (ffi-byte-index off)) (p (jnum->exact ptr)))
     (ffi-check-byte-range "read-into!" arr off n)
-    (let ((bv (make-bytevector n)))
-      (sa-foreign-bytes-ref! p bv n)
-      (ja-bv->bytes! bv 0 arr off n)
-      n)))
+    ;; The native move can fill the backing prefix and handles a pointer
+    ;; borrowed from the same array.
+    (unless (and (fxzero? off)
+                 (let ((backing (jolt-array-vec arr)))
+                   (and (bytevector? backing)
+                        (sa-foreign-bytes-move-into-prefix! p backing n))))
+      (let ((bv (make-bytevector n)))
+        (sa-foreign-bytes-ref! p bv n)
+        (ja-bv->bytes! bv 0 arr off n)))
+    n))
 
 (define ffi-write-array
   (case-lambda
