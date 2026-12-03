@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   range-checking and close-propagation behavior. Jolt socket channels keep
   their direct stream implementation.
 
+- **Socket channels implement `NetworkChannel` socket options.** Both client
+  and listener channels expose their supported options and preserve settings
+  when connecting or binding replaces the underlying descriptor.
+
 - **`SocketChannel` implements the two standard gathering-write overloads.**
   `write(ByteBuffer[])` and `write(ByteBuffer[], offset, length)` preserve
   segment order, advance each source position by exactly the bytes accepted,
