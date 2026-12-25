@@ -8,8 +8,9 @@
  * before registered names: a plain "inflate" could bind a different zlib that
  * a program loaded.
  *
- * Pass jolt_register_zlib as Sbuild_heap's custom_init. Chez calls it after it
- * sets up the foreign-symbol table and before any boot file runs.
+ * jolt_arrays.h's jolt_register_natives calls jolt_register_zlib, as
+ * Sbuild_heap's custom_init. Chez calls that after it sets up the
+ * foreign-symbol table and before any boot file runs.
  *
  * The prototypes are declared here, not taken from <zlib.h>: a cross-compile
  * pack has no zlib.h. They match zlib 1.3.2, with z_streamp as void *.

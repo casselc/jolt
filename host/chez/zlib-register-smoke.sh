@@ -22,7 +22,8 @@ cd "$root" || exit 1
 jolt="${JOLT_BIN:-bin/jolt}"
 case "$jolt" in /*) joltabs="$jolt" ;; *) joltabs="$root/$jolt" ;; esac
 
-probe='(some? ((requiring-resolve (quote jolt.ffi/find-symbol)) "jolt_z_inflate"))'
+# The array loops (host/chez/stub/jolt_arrays.h) are registered beside zlib's.
+probe='(every? (requiring-resolve (quote jolt.ffi/find-symbol)) ["jolt_z_inflate" "jolt_a_read_s64"])'
 zlib_names='^(zlibVersion|inflateInit2_|inflate|inflateEnd|inflateReset|inflateSetDictionary|deflateInit2_|deflate|deflateEnd|deflateReset|deflateParams|deflateSetDictionary|crc32|adler32)$'
 
 ran=""

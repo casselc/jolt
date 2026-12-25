@@ -178,6 +178,39 @@
             (vec (ffi/read-array buf :int64 2)))
           [Long/MAX_VALUE 2])
 
+;; --- block and piece boundaries -------------------------------------------
+;; A binary moves elements in C, in blocks of 512 and at most 65536 to a call
+;; (host/chez/stub/jolt_arrays.h); a source checkout runs the Scheme loops. Both
+;; run this file. An odd address, and cells either side that must not change.
+(ffi/with-alloc [p (* 8 70020)]
+  (doseq [[t ctor width g] [[:int64 long-array 8 #(- 9 (* % 1311768467294))] [:int32 int-array 4 #(- 9 (* % 29989))]
+                            [:int16 short-array 2 #(- (rem (* % 7919) 65536) 32768)]
+                            [:float float-array 4 #(* 0.37 (- % 300))] [:double double-array 8 #(* 0.37 (- % 300))]]
+          n [511 512 513 1025 65535 65536 65537 70001]
+          off [0 1]]
+    (let [src (ctor (+ n 6)) dst (ctor (+ n 6)) edge (aget (ctor [5]) 0)]
+      (dotimes [i (+ n 6)] (aset src i (g i)) (aset dst i edge))
+      (ffi/write p :byte 77 0)
+      (dotimes [i 8] (ffi/write p :byte 77 (+ off (* n width) i)))
+      (ffi/write-array (+ p off) t src 0 0 n)
+      (check-eq (str "write-array " t " of " n " at +" off " stays in its range")
+                [(or (zero? off) (= 77 (ffi/read p :byte 0))) (vec (ffi/read-array (+ p off (* n width)) :byte 8))]
+                [true (repeat 8 77)])
+      (check-eq (str "write-array " t " of " n " at +" off " lands every element")
+                (loop [i 0] (if (or (= i n) (not= (ffi/read p t (+ off (* i width))) (aget src i))) i (recur (inc i)))) n)
+      (ffi/read-into! (+ p off) t dst 0 3 n)
+      (check-eq (str "read-into! " t " of " n " at +" off " fills every element")
+                (loop [i 0] (if (or (= i n) (not= (aget dst (+ 3 i)) (aget src i))) i (recur (inc i)))) n)
+      (check-eq (str "read-into! " t " of " n " at +" off " stays in its range")
+                (map #(aget dst %) [0 1 2 (+ n 3) (+ n 4) (+ n 5)]) (repeat 6 edge))))
+  ;; a value past the fixnum range around the end of a piece
+  (doseq [at [65535 65536 66047 66048 69999]]
+    (dotimes [i 70000] (ffi/write p :int64 (- i 7) (* 8 i)))
+    (ffi/write p :int64 Long/MIN_VALUE (* 8 at))
+    (let [a (ffi/read-array p :int64 70000)]
+      (check-eq (str "read-array :int64 with a wide value at " at)
+                (loop [i 0] (if (or (= i 70000) (not= (aget a i) (if (= i at) Long/MIN_VALUE (- i 7)))) i (recur (inc i)))) 70000))))
+
 ;; --- read-into!: the typed form fills an existing array -------------------
 (fill! :double [1.5 2.5 3.5] 0)
 (let [dst (double-array [9.0 9.0 9.0 9.0 9.0])]

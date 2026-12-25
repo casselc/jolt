@@ -185,7 +185,7 @@ install: build
 # answers "is this working tree gated?" — which is not something to remember.
 
 CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
-  smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
+  smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffiarrays ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer typeconstraint inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
@@ -1297,6 +1297,13 @@ loadercache: testbin
 # not :blocking pins the collector the callback needs — and the two signatures
 # the collect-safe convention cannot carry, which jolt must refuse in its own
 # words rather than leave to Chez's expander.
+# The typed array moves in a built jolt, which has the C loops of
+# host/chez/stub/jolt_arrays.h: `make ffi` runs the same file from source, where
+# the Scheme loops do the work. zlibregistersmoke checks that each kind of binary
+# has them.
+ffiarrays: testbin
+	@"$${JOLT_BIN:-target/release/jolt}" run test/chez/jolt-ffi-typed-array-test.clj
+
 ffi:
 	@$(CHEZ) --script test/chez/ffi-binding-test.ss
 	@sh test/chez/ffi-widths-test.sh "$(CHEZ)"

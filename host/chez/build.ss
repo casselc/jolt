@@ -4733,22 +4733,22 @@
     (close-port p)))
 
 ;; The cc-linked executable's main: boot the C-array image and start it. Writes
-;; jolt_zlib.h beside it, which it includes.
+;; jolt_arrays.h beside it, which it includes.
 (define (bld-write-exe-main! main-c)
   (let ((mc (open-output-file main-c 'replace)))
     (put-string mc
       (string-append
-        "#include \"scheme.h\"\n#include \"jolt_zlib.h\"\n#include \"boot_data.h\"\n"
+        "#include \"scheme.h\"\n#include \"jolt_arrays.h\"\n#include \"boot_data.h\"\n"
         (bld-boot-prefetch-defn)
         "int main(int argc, char *argv[]) {\n"
         (bld-boot-prefetch-call)
         "  Sscheme_init(0);\n"
         "  Sregister_boot_file_bytes(\"jolt\", (void *)jolt_boot, jolt_boot_len);\n"
-        "  Sbuild_heap(0, jolt_register_zlib);\n"
+        "  Sbuild_heap(0, jolt_register_natives);\n"
         "  int status = Sscheme_start(argc, (const char **)argv);\n"
         "  Sscheme_deinit();\n  return status;\n}\n"))
     (close-port mc))
-  (bld-write-zlib-header! (path-parent main-c)))
+  (bld-write-native-headers! (path-parent main-c)))
 
 ;; Compile UNITS and make the app's boot IN THIS PROCESS from the Chez boots this
 ;; jolt carries, answering the boot to embed (the vfasl image when conversion
@@ -4855,7 +4855,7 @@
     (jolt-spill-embedded! "csv/scheme.h" h)
     (jolt-spill-embedded! "csv/libkernel.a" lk)
     (jolt-spill-embedded! "stub/launcher.c" lc)
-    (bld-write-zlib-header! builddir)
+    (bld-write-native-headers! builddir)
     (display "jolt build: relinking launcher stub with static native libraries\n")
     (parameterize ((bld-bundled-archives archives))
       ;; bld-link-executable, not bld-system: the kernel spilled just above is
@@ -4989,13 +4989,16 @@
           ((char=? (string-ref p i) #\/) (substring p (fx+ i 1) (string-length p)))
           (else (loop (fx- i 1))))))
 
-;; Write host/chez/stub/jolt_zlib.h into DIR, beside a generated or spilled C
-;; file that #includes it. bld-source-string reads the binary's embedded copy
+;; Write host/chez/stub/jolt_arrays.h, and the jolt_zlib.h it #includes, into
+;; DIR, beside a generated or spilled C file that #includes it. bld-source-string reads the binary's embedded copy
 ;; (build-jolt.ss registers it) and falls back to the checkout on disk.
-(define (bld-write-zlib-header! dir)
-  (let ((p (open-output-file (string-append dir "/jolt_zlib.h") 'replace)))
-    (put-string p (bld-source-string "host/chez/stub/jolt_zlib.h"))
-    (close-port p)))
+(define (bld-write-native-headers! dir)
+  (for-each
+    (lambda (name)
+      (let ((p (open-output-file (string-append dir "/" name) 'replace)))
+        (put-string p (bld-source-string (string-append "host/chez/stub/" name)))
+        (close-port p)))
+    '("jolt_zlib.h" "jolt_arrays.h")))
 
 ;; Write host/chez/stub/jolt_code_region.h into DIR, beside the library stub that
 ;; #includes it: on macOS arm64 it keeps the library's code in one aligned region
@@ -5016,7 +5019,7 @@
 (define (bld-library-stub)
   (string-append
     "#include \"scheme.h\"\n"
-    "#include \"jolt_zlib.h\"\n"
+    "#include \"jolt_arrays.h\"\n"
     "#include <string.h>\n"
     "#include \"boot_data.h\"\n"
     "#include \"jolt_code_region.h\"\n"
@@ -5034,7 +5037,7 @@
     "  jolt_save_host_faults();\n"
     "  Sscheme_init(0);\n"
     "  Sregister_boot_file_bytes(\"jolt\", (void *)jolt_boot, (iptr)jolt_boot_len);\n"
-    "  Sbuild_heap(0, jolt_register_zlib);\n"
+    "  Sbuild_heap(0, jolt_register_natives);\n"
     "  jolt_chain_faults();\n"
     "  Sforeign_symbol(\"jolt_set_lookup_addr\", (void*)jolt_set_lookup_addr);\n"
     "  return Sscheme_start(argc, (const char**)argv); }\n"
@@ -5094,7 +5097,7 @@
       (put-string p (bld-library-stub))
       (close-port p))
     (bld-clear-output! out-path)
-    (bld-write-zlib-header! builddir)
+    (bld-write-native-headers! builddir)
     (bld-write-code-region-header! builddir)
     (bld-write-host-faults-header! builddir)
     (bld-system (string-append

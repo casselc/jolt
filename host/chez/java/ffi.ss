@@ -1133,6 +1133,52 @@
        (let ((j (sa-ufx+ start idx))) body)
        (sa-foreign-bytes-set! (+ p (fx* base width)) bv (fx* k width))))))
 
+;; The same moves in C (host/chez/stub/jolt_arrays.h), several times faster: each
+;; binary jolt links has them. Slots of the vector ffi-native-moves answers; a
+;; slot is #f in a process without them, such as a source checkout's.
+(define ffi-mv-read-s64 0) (define ffi-mv-read-s32 1) (define ffi-mv-read-s16 2)
+(define ffi-mv-read-f32 3) (define ffi-mv-read-f64 4)
+(define ffi-mv-write-s64 5) (define ffi-mv-write-s32 6) (define ffi-mv-write-s16 7)
+(define ffi-mv-write-f32 8) (define ffi-mv-write-f64 9)
+(define ffi-mv-names
+  '#("jolt_a_read_s64" "jolt_a_read_s32" "jolt_a_read_s16" "jolt_a_read_f32" "jolt_a_read_f64"
+     "jolt_a_write_s64" "jolt_a_write_s32" "jolt_a_write_s16" "jolt_a_write_f32" "jolt_a_write_f64"))
+(define ffi-mv-procs #f)                ; looked up once, on the first move
+(define (ffi-native-moves)
+  (or ffi-mv-procs
+      (let ((procs (vector-map
+                     (lambda (name)
+                       (and (sa-foreign-entry? name)
+                            (sa-foreign-procedure (sa-foreign-entry-address name)
+                                                  (scheme-object iptr uptr iptr) iptr)))
+                     ffi-mv-names)))
+        (set! ffi-mv-procs procs)
+        procs)))
+
+;; Move elements between p and v[start, start+n) in C, a piece at a time, since a
+;; collection waits for each call. Answers how many it moved: all n, or fewer
+;; when an integer is not a fixnum, or none where there is no C.
+(define ffi-native-piece 65536)
+(define (ffi-native-move slot v p n start width)
+  (let ((move (vector-ref (ffi-native-moves) slot)))
+    (if move
+        (let loop ((done 0))
+          (if (fx= done n)
+              n
+              (let* ((k (fxmin ffi-native-piece (fx- n done)))
+                     (moved (move v (fx+ start done) (+ p (fx* done width)) k)))
+                (if (fx= moved k) (loop (fx+ done k)) (fx+ done moved)))))
+        0)))
+
+;; Move what C will, then run BODY with P, N and START standing for the rest.
+(define-syntax ffi-native-first
+  (syntax-rules ()
+    ((_ slot v (p n start) width body)
+     (let ((done (ffi-native-move slot v p n start width)))
+       (when (fx< done n)
+         (let ((p (+ p (fx* done width))) (n (fx- n done)) (start (fx+ start done)))
+           body))))))
+
 ;; An integer decode, unchecked as the float ones are. An element that is not a
 ;; fixnum — an :int64 past 61 bits, or an :int32 past 30 on a 32-bit Chez — ends
 ;; the fast loop: it and every element after it go through ja-set!, which widens
@@ -1140,8 +1186,14 @@
 ;; following the backing, since a v it could assign costs a third of its speed.
 (define-syntax ffi-fill-ints!
   (syntax-rules ()
-    ((_ p arr v n start width ref)
-     (let ((done (if (fxvector? v) (ffi-fill-fixnums! p v n start width ref) 0)))
+    ((_ slot p arr v n start width ref)
+     (let ((done (if (fxvector? v)
+                     (let ((moved (ffi-native-move slot v p n start width)))
+                       (if (fx= moved n)
+                           n
+                           (let ((p (+ p (fx* moved width))) (n (fx- n moved)) (start (fx+ start moved)))
+                             (fx+ moved (ffi-fill-fixnums! p v n start width ref)))))
+                     0)))
        (when (fx< done n)
          (let ((p (+ p (fx* done width))) (n (fx- n done)) (start (fx+ start done)))
            (ffi-fill-chunks p n start width (bv at j)
@@ -1208,17 +1260,19 @@
             (ffi-fill-chunks p n start 8 (bv at j)
               (sa-uflvector-set! v j (flsingle (sa-ubytevector-ieee-double-native-ref bv at)))))
            (else
-            (ffi-fill-chunks p n start 8 (bv at j)
-              (sa-uflvector-set! v j (sa-ubytevector-ieee-double-native-ref bv at))))))
+            (ffi-native-first ffi-mv-read-f64 v (p n start) 8
+              (ffi-fill-chunks p n start 8 (bv at j)
+                (sa-uflvector-set! v j (sa-ubytevector-ieee-double-native-ref bv at)))))))
         ((float)
          (if (flvector? v)
-             (ffi-fill-chunks p n start 4 (bv at j)
-               (sa-uflvector-set! v j (sa-ubytevector-ieee-single-native-ref bv at)))
+             (ffi-native-first ffi-mv-read-f32 v (p n start) 4
+               (ffi-fill-chunks p n start 4 (bv at j)
+                 (sa-uflvector-set! v j (sa-ubytevector-ieee-single-native-ref bv at))))
              (ffi-fill-chunks p n start 4 (bv at j)
                (ja-set! arr j (bytevector-ieee-single-native-ref bv at)))))
-        ((integer-64) (ffi-fill-ints! p arr v n start 8 sa-ubytevector-s64-native-ref))
-        ((integer-32) (ffi-fill-ints! p arr v n start 4 sa-ubytevector-s32-native-ref))
-        ((integer-16) (ffi-fill-ints! p arr v n start 2 sa-ubytevector-s16-native-ref))))
+        ((integer-64) (ffi-fill-ints! ffi-mv-read-s64 p arr v n start 8 sa-ubytevector-s64-native-ref))
+        ((integer-32) (ffi-fill-ints! ffi-mv-read-s32 p arr v n start 4 sa-ubytevector-s32-native-ref))
+        ((integer-16) (ffi-fill-ints! ffi-mv-read-s16 p arr v n start 2 sa-ubytevector-s16-native-ref))))
     n))
 
 ;; (__write-array-typed ptr type arr start n) -> n, having written
@@ -1240,28 +1294,33 @@
            (case ct
              ((double)
               (and (flvector? v)
-                   (begin (ffi-drain-chunks p n start 8 (bv at j)
-                            (sa-ubytevector-ieee-double-native-set! bv at (sa-uflvector-ref v j)))
+                   (begin (ffi-native-first ffi-mv-write-f64 v (p n start) 8
+                            (ffi-drain-chunks p n start 8 (bv at j)
+                              (sa-ubytevector-ieee-double-native-set! bv at (sa-uflvector-ref v j))))
                           n)))
              ((float)
               (and (flvector? v)
-                   (begin (ffi-drain-chunks p n start 4 (bv at j)
-                            (sa-ubytevector-ieee-single-native-set! bv at (sa-uflvector-ref v j)))
+                   (begin (ffi-native-first ffi-mv-write-f32 v (p n start) 4
+                            (ffi-drain-chunks p n start 4 (bv at j)
+                              (sa-ubytevector-ieee-single-native-set! bv at (sa-uflvector-ref v j))))
                           n)))
              ((integer-64)
               (and (fxvector? v)
-                   (begin (ffi-drain-chunks p n start 8 (bv at j)
-                            (bytevector-s64-native-set! bv at (fxvector-ref v j)))
+                   (begin (ffi-native-first ffi-mv-write-s64 v (p n start) 8
+                            (ffi-drain-chunks p n start 8 (bv at j)
+                              (bytevector-s64-native-set! bv at (fxvector-ref v j))))
                           n)))
              ((integer-32)
               (and (fxvector? v)
-                   (begin (ffi-drain-chunks p n start 4 (bv at j)
-                            (bytevector-u32-native-set! bv at (bitwise-and (fxvector-ref v j) #xffffffff)))
+                   (begin (ffi-native-first ffi-mv-write-s32 v (p n start) 4
+                            (ffi-drain-chunks p n start 4 (bv at j)
+                              (bytevector-u32-native-set! bv at (bitwise-and (fxvector-ref v j) #xffffffff))))
                           n)))
              ((integer-16)
               (and (fxvector? v)
-                   (begin (ffi-drain-chunks p n start 2 (bv at j)
-                            (bytevector-u16-native-set! bv at (fxlogand (fxvector-ref v j) #xffff)))
+                   (begin (ffi-native-first ffi-mv-write-s16 v (p n start) 2
+                            (ffi-drain-chunks p n start 2 (bv at j)
+                              (bytevector-u16-native-set! bv at (fxlogand (fxvector-ref v j) #xffff))))
                           n)))
              (else #f))))))
 (def-var! "jolt.ffi" "__read-into-typed!" ffi-read-into-typed!)

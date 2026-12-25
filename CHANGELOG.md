@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
+- **`ffi/read-array`, `read-into!` and `write-array` move numeric arrays 1.5x to
+  7x faster**: 64 MB of longs reads in 3.6 ms instead of 22 ms, and of floats in
+  5.3 ms instead of 12.6 ms. A binary converts the elements in C; running from
+  source, integer reads are 2x to 3x faster and the rest is as it was.
 
 ### Fixed
 
