@@ -445,6 +445,13 @@ sa-ubytevector-ieee-single-native-ref
 sa-ubytevector-ieee-single-native-set!
 sa-ubytevector-ieee-double-native-ref
 sa-ubytevector-ieee-double-native-set!
+#   The same pair for the integers: a fixnum stored in an fxvector, and a signed
+#   16/32/64-bit integer read in native byte order from a bytevector, at an
+#   offset that is a multiple of its width.
+sa-ufxvector-set!
+sa-ubytevector-s16-native-ref
+sa-ubytevector-s32-native-ref
+sa-ubytevector-s64-native-ref
 #   Endian-aware bytevector accessors (java/byte-buffer.ss): read and write
 #   16/32/64-bit integers and IEEE 754 singles/doubles at a bounds-checked byte
 #   offset AT in byte order ORD ('big or 'little). Same contract: AT..AT+W-1

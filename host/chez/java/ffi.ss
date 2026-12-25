@@ -1086,8 +1086,9 @@
 ;; The chunk is all a read-into! or a write-array allocates, so it is kept to a
 ;; page: 1KB, 4KB and 64KB chunks measure the same speed to within noise.
 ;;
-;; After the range check each float element is moved with the unchecked
-;; adapter primitives (sa-uflvector-*, sa-ubytevector-ieee-*): the check proves
+;; After the range check each float element, and each integer read, is moved with
+;; the unchecked adapter primitives (sa-uflvector-*, sa-ufxvector-set!,
+;; sa-ubytevector-*-native-*): the check proves
 ;; start+n is within the backing, i steps from 0 below k <= per, and the chunk
 ;; bytevector is (min n per) elements long. That matters beyond the bounds
 ;; checks: through the checked single-float pair every :float element boxed a
@@ -1132,18 +1133,40 @@
        (let ((j (sa-ufx+ start idx))) body)
        (sa-foreign-bytes-set! (+ p (fx* base width)) bv (fx* k width))))))
 
-;; An integer decode. An element that is not a fixnum — an :int64 past 61
-;; bits, or an :int32 past 30 on a 32-bit Chez — goes through ja-set!, which
-;; widens the backing once, exactly as aset does; v follows the backing, so
-;; every element after it goes the same way.
+;; An integer decode, unchecked as the float ones are. An element that is not a
+;; fixnum — an :int64 past 61 bits, or an :int32 past 30 on a 32-bit Chez — ends
+;; the fast loop: it and every element after it go through ja-set!, which widens
+;; the backing once, exactly as aset does. The loop stops there rather than
+;; following the backing, since a v it could assign costs a third of its speed.
 (define-syntax ffi-fill-ints!
   (syntax-rules ()
     ((_ p arr v n start width ref)
-     (ffi-fill-chunks p n start width (bv at j)
-       (let ((x (ref bv at)))
-         (if (and (fixnum? x) (fxvector? v))
-             (fxvector-set! v j x)
-             (begin (ja-set! arr j x) (set! v (jolt-array-vec arr)))))))))
+     (let ((done (if (fxvector? v) (ffi-fill-fixnums! p v n start width ref) 0)))
+       (when (fx< done n)
+         (let ((p (+ p (fx* done width))) (n (fx- n done)) (start (fx+ start done)))
+           (ffi-fill-chunks p n start width (bv at j)
+             (ja-set! arr j (ref bv at)))))))))
+
+;; Fill the fxvector V as ffi-fill-chunks does, up to the first element that is
+;; not a fixnum. Answers how many elements it stored.
+(define-syntax ffi-fill-fixnums!
+  (syntax-rules ()
+    ((_ p v n start width ref)
+     (let* ((per (fxquotient ffi-typed-chunk-bytes width))
+            (bv (make-bytevector (fx* (fxmin n per) width))))
+       (let chunk ((base 0))
+         (if (fx= base n)
+             n
+             (let ((k (fxmin per (fx- n base))) (to (fx+ start base)))
+               (sa-foreign-bytes-ref! (+ p (fx* base width)) bv (fx* k width))
+               (let loop ((i 0))
+                 (if (sa-ufx=? i k)
+                     (chunk (fx+ base k))
+                     (let ((x (ref bv (sa-ufx* i width))))
+                       (if (fixnum? x)
+                           (begin (sa-ufxvector-set! v (sa-ufx+ to i) x)
+                                  (loop (sa-ufx+ i 1)))
+                           (fx+ base i))))))))))))
 
 (define (ffi-typed-range-ok? start n cap)
   (and (fixnum? start) (fixnum? n) (fx>= start 0) (fx>= n 0) (fx<= n (fx- cap start))))
@@ -1193,9 +1216,9 @@
                (sa-uflvector-set! v j (sa-ubytevector-ieee-single-native-ref bv at)))
              (ffi-fill-chunks p n start 4 (bv at j)
                (ja-set! arr j (bytevector-ieee-single-native-ref bv at)))))
-        ((integer-64) (ffi-fill-ints! p arr v n start 8 bytevector-s64-native-ref))
-        ((integer-32) (ffi-fill-ints! p arr v n start 4 bytevector-s32-native-ref))
-        ((integer-16) (ffi-fill-ints! p arr v n start 2 bytevector-s16-native-ref))))
+        ((integer-64) (ffi-fill-ints! p arr v n start 8 sa-ubytevector-s64-native-ref))
+        ((integer-32) (ffi-fill-ints! p arr v n start 4 sa-ubytevector-s32-native-ref))
+        ((integer-16) (ffi-fill-ints! p arr v n start 2 sa-ubytevector-s16-native-ref))))
     n))
 
 ;; (__write-array-typed ptr type arr start n) -> n, having written

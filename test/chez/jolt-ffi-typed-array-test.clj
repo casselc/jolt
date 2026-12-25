@@ -202,6 +202,20 @@
   (ffi/read-into! buf :int64 dst 0 1 2)
   (check-eq "read-into! :int64 keeps a value past the fixnum range"
             (vec dst) [0 3 Long/MIN_VALUE]))
+;; 512 longs move at a time, and the first past the fixnum range changes how the
+;; rest are stored: put it on both sides of a boundary, and more than one
+(doseq [at [[0] [1] [511] [512] [513] [700 701] [511 1300] [1499]]
+        start [0 3]]
+  (let [want (reduce (fn [v i] (assoc v i (if (even? i) Long/MIN_VALUE Long/MAX_VALUE)))
+                     (mapv #(- (* % 4294967297) 7) (range 1500)) at)
+        dst (long-array 1510 -1)]
+    (dotimes [i 1500] (ffi/write buf :int64 (nth want i) (* 8 i)))
+    (ffi/read-into! buf :int64 dst 0 start 1500)
+    (check-eq (str "read-into! :int64 with wide values at " at " from index " start)
+              (vec dst) (vec (concat (repeat start -1) want (repeat (- 10 start) -1))))
+    (ffi/read-into! buf :int64 dst 0 start 1500)
+    (check-eq (str "read-into! :int64 again, into the widened array, at " at " from " start)
+              (vec dst) (vec (concat (repeat start -1) want (repeat (- 10 start) -1))))))
 (fill! :int16 [-32768 32767] 0)
 (let [dst (short-array 2)]
   (ffi/read-into! buf :int16 dst 0 0 2)

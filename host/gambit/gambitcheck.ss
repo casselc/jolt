@@ -148,7 +148,8 @@
     ;; capability-unchecked: expand to the checked primitives here
     sa-ufx+ sa-ufx- sa-ufx<? sa-ufx>=? sa-ufx=? sa-ufxand sa-ufxxor sa-uvector-ref sa-uvector-set! sa-ustring-ref
     sa-ufx* sa-ufxior sa-ufxsra sa-ufxsll sa-ustring-set!
-    sa-uflvector-ref sa-uflvector-set!
+    sa-uflvector-ref sa-uflvector-set! sa-ufxvector-set!
+    sa-ubytevector-s16-native-ref sa-ubytevector-s32-native-ref sa-ubytevector-s64-native-ref
     sa-ubytevector-ieee-single-native-ref sa-ubytevector-ieee-single-native-set!
     sa-ubytevector-ieee-double-native-ref sa-ubytevector-ieee-double-native-set!
     sa-ubytevector-u16-ref sa-ubytevector-s16-ref sa-ubytevector-u16-set!
@@ -298,6 +299,12 @@
   (check "sa-uvector-set!" (let ((v (vector 1 2 3))) (sa-uvector-set! v 1 9) (vector-ref v 1)) 9)
   (check "sa-ustring-ref" (sa-ustring-ref "abc" 1) #\b)
   (check "sa-uflvector-set!/-ref" (let ((v (make-f64vector 3 0.))) (sa-uflvector-set! v 1 2.5) (sa-uflvector-ref v 1)) 2.5)
+  (check "sa-ufxvector-set!" (let ((v (make-s64vector 3 0))) (sa-ufxvector-set! v 1 -9) (s64vector-ref v 1)) -9)
+  (check "sa-ubytevector-s16/s32/s64-native-ref"
+         (let ((bv (u8vector 254 255 255 255 255 255 255 255)))
+           (list (sa-ubytevector-s16-native-ref bv 0) (sa-ubytevector-s32-native-ref bv 0)
+                 (sa-ubytevector-s64-native-ref bv 0)))
+         '(-2 -2 -2))
   ;; native (little-endian) IEEE patterns: 1.5 is #x3fc00000 single, #x3ff8000000000000 double
   (check "sa-ubytevector-ieee-single-native-set!"
          (let ((bv (make-u8vector 6 0))) (sa-ubytevector-ieee-single-native-set! bv 2 1.5) bv)

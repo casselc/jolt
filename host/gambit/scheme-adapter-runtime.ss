@@ -806,6 +806,14 @@
       (loop (+ k 1) (arithmetic-shift n -8)))))
 (define-syntax sa-uflvector-ref (syntax-rules () ((_ v i) (f64vector-ref v i))))
 (define-syntax sa-uflvector-set! (syntax-rules () ((_ v i x) (f64vector-set! v i x))))
+;; Gambit binds no fxvector either; its s64vector holds every fixnum.
+(define-syntax sa-ufxvector-set! (syntax-rules () ((_ v i x) (s64vector-set! v i x))))
+(define-syntax sa-ubytevector-s16-native-ref
+  (syntax-rules () ((_ bv at) (sa-ubytevector-s16-ref bv at 'little))))
+(define-syntax sa-ubytevector-s32-native-ref
+  (syntax-rules () ((_ bv at) (sa-ubytevector-s32-ref bv at 'little))))
+(define-syntax sa-ubytevector-s64-native-ref
+  (syntax-rules () ((_ bv at) (sa-ubytevector-s64-ref bv at 'little))))
 (define-syntax sa-ubytevector-ieee-single-native-ref
   (syntax-rules () ((_ bv at) (##ieee754-32->flonum (sa-g-bv-uint bv at 4)))))
 (define-syntax sa-ubytevector-ieee-single-native-set!

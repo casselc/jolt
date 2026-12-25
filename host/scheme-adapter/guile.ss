@@ -224,6 +224,11 @@
 ;;   sa-ubytevector-ieee-{single,double}-native-{ref,set!}
 ;;                                        UNIMPLEMENTED  Guile: the R6RS
 ;;                                        bytevector-ieee-*-native accessors.
+;;   sa-ufxvector-set!                    UNIMPLEMENTED  Guile: s64vector-set!
+;;                                        (SRFI 4) as the degradation.
+;;   sa-ubytevector-{s16,s32,s64}-native-ref
+;;                                        UNIMPLEMENTED  Guile: the R6RS
+;;                                        bytevector-s*-native-ref accessors.
 ;;   sa-ubytevector-{u16,s16,u32,s32,u64,s64,ieee-single,ieee-double}-{ref,set!}
 ;;                                        UNIMPLEMENTED  Guile: the R6RS
 ;;                                        bytevector-* accessors over 'big/'little.
