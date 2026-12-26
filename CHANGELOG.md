@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
+- **Reading a view with gaps is up to 600x faster**, such as a submatrix, a column or
+  a transpose: a 1024x1024 transpose takes 1 ms instead of 600 ms on a Radeon 8060S.
+  The device puts the elements next to each other first when they lie in many short
+  stretches.
 
 ### Fixed
 

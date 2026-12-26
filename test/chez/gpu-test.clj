@@ -459,6 +459,40 @@
     (check= "closed read" 'IllegalStateException (first (thrown #(gpu/read c)))))
   (doseq [n [0 1 2 3 1000 1001 65537 200001]]
     (with-open [b (gpu/buffer :int n)] (check= (str "zeroed " n) true (every? zero? (gpu/read b)))))
+  ;; a view whose elements lie in many short stretches is put together by the device
+  ;; before it is read: each kind, both sides of 1024 stretches, and in a batch
+  (doseq [kind [:int :long :float] n [1023 1024 3000]]
+    (with-open [b (gpu/buffer kind n 40)]
+      (case kind
+        :int (gpu/kernel [^ints b] [i (alength b)] (aset b i i))
+        :long (gpu/kernel [^longs b] [i (alength b)] (aset b i (* i 4294967297)))
+        :float (gpu/kernel [^floats b] [i (alength b)] (aset b i (* 0.5 i))))
+      (let [cell (case kind :int identity :long #(* % 4294967297) :float #(* 0.5 %))
+            holds? (fn [r w at] (loop [k 0] (or (= k (* w (quot (count r) w)))
+                                                (and (== (cell (at (quot k w) (rem k w))) (aget r k)) (recur (inc k))))))
+            at (fn [i j] (+ 3 j (* 40 (inc i))))
+            part (gpu/submatrix b 1 3 (dec n) 5)]
+        (check= (str "gapped view: " kind " " n) [true true true true]
+                [(holds? (gpu/read part) 5 at)
+                 (holds? (gpu/read (gpu/trans part)) (dec n) (fn [i j] (at j i)))
+                 (holds? (gpu/read (gpu/col b 7)) 1 (fn [i _] (+ 7 (* 40 i))))
+                 (holds? (gpu/read (gpu/__pad (gpu/trans part) 3)) (dec n) (fn [i j] (at j i)))])
+        (let [longer (case kind :int (int-array (+ 2 (* 5 (dec n))) -1) :long (long-array (+ 2 (* 5 (dec n))) -1)
+                           :float (float-array (+ 2 (* 5 (dec n))) -1))]
+          (gpu/read-into! part longer)
+          (check= (str "gapped view: read-into! " kind " " n) [-1 -1]
+                  [(long (aget longer (* 5 (dec n)))) (long (aget longer (inc (* 5 (dec n)))))])))))
+  (with-open [b (gpu/buffer :int 2000 3)]
+    (check= "gapped view: read in a batch" [2000 2000 4000]
+            (gpu/batch
+             (gpu/kernel [^ints b] [i (alength b)] (aset b i 1))
+             (let [before (reduce + (gpu/read (gpu/col b 1)))]
+               (gpu/kernel [^ints [b n m]] [i n] (aset b i 1 (inc (aget b i 1))))
+               (let [mid (reduce + (gpu/read (gpu/col b 0)))]
+                 [before mid (reduce + (gpu/read (gpu/col b 1)))])))))
+  (let [b (gpu/buffer :int 2000 3) c (gpu/col b 1)]
+    (.close b)
+    (check= "gapped view: closed" 'IllegalStateException (first (thrown #(gpu/read c)))))
   ;; memory the CPU reads slowly is read through a copy, in pieces of 4 MB. Any
   ;; Vulkan driver's memory is taken for slow here, so a fast one runs it too
   (when (= :vulkan (:backend (gpu/device)))

@@ -422,8 +422,25 @@
 
 ;; below this many bytes, reading slow memory costs less than a trip to the device
 (def ^:private fetch-min 16384)
+;; from this many stretches on, so does copying them out one at a time
+(def ^:private gather-min 1024)
 
-(defn- copy-out! [^Buffer b arr]
+(declare gathered)
+
+(defn- gather?
+  "Whether to have the device put view b's elements next to each other before they
+  are read. That pays when the stretches are short: a call for each costs more than
+  its bytes, up to about 1 KB, or 1 MB of slow memory. The kernels that do it take
+  three dimensions."
+  [^Buffer b]
+  (and (not (contiguous? b)) (<= (count (.-shape b)) 3)
+       (let [slow? (:slow? (.-alloc b)) width (widths (.-kind b))
+             stretch (if (= 1 (peek (.-strides b))) (peek (.-shape b)) 1)]
+         (and (< (* width stretch) (if slow? 1048576 1024))
+              (or (<= gather-min (quot (.-length b) stretch))
+                  (and slow? (<= fetch-min (* width (.-length b)))))))))
+
+(defn- copy-runs! [^Buffer b arr]
   (let [type (ctypes (.-kind b)) width (widths (.-kind b)) {:keys [slow?] :as alloc} (.-alloc b)]
     (using b (fn [p]
                (each-run b (fn [at k n]
@@ -433,6 +450,11 @@
                                                (fn [q offset size] (ffi/read-into! q type arr 0 (+ k (quot offset width)) (quot size width)))))
                                  (ffi/read-into! p type arr from k n))))))))
   arr)
+
+(defn- copy-out! [^Buffer b arr]
+  (if-let [c (when (gather? b) (gathered b))]
+    (with-open [c c] (copy-runs! c arr))
+    (copy-runs! b arr)))
 
 (defn read-into!
   "Copy buffer b into arr, an array of the buffer's length at least. Answers arr."
@@ -799,6 +821,23 @@
   [params ranges & body]
   (binding [ast/*line* (:line (meta &form))]
     `(__run '~(compile-kernel params ranges body &form) ~(plain params))))
+
+(defn- gathered
+  "A new buffer with view b's elements next to each other, or nil when there is no
+  memory for one."
+  [^Buffer b]
+  (when-let [^Buffer c (try (allocate (.-kind b) (vec (take-last 3 (into [1 1] (.-shape b)))))
+                            (catch OutOfMemoryError _ nil))]
+    (try
+      ;; at once, not with a batch around the read, which has run what it had
+      (binding [*batch* nil]
+        (let [b (__pad b 3)]
+          (case (.-kind c)
+            :float (kernel [^floats [b n k m] ^floats [c n k m]] [h n i k j m] (aset c h i j (aget b h i j)))
+            :int (kernel [^ints [b n k m] ^ints [c n k m]] [h n i k j m] (aset c h i j (aget b h i j)))
+            :long (kernel [^longs [b n k m] ^longs [c n k m]] [h n i k j m] (aset c h i j (aget b h i j))))))
+      c
+      (catch Throwable t (.close c) (throw t)))))
 
 (def ^:private folds
   {'+ {:step 'clojure.core/+ :long 0 :double 0.0}
